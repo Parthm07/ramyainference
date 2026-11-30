@@ -1,0 +1,159 @@
+# ramyainference (`winfer`) — User & Developer Guide
+
+This guide walks through building, testing, packing models, running inference, benchmarking hardware limits, and choosing the right runtime options on **Windows 10/11 x64**.
+
+---
+
+## 1. System Requirements
+
+- **OS:** Windows 11 x64 (recommended for native kernel `IoRing` unbuffered async I/O) or Windows 10 x64 (automatic overlapped Win32 fallback).
+- **CPU:** Any x86-64 processor with `AVX2 + FMA + F16C` (Intel 4th Gen+ / AMD Ryzen 1000+). Hybrid `AVX-VNNI` CPUs (Intel 12th Gen+) unlock `vpdpbusd` JIT kernels automatically.
+- **RAM:** At least `8 GiB` system RAM (`MemoryGovernor` dynamically probes free physical memory `B_ram` and reserves desktop headroom `H_ram`).
+- **Build Tools:** Visual Studio 2022 or VS 2022 Build Tools (`MSVC` x64), `CMake >= 3.24`, and `Ninja`.
+
+---
+
+## 2. Building from Source
+
+Dependencies (`third_party/xbyak` and `third_party/xxhash`) are bundled directly in the repository.
+
+```powershell
+# Clone the repo
+git clone https://github.com/suyashkrishangarg/ramyainference.git
+cd ramyainference
+
+# Initialize MSVC x64 environment, configure Ninja Release build, and compile
+cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+```
+
+If you use **Visual Studio 2022 Community**, replace `BuildTools` in the `vcvars64.bat` path with `Community`.
+
+Built binaries placed in `build/`:
+- `ramyainfer.exe` — Main CLI executable (`probe`, `inspect`, `pack`, `unpack`, `bench-io`, `bench-hw`, `run`, `bench`)
+- `test_slice1.exe` — Core systems & crash-safety verification suite (expects `models\Qwen3-0.6B-Q8_0.gguf` for Gates 5–6)
+- `test_slice2_kernels.exe` — Tokenizer, JIT math (`AVX-VNNI` & non-VNNI `AVX2`), attention, and norm verification suite
+- `test_slice2.exe` — End-to-end 28-layer Qwen3 parity, batch invariance, and lossless speculation suite
+
+---
+
+## 3. Verifying Your Machine First
+
+Run `probe` and `bench-hw` to inspect what `ramyainfer` sees on your PC:
+
+```powershell
+.\build\ramyainfer.exe probe
+.\build\ramyainfer.exe bench-hw
+```
+
+- **`probe`** prints your CPU ISA tier, P-core / E-core count, usable RAM budget (`B_ram`), DXGI GPU VRAM (`B_vram`), Windows Large Pages privilege status, and `IoRing` capability.
+- **`bench-hw`** measures real hardware ceilings on your computer: barrier wakeup latency, raw multi-core DRAM read bandwidth (GB/s), `Q8_0` GEMV streaming rate, `4P` vs `4P+4E` dynamic burst scaling, and prefill GEMM `GOP/s`.
+
+You can also benchmark raw unbuffered `IoRing` NVMe read throughput against any large file (`>= 256 MiB`):
+
+```powershell
+.\build\ramyainfer.exe bench-io C:\path\to\large_model.gguf
+```
+
+---
+
+## 4. Preparing Models (`.gguf` → `.packed`)
+
+Currently **Slice 2 supports `Qwen3` (`general.architecture = qwen3`) in `Q8_0`**. *(Slice 3 adds `qwen35` / Ternary Bonsai `PQ2_0`, `Q4_0`, `PTQ1_0`, and Vulkan GPU execution.)*
+
+### Inspect a GGUF, Safetensors, or `.packed` file
+```powershell
+.\build\ramyainfer.exe inspect models\Qwen3-0.6B-Q8_0.gguf
+```
+
+### Pack into SoA `.packed` (`P_ROWPANEL8`)
+`P_ROWPANEL8` repacks 8 rows together in Structure-of-Arrays layout so CPU SIMD kernels stream contiguous cachelines with zero gather overhead:
+
+```powershell
+# Option A: Create a sibling .packed file (keeps original .gguf untouched)
+.\build\ramyainfer.exe pack models\Qwen3-0.6B-Q8_0.gguf
+
+# Option B: Pack in place on tight disk space (crash-safe journal + rollback)
+.\build\ramyainfer.exe pack --inplace models\Qwen3-0.6B-Q8_0.gguf
+
+# Unpack back to an exact byte-identical GGUF (verified by embedded SHA-256)
+.\build\ramyainfer.exe unpack models\Qwen3-0.6B-Q8_0.packed restored.gguf
+```
+
+> **Note:** If you pass a `.gguf` straight to `run` or `bench`, `ramyainfer` will automatically generate the sibling `.packed` file once and reuse it on every subsequent launch.
+
+---
+
+## 5. Running Inference (`run`)
+
+```powershell
+.\build\ramyainfer.exe run -m models\Qwen3-0.6B-Q8_0.packed [options]
+```
+
+### CLI Options for `run`
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-m`, `--model <path>` | *(required)* | Path to `.packed` or `.gguf` model |
+| `-p`, `--prompt <text>` | `"Hello"` | Prompt string to evaluate (UTF-8) |
+| `-n`, `--n-predict <N>` | `128` | Maximum tokens to generate |
+| `-t`, `--threads <N>` | `0` | `0` = auto hybrid P-core + standby E-core dynamic stealing *(recommended)*; `N > 0` = fixed worker count |
+| `--ctx <N>` | `4096` | KV cache context capacity (capped at model max) |
+| `--isa <tier>` | `auto` | Force JIT ISA tier: `auto`, `avx_vnni`, `avx2`, or `scalar` |
+| `--speculate` | off | Enable lossless `SuffixDecoding` multi-token verification |
+| `--profile` | off | Print per-stage latency breakdown (`qkv`, `attn`, `o`, `ffn`, `lmhead`) to `stderr` |
+
+### Example: Lossless Speculative Acceleration
+When editing code, transforming JSON/tables, or summarizing provided text, turn on `--speculate`. Output tokens are guaranteed **bit-identical** to running without `--speculate`:
+
+```powershell
+.\build\ramyainfer.exe run -m models\Qwen3-0.6B-Q8_0.packed -n 128 --speculate -p "<|im_start|>user`nRefactor struct Foo keeping field names unchanged...<|im_end|>`n<|im_start|>assistant`n"
+```
+
+---
+
+## 6. Benchmarking (`bench`)
+
+Measure exact model load, prefill (`pp`), and decode (`tg`) speed:
+
+```powershell
+.\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed -p 512 -n 128 -r 3 -t 0 --profile
+```
+
+### CLI Options for `bench`
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-m`, `--model <path>` | *(required)* | Path to `.packed` or `.gguf` model |
+| `-p <N>` | `512` | Prompt tokens per run (`pp`) |
+| `-n <N>` | `128` | Generated tokens per run (`tg`) |
+| `-r <N>` | `3` | Number of timed repetitions (after 1 warmup pass) |
+| `-t <N>` | `0` | Thread policy (`0` = auto P+E hybrid, `N` = fixed count) |
+| `--ctx <N>` | `4096` | Allocated KV context capacity (auto-raised to `p + n + 64` if smaller) |
+| `--isa <tier>` | `auto` | `auto`, `avx_vnni`, `avx2`, `scalar` |
+| `--profile` | off | Show stage-by-stage timing averages (`embd`, `qkv`, `qkn+rope+kv`, `attn`, `o`, `ffn`, `lmhead`) |
+
+### Comparing Non-VNNI (`AVX2`) vs `AVX-VNNI` on the Same CPU
+```powershell
+.\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed --isa avx2 -p 512 -n 128 -r 3
+.\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed --isa avx_vnni -p 512 -n 128 -r 3
+```
+
+---
+
+## 7. Running the Automated Verification Suites
+
+If `models\Qwen3-0.6B-Q8_0.gguf` is placed in `models\`:
+
+```powershell
+.\build\test_slice1.exe          # Hardware probe, 0% idle CPU, IoRing, MemoryGovernor, .packed SHA-256, 1000 crash trials
+.\build\test_slice2_kernels.exe  # Tokenizer, Q8 quant, AVX-VNNI & AVX2 bit-exact GEMM/GEMV, GQA=2/4 attn, norms
+.\build\test_slice2.exe          # 60-tok parity vs llama.cpp, 0.000e+00 logit invariance, SuffixDecoding, 1024 ctx
+```
+
+---
+
+## 8. Performance Tuning Tips on Windows
+
+1. **Keep `-t 0` (Auto Hybrid Mode):** On Intel 12th–14th Gen / Core Ultra laptops, 4 P-cores alone cannot saturate dual-channel DDR5 fill buffers (`~52 GB/s`). `-t 0` keeps E-cores asleep at `0.000%` idle CPU between prompts while recruiting them dynamically with a P-core tail cutoff during large projections (`56–58 GB/s` DRAM streaming and hybrid `4P+4E` prefill).
+2. **Plug in AC power for sustained runs:** Thin-and-light `45W` laptops throttle clocks after several seconds of heavy AVX prefill (`pp2048`) if running on battery or silent/eco thermal profiles.
+3. **Optional `2 MiB` Windows Large Pages (`SeLockMemoryPrivilege`):** Standard 4 KiB arenas (`hot_4k_hard_ws_min`) work for all standard users out of the box. If you grant "Lock pages in memory" (`secpol.msc`) to your Windows account and reboot, `MemoryGovernor` automatically upgrades weight allocations to `MEM_LARGE_PAGES` (`hot_large_pages`), cutting TLB misses across large models.

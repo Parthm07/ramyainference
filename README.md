@@ -1,0 +1,93 @@
+# ramyainference (`winfer`)
+
+A Windows-first, C++20 LLM inference engine designed from bare-metal physics to run dense, hybrid Gated DeltaNet, ternary (`PQ2_0` / `PTQ1_0`), and MoE models up to ~40B parameters with **zero silent quality loss** and **maximum hardware bandwidth utilization**.
+
+> Built on custom **Xbyak runtime x86-64 JIT kernels** (AVX-VNNI + non-VNNI AVX2), **Windows 11 `IoRing` async unbuffered I/O**, **zero-idle hybrid P/E scheduling**, **crash-safe SoA `.packed` containers**, and **lossless speculative decoding** (`SuffixDecoding` + upcoming `MTP`).
+
+---
+
+## Verified Status & Benchmarks (vs `llama.cpp b12669`)
+
+Currently **Slice 1 (Core Foundations)** and **Slice 2 (`Qwen3-0.6B-Q8_0` Engine + Cross-Machine `AVX2` Hardening)** are implemented and verified end-to-end on Windows 11 x64 (`13th Gen Intel Core i5-13420H`, `4P+4E`, `16 GiB DDR5-4800`, NVMe SSD). Every metric below is directly measured back-to-back in [progress.md](progress.md).
+
+### Verified Correctness Gates
+- **`test_slice1` (6/6 passed):** Xbyak W^X JIT (`VirtualAlloc RW -> VirtualProtect RX`), **`0.000%` idle CPU** over 500 ms, unbuffered `IoRing` P0–P3 (`ver=400`), `MemoryGovernor` arenas & state machine, byte-identical `.packed` SHA-256 roundtrip, and **1,000 / 1,000 crash-safety fault-injection trials (`0` corruptions)**.
+- **`test_slice2_kernels` (5/5 passed):** Pure C++20 BPE tokenizer parity (`.gguf` and `.packed`), bit-exact Q8 activation quantization, **`memcmp == 0` bit-exact matmul** against scalar reference for **both `AVX-VNNI` and forced non-VNNI `AVX2`**, zero-alloc `gqa=2` & `gqa=4` attention, and RMSNorm/RoPE/SwiGLU exactness.
+- **`test_slice2` (4/4 passed):**
+  - **100% exact 60-token greedy match** with `llama-completion.exe`
+  - **`0.000e+00` logit parity** across thread counts (`t=1` vs `t=4`) and prefill vs single-token decode across all 28 layers
+  - **Lossless `SuffixDecoding`:** `speculate=ON` is bit-identical to `speculate=OFF` (`100%` same tokens) while boosting edit-prompt decode to **`99.5 – 106.4 t/s`** (`1.49× – 1.64×` speedup)
+  - `1024`-token context prefill + decode verified
+
+### Measured Speed vs `llama.cpp b12669` (`Qwen3-0.6B-Q8_0`, `-ngl 0`)
+
+| Metric | `ramyainfer.exe` (`-t 0` auto P+E) | `llama.cpp b12669` (`-t 4`) | Delta |
+| :--- | :--- | :--- | :--- |
+| **Model Load** | **`404.4 – 456.3 ms`** | `3482.19 ms` (`llama-completion`, default ctx) | **~7.6× – 8.6× faster** |
+| **Prefill (`pp512`)** | **`503.46 ± 3.88 t/s`** (`520.85` peak run) | `403.30 ± 8.97 t/s` | **+24.8% faster** |
+| **Long Prefill (`pp2048`)** | **`313.01 ± 15.06 t/s`** | `298.84 ± 14.84 t/s` | **+4.7% faster** (45W laptop PL1) |
+| **Isolated Decode (`tg128`)** | **`66.59 ± 0.44 t/s`** (`72.47 ± 4.90` / `76.3` cool) | `59.32 ± 0.67 t/s` (`63.21` cool) | **+12.3% – +14.6% faster** |
+| **Non-VNNI `--isa avx2` Decode** | **`64.26 ± 6.39 t/s`** (`69.0` cool) | `61.19 ± 0.26 t/s` (`alderlake` VNNI) | **Beats VNNI baseline even without VNNI** |
+| **Non-VNNI `--isa avx2` Prefill** | **`394.90 ± 6.70 t/s`** | `426.20 ± 1.68 t/s` (`alderlake` VNNI) | **Full 4×3 GEMM fallback** |
+| **Speculative Edit Prompt** | **`99.51 – 106.4 t/s`** (`OFF = 60.8 – 71.2`) | `61.0 t/s` (`ngram-simple`), `45.4` (`n=2,m=8`) | **+63% over `llama-cli` ngram** |
+
+> Hardware bandwidth check (`ramyainfer.exe bench-hw`): `4P + 4E` dynamic stealing pushes 256 MB Q8_0 GEMV to **`58.17 GB/s`** and 28-layer DRAM bursts to **`56.22 GB/s`** (`98%+` of the chip's measured `56.90 GB/s` 8-thread read limit on dual-channel DDR5-4800), with `lm_head` hitting `52.3 – 56.4 GB/s`.
+
+---
+
+## Key Architecture Components
+
+- **`src/core/`** — GGUF v3 & Safetensors readers, zero-duplication crash-safe `.packed` (`WPK1FOOT`) sidecar/inplace packer with SHA-256 verification and `P_ROWPANEL8` SoA weight layout, and the hybrid P+E `ComputePool` (`WaitOnAddress` zero-idle barriers + asymmetric dynamic chunking with E-core tail cutoff).
+- **`src/jit_x86/`** — CPUID feature probe (`SSE4.2`..`AVX-VNNI`..`AVX-512`..`AVX10.2`), W^X JIT code arena, parameterized `GenGemvPanel8Gen` and `GenGemmTile4x3Gen` runtime assemblers (`AVX-VNNI` and `AVX2+FMA+F16C`), fused residual+RMSNorm+Q8, fused L1 SwiGLU→Q8, and zero-alloc GQA attention.
+- **`src/win32_io/`** — Windows 11 `IoRing` async unbuffered P0–P3 priority I/O engine with automatic overlapped Win32 fallback.
+- **`src/memory_gov/`** — Live Win32 + DXGI VRAM/RAM budget governor (`H_ram`, `B_ram`, `STEADY`/`TIGHT`/`SHED`/`EMERGENCY` arenas, optional `MEM_LARGE_PAGES`, offerable cache memory).
+- **`src/speculative/`** — Lossless O(1) bigram `SuffixDecoder` with batched 1..8 token verification.
+- **`src/models/`** — End-to-end `Qwen3` (`qwen3`) engine; **next in Slice 3:** `Ternary-Bonsai-2.5-27B` (`qwen35` hybrid Gated DeltaNet + MRoPE GQA, `PQ2_0`/`Q4_0` sub-byte LUT JIT kernels, Hadamard FWHT `block_size=1024`, `blk.64` MTP head + deferred-commit state replay, and Vulkan GPU compute).
+
+---
+
+## Quick Start (Windows 10/11 x64)
+
+### Prerequisites
+- Windows 10 or Windows 11 x64
+- Visual Studio 2022 (or Build Tools 2022) with **Desktop development with C++** (`MSVC 19.38+`)
+- CMake `>= 3.24` and Ninja
+
+*(Dependencies `xbyak` and `xxHash` are already vendored under `third_party/` — no external package manager required.)*
+
+### Build & Verify
+
+Open **PowerShell** (or **x64 Native Tools Command Prompt for VS 2022**):
+
+```powershell
+# 1. Configure & build Release in one command from PowerShell
+cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+
+# 2. Probe your CPU, hybrid topology, DDR5/RAM budget, GPU VRAM, and IoRing
+.\build\ramyainfer.exe probe
+.\build\ramyainfer.exe bench-hw
+```
+
+*(Adjust the `vcvars64.bat` path if you installed full Visual Studio Community/Pro instead of Build Tools.)*
+
+### Pack & Run a Model
+
+```powershell
+# Optional: pre-pack a Qwen3 GGUF into .packed (also auto-created if you pass .gguf directly to run/bench)
+.\build\ramyainfer.exe pack models\Qwen3-0.6B-Q8_0.gguf
+
+# Generate text (use --speculate for lossless acceleration on edits/structured text)
+.\build\ramyainfer.exe run -m models\Qwen3-0.6B-Q8_0.packed -n 128 --speculate -p "Explain how a CPU cache works."
+
+# Benchmark prefill (pp512) and decode (tg128)
+.\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed -p 512 -n 128 -r 3 -t 0 --profile
+```
+
+---
+
+## Documentation
+
+- **[Usage Guide](GUIDE.md)** — Complete step-by-step installation, CLI reference, tuning flags, troubleshooting, and testing guide.
+- **[Architecture](ARCHITECTURE.md)** — Deep technical design across CPU/GPU tiers, memory governance, packing format, and hybrid DeltaNet speculation.
+- **[Research Notes](RESEARCH.md)** — Hardware roofline calculations, upstream findings, and format specifications (`PQ2_0`, `PTQ1_0`, Hadamard, Inkling 2 Mini).
+- **[Progress Log](progress.md)** — Ground-truth verified test gates and hardware benchmark history.

@@ -1,0 +1,1076 @@
+#include "core/packed_format.hpp"
+
+#include <windows.h>
+#include <xxhash.h>
+#include <algorithm>
+#include <cstring>
+#include <map>
+
+namespace winfer {
+
+namespace {
+
+bool is_rowpanel8_candidate(const GGUFTensorInfo& t) {
+    if (t.ndims != 2 || t.dims[1] < 8) return false;
+    if (t.name == "token_embd.weight") return false;
+    const auto tr = ggml_type_traits(t.type);
+    return tr.block_bytes > 0 && (t.dims[0] % tr.block_elems == 0);
+}
+
+uint32_t parse_block_layer(std::string_view name, uint32_t& group_layer) {
+    if (name.rfind("blk.", 0) == 0) {
+        size_t p = 4;
+        uint32_t l = 0;
+        while (p < name.size() && name[p] >= '0' && name[p] <= '9') {
+            l = l * 10 + static_cast<uint32_t>(name[p] - '0');
+            ++p;
+        }
+        if (p > 4 && p < name.size() && name[p] == '.') {
+            group_layer = l;
+            return l + 1; // group 0 reserved for global/head tensors
+        }
+    }
+    group_layer = 0xFFFFFFFFu;
+    return 0;
+}
+
+Result<void> write_all(HANDLE h, const void* data, size_t bytes) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    while (bytes > 0) {
+        DWORD chunk = static_cast<DWORD>((std::min)(bytes, size_t(64 * 1024 * 1024)));
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, nullptr) || written != chunk) {
+            return fail("WriteFile failed (error " + std::to_string(GetLastError()) + ")");
+        }
+        p += chunk;
+        bytes -= chunk;
+    }
+    return {};
+}
+
+Result<void> read_at(HANDLE h, uint64_t offset, void* dst, size_t bytes) {
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+        return fail("SetFilePointerEx failed");
+    }
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    while (bytes > 0) {
+        DWORD chunk = static_cast<DWORD>((std::min)(bytes, size_t(64 * 1024 * 1024)));
+        DWORD got = 0;
+        if (!ReadFile(h, p, chunk, &got, nullptr) || got != chunk) {
+            return fail("ReadFile failed at offset " + std::to_string(offset));
+        }
+        p += chunk;
+        bytes -= chunk;
+        offset += chunk;
+    }
+    return {};
+}
+
+Result<void> write_at(HANDLE h, uint64_t offset, const void* src, size_t bytes) {
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+        return fail("SetFilePointerEx failed for write_at");
+    }
+    return write_all(h, src, bytes);
+}
+
+Result<void> posix_replace_rename(const std::wstring& src, const std::wstring& dst) {
+    HANDLE h = CreateFileW(src.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        const size_t bytes_len = dst.size() * sizeof(wchar_t);
+        std::vector<uint8_t> buf(sizeof(FILE_RENAME_INFO) + bytes_len + sizeof(wchar_t), 0);
+        auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+        info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        info->RootDirectory = nullptr;
+        info->FileNameLength = static_cast<DWORD>(bytes_len);
+        std::memcpy(info->FileName, dst.data(), bytes_len);
+        BOOL ok = SetFileInformationByHandle(h, FileRenameInfoEx, info, static_cast<DWORD>(buf.size()));
+        CloseHandle(h);
+        if (ok) return {};
+    }
+    if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return fail("Failed to rename " + std::string("source -> packed"));
+    }
+    return {};
+}
+
+uint64_t compute_footer_xxh3(const WpkFooter& f) {
+    return XXH3_64bits(&f, offsetof(WpkFooter, footer_xxh3));
+}
+
+Result<void> verify_packed_hash(const PackedFile& pf, const Sha256Digest& expected) {
+    HANDLE h = CreateFileW(pf.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return fail("Cannot reopen .packed for SHA-256 verify");
+
+    Sha256Hasher hasher;
+    if (auto r = hasher.init(); !r) { CloseHandle(h); return r.error(); }
+
+    const uint64_t data_off = pf.footer.src_data_offset;
+    const uint64_t src_size = pf.footer.src_file_bytes;
+    const bool inplace = (pf.footer.flags & WPK_FLAG_INPLACE) != 0;
+
+    // 1. Hash original GGUF header [0 .. data_off)
+    std::vector<uint8_t> hdr(static_cast<size_t>(data_off));
+    const uint64_t hdr_read_off = inplace ? 0ull : pf.footer.hdr_copy_off;
+    if (auto r = read_at(h, hdr_read_off, hdr.data(), hdr.size()); !r) {
+        CloseHandle(h);
+        return r.error();
+    }
+    if (auto r = hasher.update(hdr.data(), hdr.size()); !r) {
+        CloseHandle(h);
+        return r.error();
+    }
+
+    // 2. Stream tensors in ascending src_off order, hashing inter-tensor alignment zero-pads if any.
+    std::vector<const WpkTensor*> ordered;
+    ordered.reserve(pf.tensors.size());
+    for (const auto& t : pf.tensors) ordered.push_back(&t);
+    std::sort(ordered.begin(), ordered.end(), [](const WpkTensor* a, const WpkTensor* b) {
+        return a->src_off < b->src_off;
+    });
+
+    uint64_t cursor = data_off;
+    std::vector<uint8_t> packed_buf;
+    std::vector<uint8_t> raw_buf;
+    std::vector<uint8_t> zero_pad(4096, 0);
+
+    for (const WpkTensor* t : ordered) {
+        if (t->src_off > cursor) {
+            uint64_t gap = t->src_off - cursor;
+            while (gap > 0) {
+                size_t chunk = static_cast<size_t>((std::min)(gap, static_cast<uint64_t>(zero_pad.size())));
+                if (inplace) {
+                    if (auto r = read_at(h, cursor, zero_pad.data(), chunk); !r) { CloseHandle(h); return r.error(); }
+                    if (auto r = hasher.update(zero_pad.data(), chunk); !r) { CloseHandle(h); return r.error(); }
+                } else {
+                    std::fill(zero_pad.begin(), zero_pad.begin() + chunk, 0);
+                    if (auto r = hasher.update(zero_pad.data(), chunk); !r) { CloseHandle(h); return r.error(); }
+                }
+                cursor += chunk;
+                gap -= chunk;
+            }
+        }
+        packed_buf.resize(static_cast<size_t>(t->bytes));
+        if (auto r = read_at(h, t->off, packed_buf.data(), packed_buf.size()); !r) {
+            CloseHandle(h);
+            return r.error();
+        }
+        const XXH128_hash_t xh = XXH3_128bits(packed_buf.data(), packed_buf.size());
+        if (xh.low64 != t->xxh3_lo || xh.high64 != t->xxh3_hi) {
+            CloseHandle(h);
+            return fail("XXH3-128 checksum mismatch on packed tensor");
+        }
+        if (t->pack_type == P_ROWPANEL8) {
+            raw_buf.resize(static_cast<size_t>(t->src_bytes));
+            unpack_rowpanel8(packed_buf.data(), raw_buf.data(), t->shape[0], t->shape[1],
+                             static_cast<GGMLType>(t->src_type));
+            if (auto r = hasher.update(raw_buf.data(), raw_buf.size()); !r) {
+                CloseHandle(h);
+                return r.error();
+            }
+        } else {
+            if (auto r = hasher.update(packed_buf.data(), packed_buf.size()); !r) {
+                CloseHandle(h);
+                return r.error();
+            }
+        }
+        cursor = t->src_off + t->src_bytes;
+    }
+
+    if (src_size > cursor) {
+        uint64_t tail = src_size - cursor;
+        while (tail > 0) {
+            size_t chunk = static_cast<size_t>((std::min)(tail, static_cast<uint64_t>(zero_pad.size())));
+            if (inplace) {
+                if (auto r = read_at(h, cursor, zero_pad.data(), chunk); !r) { CloseHandle(h); return r.error(); }
+            } else {
+                std::fill(zero_pad.begin(), zero_pad.begin() + chunk, 0);
+            }
+            if (auto r = hasher.update(zero_pad.data(), chunk); !r) { CloseHandle(h); return r.error(); }
+            cursor += chunk;
+            tail -= chunk;
+        }
+    }
+    CloseHandle(h);
+
+    auto digest = hasher.finish();
+    if (!digest) return digest.error();
+    if (*digest != expected) {
+        return fail("Packed stream-unpack SHA-256 verification failed: " + sha256_hex(*digest) +
+                    " != " + sha256_hex(expected));
+    }
+    return {};
+}
+
+// Journal binary structures for crash-safe --pack-inplace
+#pragma pack(push, 1)
+struct WpkJournalHeader {
+    char     magic[8];        // "WPKJRNL1"
+    uint64_t src_file_bytes;
+    uint64_t src_data_offset;
+    uint32_t n_groups;
+    uint32_t pad;
+    uint8_t  source_sha256[32];
+};
+
+enum WpkJournalGroupState : uint32_t {
+    JGRP_PENDING   = 0,
+    JGRP_JOURNALED = 1,
+    JGRP_COMMITTED = 2,
+};
+
+struct WpkJournalGroupEntry {
+    uint32_t group_id;
+    uint32_t state;
+    uint64_t src_off;
+    uint64_t src_bytes;
+    uint64_t j_backup_off;
+};
+#pragma pack(pop)
+
+} // namespace
+
+void pack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t rows, GGMLType type) {
+    const auto tr = ggml_type_traits(type);
+    const size_t kb_bytes = tr.block_bytes;
+    const size_t n_kb = static_cast<size_t>(cols / tr.block_elems);
+    const size_t row_bytes = n_kb * kb_bytes;
+    const size_t full_panels = static_cast<size_t>(rows / 8);
+    const size_t tail_rows = static_cast<size_t>(rows % 8);
+
+    auto pack_group = [&](size_t base_r, size_t lanes, size_t& dst_off) {
+        if (type == GGMLType::Q8_0) {
+            // SoA per K-block: [uint16_t d[lanes]] followed by [int8_t qs[lanes][32] ^ 0x80].
+            // Exact 1:1 bijection (same 34*lanes bytes) enabling 1-load vcvtph2ps + direct vpdpbusd.
+            for (size_t kb = 0; kb < n_kb; ++kb) {
+                const size_t kb_off = kb * 34;
+                uint16_t* dst_d = reinterpret_cast<uint16_t*>(dst + dst_off);
+                uint8_t* dst_q = dst + dst_off + lanes * 2;
+                for (size_t lane = 0; lane < lanes; ++lane) {
+                    const uint8_t* blk = src + (base_r + lane) * row_bytes + kb_off;
+                    std::memcpy(&dst_d[lane], blk, 2);
+                    for (size_t i = 0; i < 32; ++i) {
+                        dst_q[lane * 32 + i] = static_cast<uint8_t>(blk[2 + i] ^ 0x80u);
+                    }
+                }
+                dst_off += lanes * 34;
+            }
+            return;
+        }
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            const size_t kb_off = kb * kb_bytes;
+            for (size_t lane = 0; lane < lanes; ++lane) {
+                std::memcpy(dst + dst_off, src + (base_r + lane) * row_bytes + kb_off, kb_bytes);
+                dst_off += kb_bytes;
+            }
+        }
+    };
+
+    size_t dst_off = 0;
+    for (size_t p = 0; p < full_panels; ++p) {
+        pack_group(p * 8, 8, dst_off);
+    }
+    if (tail_rows > 0) {
+        pack_group(full_panels * 8, tail_rows, dst_off);
+    }
+}
+
+void unpack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t rows, GGMLType type) {
+    const auto tr = ggml_type_traits(type);
+    const size_t kb_bytes = tr.block_bytes;
+    const size_t n_kb = static_cast<size_t>(cols / tr.block_elems);
+    const size_t row_bytes = n_kb * kb_bytes;
+    const size_t full_panels = static_cast<size_t>(rows / 8);
+    const size_t tail_rows = static_cast<size_t>(rows % 8);
+
+    auto unpack_group = [&](size_t base_r, size_t lanes, size_t& src_off) {
+        if (type == GGMLType::Q8_0) {
+            for (size_t kb = 0; kb < n_kb; ++kb) {
+                const size_t kb_off = kb * 34;
+                const uint16_t* src_d = reinterpret_cast<const uint16_t*>(src + src_off);
+                const uint8_t* src_q = src + src_off + lanes * 2;
+                for (size_t lane = 0; lane < lanes; ++lane) {
+                    uint8_t* blk = dst + (base_r + lane) * row_bytes + kb_off;
+                    std::memcpy(blk, &src_d[lane], 2);
+                    for (size_t i = 0; i < 32; ++i) {
+                        blk[2 + i] = static_cast<uint8_t>(src_q[lane * 32 + i] ^ 0x80u);
+                    }
+                }
+                src_off += lanes * 34;
+            }
+            return;
+        }
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            const size_t kb_off = kb * kb_bytes;
+            for (size_t lane = 0; lane < lanes; ++lane) {
+                std::memcpy(dst + (base_r + lane) * row_bytes + kb_off, src + src_off, kb_bytes);
+                src_off += kb_bytes;
+            }
+        }
+    };
+
+    size_t src_off = 0;
+    for (size_t p = 0; p < full_panels; ++p) {
+        unpack_group(p * 8, 8, src_off);
+    }
+    if (tail_rows > 0) {
+        unpack_group(full_panels * 8, tail_rows, src_off);
+    }
+}
+
+Result<PackedFile> PackedFile::open(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return fail("Cannot open .packed file");
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(h, &fsz) || static_cast<uint64_t>(fsz.QuadPart) < sizeof(WpkFooter)) {
+        CloseHandle(h);
+        return fail(".packed file too small");
+    }
+    const uint64_t total_bytes = static_cast<uint64_t>(fsz.QuadPart);
+    PackedFile pf;
+    pf.path = path;
+
+    if (auto r = read_at(h, total_bytes - sizeof(WpkFooter), &pf.footer, sizeof(WpkFooter)); !r) {
+        CloseHandle(h);
+        return r.error();
+    }
+    if (std::memcmp(pf.footer.magic, "WPK1FOOT", 8) != 0) {
+        CloseHandle(h);
+        return fail("Bad .packed footer magic");
+    }
+    if (pf.footer.file_bytes != total_bytes) {
+        CloseHandle(h);
+        return fail(".packed file size mismatch");
+    }
+    if (compute_footer_xxh3(pf.footer) != pf.footer.footer_xxh3) {
+        CloseHandle(h);
+        return fail(".packed footer XXH3 checksum mismatch");
+    }
+
+    pf.groups.resize(pf.footer.n_groups);
+    if (pf.footer.n_groups > 0) {
+        if (auto r = read_at(h, pf.footer.group_off, pf.groups.data(), pf.groups.size() * sizeof(WpkGroup)); !r) {
+            CloseHandle(h); return r.error();
+        }
+    }
+    pf.tensors.resize(pf.footer.n_tensors);
+    if (pf.footer.n_tensors > 0) {
+        if (auto r = read_at(h, pf.footer.dir_off, pf.tensors.data(), pf.footer.dir_bytes); !r) {
+            CloseHandle(h); return r.error();
+        }
+    }
+    pf.str_table.resize(static_cast<size_t>(pf.footer.str_bytes));
+    if (pf.footer.str_bytes > 0) {
+        if (auto r = read_at(h, pf.footer.str_off, pf.str_table.data(), pf.str_table.size()); !r) {
+            CloseHandle(h); return r.error();
+        }
+    }
+    pf.meta_json.resize(static_cast<size_t>(pf.footer.meta_bytes));
+    if (pf.footer.meta_bytes > 0) {
+        if (auto r = read_at(h, pf.footer.meta_off, pf.meta_json.data(), pf.meta_json.size()); !r) {
+            CloseHandle(h); return r.error();
+        }
+    }
+    CloseHandle(h);
+    return pf;
+}
+
+std::string_view PackedFile::tensor_name(const WpkTensor& t) const {
+    if (static_cast<size_t>(t.name_off) + t.name_len > str_table.size()) return {};
+    return std::string_view(str_table.data() + t.name_off, t.name_len);
+}
+
+const WpkTensor* PackedFile::find_tensor(std::string_view name) const {
+    for (const auto& t : tensors) {
+        if (tensor_name(t) == name) return &t;
+    }
+    return nullptr;
+}
+
+Result<PackStats> pack_gguf_sidecar(const std::wstring& src_gguf, const std::wstring& out_packed) {
+    auto gf_r = GGUFFile::open(src_gguf);
+    if (!gf_r) return gf_r.error();
+    const auto& gf = *gf_r;
+
+    auto sha_r = sha256_file(src_gguf);
+    if (!sha_r) return sha_r.error();
+
+    HANDLE hs = CreateFileW(src_gguf.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hs == INVALID_HANDLE_VALUE) return fail("Cannot open source GGUF");
+
+    std::wstring tmp_path = out_packed + L".tmp";
+    HANDLE hd = CreateFileW(tmp_path.c_str(), GENERIC_WRITE | GENERIC_READ, 0, nullptr, CREATE_ALWAYS,
+                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hd == INVALID_HANDLE_VALUE) { CloseHandle(hs); return fail("Cannot create sidecar output"); }
+
+    uint64_t bytes_written = 0;
+    // 1. 4 KiB "WPKS" prologue
+    std::vector<uint8_t> prologue(4096, 0);
+    std::memcpy(prologue.data(), "WPKS", 4);
+    if (auto r = write_all(hd, prologue.data(), prologue.size()); !r) {
+        CloseHandle(hs); CloseHandle(hd); DeleteFileW(tmp_path.c_str()); return r.error();
+    }
+    bytes_written += 4096;
+
+    // 2. Copy original GGUF header [0 .. data_offset) padded to 4 KiB
+    const uint64_t hdr_copy_off = bytes_written;
+    std::vector<uint8_t> hdr_bytes(static_cast<size_t>(gf.data_offset));
+    if (auto r = read_at(hs, 0, hdr_bytes.data(), hdr_bytes.size()); !r) {
+        CloseHandle(hs); CloseHandle(hd); DeleteFileW(tmp_path.c_str()); return r.error();
+    }
+    if (auto r = write_all(hd, hdr_bytes.data(), hdr_bytes.size()); !r) {
+        CloseHandle(hs); CloseHandle(hd); DeleteFileW(tmp_path.c_str()); return r.error();
+    }
+    bytes_written += hdr_bytes.size();
+    const uint64_t pad_after_hdr = align_up(bytes_written, 4096) - bytes_written;
+    if (pad_after_hdr > 0) {
+        std::vector<uint8_t> zeros(pad_after_hdr, 0);
+        write_all(hd, zeros.data(), zeros.size());
+        bytes_written += pad_after_hdr;
+    }
+
+    // 3. Bucket tensors by layer group
+    std::map<uint32_t, std::vector<const GGUFTensorInfo*>> by_group;
+    for (const auto& t : gf.tensors) {
+        uint32_t dummy_layer = 0;
+        uint32_t gid = parse_block_layer(t.name, dummy_layer);
+        by_group[gid].push_back(&t);
+    }
+
+    std::vector<WpkGroup> groups;
+    std::vector<WpkTensor> wpk_tensors;
+    wpk_tensors.reserve(gf.tensors.size());
+    std::string str_table;
+    std::vector<uint8_t> raw_buf, pack_buf;
+
+    for (const auto& [gid, list] : by_group) {
+        const uint64_t grp_off = bytes_written;
+        uint32_t grp_layer = 0xFFFFFFFFu;
+        uint64_t src_min = UINT64_MAX;
+        uint64_t src_max = 0;
+
+        for (const GGUFTensorInfo* gt : list) {
+            uint32_t t_layer = 0xFFFFFFFFu;
+            parse_block_layer(gt->name, t_layer);
+            if (grp_layer == 0xFFFFFFFFu) grp_layer = t_layer;
+            src_min = (std::min)(src_min, gt->file_offset);
+            src_max = (std::max)(src_max, gt->file_offset + gt->byte_size);
+
+            raw_buf.resize(static_cast<size_t>(gt->byte_size));
+            if (auto r = read_at(hs, gt->file_offset, raw_buf.data(), raw_buf.size()); !r) {
+                CloseHandle(hs); CloseHandle(hd); DeleteFileW(tmp_path.c_str()); return r.error();
+            }
+
+            WpkTensor wt{};
+            wt.name_off = static_cast<uint32_t>(str_table.size());
+            wt.name_len = static_cast<uint32_t>(gt->name.size());
+            str_table.append(gt->name);
+            wt.kind = (gt->name == "token_embd.weight") ? WPK_KIND_EMBEDDING :
+                      (gt->ndims == 1 ? WPK_KIND_NORM : WPK_KIND_WEIGHT);
+            wt.src_type = static_cast<uint16_t>(gt->type);
+            wt.ndim = static_cast<uint16_t>(gt->ndims);
+            for (uint32_t d = 0; d < 4; ++d) wt.shape[d] = gt->dims[d];
+            wt.layer = t_layer;
+            wt.expert = 0xFFFFFFFFu;
+            wt.group_id = gid;
+            wt.tier_hint = (gt->name == "token_embd.weight") ? 3 : 2;
+            wt.off = bytes_written;
+            wt.bytes = gt->byte_size;
+            wt.src_off = gt->file_offset;
+            wt.src_bytes = gt->byte_size;
+            wt.kblock = ggml_type_traits(gt->type).block_elems;
+
+            const uint8_t* payload_ptr = raw_buf.data();
+            if (is_rowpanel8_candidate(*gt)) {
+                pack_buf.resize(raw_buf.size());
+                pack_rowpanel8(raw_buf.data(), pack_buf.data(), gt->dims[0], gt->dims[1], gt->type);
+                payload_ptr = pack_buf.data();
+                wt.pack_type = P_ROWPANEL8;
+                wt.panel_rows = 8;
+            } else {
+                wt.pack_type = P_IDENTITY;
+                wt.panel_rows = 1;
+            }
+            const XXH128_hash_t xh = XXH3_128bits(payload_ptr, static_cast<size_t>(wt.bytes));
+            wt.xxh3_lo = xh.low64;
+            wt.xxh3_hi = xh.high64;
+
+            if (auto r = write_all(hd, payload_ptr, static_cast<size_t>(wt.bytes)); !r) {
+                CloseHandle(hs); CloseHandle(hd); DeleteFileW(tmp_path.c_str()); return r.error();
+            }
+            bytes_written += wt.bytes;
+            // 32-byte pad inside group
+            const uint64_t tpad = align_up(bytes_written, 32) - bytes_written;
+            if (tpad > 0) {
+                uint8_t z[32]{};
+                write_all(hd, z, tpad);
+                bytes_written += tpad;
+            }
+            wpk_tensors.push_back(wt);
+        }
+
+        // Pad group end to 4 KiB
+        const uint64_t gpad = align_up(bytes_written, 4096) - bytes_written;
+        if (gpad > 0) {
+            std::vector<uint8_t> zeros(gpad, 0);
+            write_all(hd, zeros.data(), zeros.size());
+            bytes_written += gpad;
+        }
+        groups.push_back(WpkGroup{gid, grp_layer, grp_off, bytes_written - grp_off, src_min, src_max - src_min});
+    }
+    CloseHandle(hs);
+
+    const std::string meta_json = dump_json(gf.metadata_as_json());
+
+    const uint64_t group_off = bytes_written;
+    if (!groups.empty()) {
+        write_all(hd, groups.data(), groups.size() * sizeof(WpkGroup));
+        bytes_written += groups.size() * sizeof(WpkGroup);
+    }
+    const uint64_t dir_off = bytes_written;
+    const uint64_t dir_bytes = wpk_tensors.size() * sizeof(WpkTensor);
+    if (!wpk_tensors.empty()) {
+        write_all(hd, wpk_tensors.data(), dir_bytes);
+        bytes_written += dir_bytes;
+    }
+    const uint64_t str_off = bytes_written;
+    if (!str_table.empty()) {
+        write_all(hd, str_table.data(), str_table.size());
+        bytes_written += str_table.size();
+    }
+    const uint64_t meta_off = bytes_written;
+    if (!meta_json.empty()) {
+        write_all(hd, meta_json.data(), meta_json.size());
+        bytes_written += meta_json.size();
+    }
+
+    const uint64_t foot_pad = align_up(bytes_written, 4096) - bytes_written;
+    if (foot_pad > 0) {
+        std::vector<uint8_t> zeros(foot_pad, 0);
+        write_all(hd, zeros.data(), zeros.size());
+        bytes_written += foot_pad;
+    }
+
+    WpkFooter foot{};
+    std::memcpy(foot.magic, "WPK1FOOT", 8);
+    foot.ver_major = 1;
+    foot.ver_minor = 0;
+    foot.flags = gf.find_kv("prism.hadamard.version") ? WPK_FLAG_HADAMARD_MODEL : 0u;
+    foot.file_bytes = bytes_written + sizeof(WpkFooter);
+    foot.dir_off = dir_off;
+    foot.dir_bytes = dir_bytes;
+    foot.str_off = str_off;
+    foot.str_bytes = str_table.size();
+    foot.meta_off = meta_off;
+    foot.meta_bytes = meta_json.size();
+    foot.group_off = group_off;
+    foot.n_groups = static_cast<uint32_t>(groups.size());
+    foot.n_tensors = static_cast<uint32_t>(wpk_tensors.size());
+    std::memcpy(foot.source_sha256, sha_r->data(), 32);
+    std::memcpy(foot.pack_profile, "ROW8_GGUF_V1", 12);
+    foot.page_align = 4096;
+    foot.src_file_bytes = gf.file_bytes;
+    foot.src_data_offset = gf.data_offset;
+    foot.hdr_copy_off = hdr_copy_off;
+    foot.hdr_copy_bytes = gf.data_offset;
+    foot.footer_xxh3 = compute_footer_xxh3(foot);
+
+    if (auto r = write_all(hd, &foot, sizeof(foot)); !r) {
+        CloseHandle(hd); DeleteFileW(tmp_path.c_str()); return r.error();
+    }
+    bytes_written += sizeof(foot);
+    FlushFileBuffers(hd);
+    CloseHandle(hd);
+
+    auto pf = PackedFile::open(tmp_path);
+    if (!pf) { DeleteFileW(tmp_path.c_str()); return pf.error(); }
+    if (auto vr = verify_packed_hash(*pf, *sha_r); !vr) {
+        DeleteFileW(tmp_path.c_str());
+        return vr.error();
+    }
+    if (auto rr = posix_replace_rename(tmp_path, out_packed); !rr) {
+        DeleteFileW(tmp_path.c_str());
+        return rr.error();
+    }
+
+    PackStats st{};
+    st.src_bytes = gf.file_bytes;
+    st.packed_bytes = foot.file_bytes;
+    st.bytes_written = bytes_written;
+    st.n_tensors = foot.n_tensors;
+    st.n_groups = foot.n_groups;
+    st.source_sha256 = *sha_r;
+    st.verified = true;
+    return st;
+}
+
+Result<PackStats> pack_gguf_inplace(const std::wstring& src_gguf,
+                                    const std::wstring& out_packed,
+                                    const PackFaultHook& fault_hook) {
+    auto gf_r = GGUFFile::open(src_gguf);
+    if (!gf_r) return gf_r.error();
+    const auto& gf = *gf_r;
+
+    auto sha_r = sha256_file(src_gguf);
+    if (!sha_r) return sha_r.error();
+
+    // Build contiguous layer-ordered tensor spans over [data_offset, file_bytes)
+    std::map<uint32_t, std::vector<const GGUFTensorInfo*>> by_group;
+    for (const auto& t : gf.tensors) {
+        uint32_t dummy = 0;
+        uint32_t gid = parse_block_layer(t.name, dummy);
+        by_group[gid].push_back(&t);
+    }
+
+    struct InplaceGroupPlan {
+        uint32_t gid = 0;
+        uint32_t layer = 0xFFFFFFFFu;
+        uint64_t min_off = UINT64_MAX;
+        uint64_t max_end = 0;
+        std::vector<const GGUFTensorInfo*> tensors;
+    };
+    std::vector<InplaceGroupPlan> plans;
+    for (const auto& [gid, list] : by_group) {
+        InplaceGroupPlan p;
+        p.gid = gid;
+        p.tensors = list;
+        for (const auto* t : list) {
+            if (p.layer == 0xFFFFFFFFu) parse_block_layer(t->name, p.layer);
+            p.min_off = (std::min)(p.min_off, t->file_offset);
+            p.max_end = (std::max)(p.max_end, t->file_offset + t->byte_size);
+        }
+        plans.push_back(std::move(p));
+    }
+
+    const std::wstring journal_path = src_gguf + L".wpkj";
+    HANDLE hj = CreateFileW(journal_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (hj == INVALID_HANDLE_VALUE) return fail("Cannot create .wpkj journal");
+
+    WpkJournalHeader jh{};
+    std::memcpy(jh.magic, "WPKJRNL1", 8);
+    jh.src_file_bytes = gf.file_bytes;
+    jh.src_data_offset = gf.data_offset;
+    jh.n_groups = static_cast<uint32_t>(plans.size());
+    std::memcpy(jh.source_sha256, sha_r->data(), 32);
+
+    const uint64_t jentries_off = sizeof(WpkJournalHeader);
+    std::vector<WpkJournalGroupEntry> jentries(plans.size());
+    uint64_t j_cursor = jentries_off + plans.size() * sizeof(WpkJournalGroupEntry);
+    for (size_t i = 0; i < plans.size(); ++i) {
+        jentries[i].group_id = plans[i].gid;
+        jentries[i].state = JGRP_PENDING;
+        jentries[i].src_off = plans[i].min_off;
+        jentries[i].src_bytes = plans[i].max_end - plans[i].min_off;
+        jentries[i].j_backup_off = j_cursor;
+        j_cursor += jentries[i].src_bytes;
+    }
+
+    if (auto r = write_at(hj, 0, &jh, sizeof(jh)); !r) { CloseHandle(hj); return r.error(); }
+    if (!jentries.empty()) {
+        if (auto r = write_at(hj, jentries_off, jentries.data(), jentries.size() * sizeof(WpkJournalGroupEntry)); !r) {
+            CloseHandle(hj); return r.error();
+        }
+    }
+    FlushFileBuffers(hj);
+
+    HANDLE hs = CreateFileW(src_gguf.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (hs == INVALID_HANDLE_VALUE) { CloseHandle(hj); return fail("Cannot open source GGUF RW"); }
+
+    uint64_t bytes_written = 0;
+    std::vector<WpkGroup> groups;
+    std::vector<WpkTensor> wpk_tensors;
+    wpk_tensors.reserve(gf.tensors.size());
+    std::string str_table;
+    std::vector<uint8_t> grp_orig, grp_new;
+    uint32_t step = 0;
+
+    auto abort_sim = [&](uint32_t s) -> bool {
+        return fault_hook && !fault_hook(s);
+    };
+
+    for (size_t gi = 0; gi < plans.size(); ++gi) {
+        const auto& pl = plans[gi];
+        const uint64_t span = pl.max_end - pl.min_off;
+        grp_orig.resize(static_cast<size_t>(span));
+        if (auto r = read_at(hs, pl.min_off, grp_orig.data(), grp_orig.size()); !r) {
+            CloseHandle(hs); CloseHandle(hj); return r.error();
+        }
+
+        // Write original group bytes to journal + flush
+        if (auto r = write_at(hj, jentries[gi].j_backup_off, grp_orig.data(), grp_orig.size()); !r) {
+            CloseHandle(hs); CloseHandle(hj); return r.error();
+        }
+        FlushFileBuffers(hj);
+        if (abort_sim(++step)) { CloseHandle(hs); CloseHandle(hj); return fail("Simulated crash during journal backup"); }
+
+        jentries[gi].state = JGRP_JOURNALED;
+        if (auto r = write_at(hj, jentries_off + gi * sizeof(WpkJournalGroupEntry),
+                              &jentries[gi], sizeof(WpkJournalGroupEntry)); !r) {
+            CloseHandle(hs); CloseHandle(hj); return r.error();
+        }
+        FlushFileBuffers(hj);
+        if (abort_sim(++step)) { CloseHandle(hs); CloseHandle(hj); return fail("Simulated crash before group overwrite"); }
+
+        // Transform in memory
+        grp_new = grp_orig;
+        for (const GGUFTensorInfo* gt : pl.tensors) {
+            uint32_t t_layer = 0xFFFFFFFFu;
+            parse_block_layer(gt->name, t_layer);
+            const size_t rel = static_cast<size_t>(gt->file_offset - pl.min_off);
+
+            WpkTensor wt{};
+            wt.name_off = static_cast<uint32_t>(str_table.size());
+            wt.name_len = static_cast<uint32_t>(gt->name.size());
+            str_table.append(gt->name);
+            wt.kind = (gt->name == "token_embd.weight") ? WPK_KIND_EMBEDDING :
+                      (gt->ndims == 1 ? WPK_KIND_NORM : WPK_KIND_WEIGHT);
+            wt.src_type = static_cast<uint16_t>(gt->type);
+            wt.ndim = static_cast<uint16_t>(gt->ndims);
+            for (uint32_t d = 0; d < 4; ++d) wt.shape[d] = gt->dims[d];
+            wt.layer = t_layer;
+            wt.expert = 0xFFFFFFFFu;
+            wt.group_id = pl.gid;
+            wt.tier_hint = (gt->name == "token_embd.weight") ? 3 : 2;
+            wt.off = gt->file_offset;
+            wt.bytes = gt->byte_size;
+            wt.src_off = gt->file_offset;
+            wt.src_bytes = gt->byte_size;
+            wt.kblock = ggml_type_traits(gt->type).block_elems;
+
+            if (is_rowpanel8_candidate(*gt)) {
+                pack_rowpanel8(grp_orig.data() + rel, grp_new.data() + rel, gt->dims[0], gt->dims[1], gt->type);
+                wt.pack_type = P_ROWPANEL8;
+                wt.panel_rows = 8;
+            } else {
+                wt.pack_type = P_IDENTITY;
+                wt.panel_rows = 1;
+            }
+            const XXH128_hash_t xh = XXH3_128bits(grp_new.data() + rel, static_cast<size_t>(wt.bytes));
+            wt.xxh3_lo = xh.low64;
+            wt.xxh3_hi = xh.high64;
+            wpk_tensors.push_back(wt);
+        }
+
+        // Overwrite exact byte range in source
+        if (auto r = write_at(hs, pl.min_off, grp_new.data(), grp_new.size()); !r) {
+            CloseHandle(hs); CloseHandle(hj); return r.error();
+        }
+        FlushFileBuffers(hs);
+        bytes_written += grp_new.size();
+        if (abort_sim(++step)) { CloseHandle(hs); CloseHandle(hj); return fail("Simulated crash after group overwrite"); }
+
+        jentries[gi].state = JGRP_COMMITTED;
+        if (auto r = write_at(hj, jentries_off + gi * sizeof(WpkJournalGroupEntry),
+                              &jentries[gi], sizeof(WpkJournalGroupEntry)); !r) {
+            CloseHandle(hs); CloseHandle(hj); return r.error();
+        }
+        FlushFileBuffers(hj);
+        groups.push_back(WpkGroup{pl.gid, pl.layer, pl.min_off, span, pl.min_off, span});
+    }
+
+    if (abort_sim(++step)) { CloseHandle(hs); CloseHandle(hj); return fail("Simulated crash before trailer append"); }
+
+    uint64_t tail_off = gf.file_bytes;
+    const uint64_t tail_pad = align_up(tail_off, 4096) - tail_off;
+    if (tail_pad > 0) {
+        std::vector<uint8_t> zeros(tail_pad, 0);
+        write_at(hs, tail_off, zeros.data(), zeros.size());
+        tail_off += tail_pad;
+        bytes_written += tail_pad;
+    }
+
+    const std::string meta_json = dump_json(gf.metadata_as_json());
+    const uint64_t group_off = tail_off;
+    if (!groups.empty()) {
+        write_at(hs, tail_off, groups.data(), groups.size() * sizeof(WpkGroup));
+        tail_off += groups.size() * sizeof(WpkGroup);
+        bytes_written += groups.size() * sizeof(WpkGroup);
+    }
+    const uint64_t dir_off = tail_off;
+    const uint64_t dir_bytes = wpk_tensors.size() * sizeof(WpkTensor);
+    if (!wpk_tensors.empty()) {
+        write_at(hs, tail_off, wpk_tensors.data(), dir_bytes);
+        tail_off += dir_bytes;
+        bytes_written += dir_bytes;
+    }
+    const uint64_t str_off = tail_off;
+    if (!str_table.empty()) {
+        write_at(hs, tail_off, str_table.data(), str_table.size());
+        tail_off += str_table.size();
+        bytes_written += str_table.size();
+    }
+    const uint64_t meta_off = tail_off;
+    if (!meta_json.empty()) {
+        write_at(hs, tail_off, meta_json.data(), meta_json.size());
+        tail_off += meta_json.size();
+        bytes_written += meta_json.size();
+    }
+
+    const uint64_t foot_pad = align_up(tail_off, 4096) - tail_off;
+    if (foot_pad > 0) {
+        std::vector<uint8_t> zeros(foot_pad, 0);
+        write_at(hs, tail_off, zeros.data(), zeros.size());
+        tail_off += foot_pad;
+        bytes_written += foot_pad;
+    }
+
+    WpkFooter foot{};
+    std::memcpy(foot.magic, "WPK1FOOT", 8);
+    foot.ver_major = 1;
+    foot.ver_minor = 0;
+    foot.flags = WPK_FLAG_INPLACE | (gf.find_kv("prism.hadamard.version") ? WPK_FLAG_HADAMARD_MODEL : 0u);
+    foot.file_bytes = tail_off + sizeof(WpkFooter);
+    foot.dir_off = dir_off;
+    foot.dir_bytes = dir_bytes;
+    foot.str_off = str_off;
+    foot.str_bytes = str_table.size();
+    foot.meta_off = meta_off;
+    foot.meta_bytes = meta_json.size();
+    foot.group_off = group_off;
+    foot.n_groups = static_cast<uint32_t>(groups.size());
+    foot.n_tensors = static_cast<uint32_t>(wpk_tensors.size());
+    std::memcpy(foot.source_sha256, sha_r->data(), 32);
+    std::memcpy(foot.pack_profile, "ROW8_INPLACE_V1", 15);
+    foot.page_align = 4096;
+    foot.src_file_bytes = gf.file_bytes;
+    foot.src_data_offset = gf.data_offset;
+    foot.hdr_copy_off = 0;
+    foot.hdr_copy_bytes = gf.data_offset;
+    foot.footer_xxh3 = compute_footer_xxh3(foot);
+
+    if (auto r = write_at(hs, tail_off, &foot, sizeof(foot)); !r) {
+        CloseHandle(hs); CloseHandle(hj); return r.error();
+    }
+    FlushFileBuffers(hs);
+    bytes_written += sizeof(foot);
+    CloseHandle(hs);
+    CloseHandle(hj);
+
+    if (abort_sim(++step)) { return fail("Simulated crash before final verification/rename"); }
+
+    auto pf = PackedFile::open(src_gguf);
+    if (!pf) return pf.error();
+    if (auto vr = verify_packed_hash(*pf, *sha_r); !vr) {
+        recover_inplace_journal(src_gguf, out_packed);
+        return vr.error();
+    }
+
+    if (abort_sim(++step)) { return fail("Simulated crash before POSIX rename"); }
+
+    if (src_gguf != out_packed) {
+        if (auto rr = posix_replace_rename(src_gguf, out_packed); !rr) return rr.error();
+    }
+    DeleteFileW(journal_path.c_str());
+
+    PackStats st{};
+    st.src_bytes = gf.file_bytes;
+    st.packed_bytes = foot.file_bytes;
+    st.bytes_written = bytes_written;
+    st.n_tensors = foot.n_tensors;
+    st.n_groups = foot.n_groups;
+    st.source_sha256 = *sha_r;
+    st.verified = true;
+    return st;
+}
+
+Result<bool> recover_inplace_journal(const std::wstring& src_gguf, const std::wstring& out_packed) {
+    const std::wstring journal_path = src_gguf + L".wpkj";
+    DWORD attr = GetFileAttributesW(journal_path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        // Check if out_packed already exists cleanly
+        if (GetFileAttributesW(out_packed.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            auto pf = PackedFile::open(out_packed);
+            if (pf) return true;
+        }
+        return false;
+    }
+
+    HANDLE hj = CreateFileW(journal_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hj == INVALID_HANDLE_VALUE) return fail("Cannot open journal for recovery");
+
+    WpkJournalHeader jh{};
+    if (auto r = read_at(hj, 0, &jh, sizeof(jh)); !r) { CloseHandle(hj); return r.error(); }
+    if (std::memcmp(jh.magic, "WPKJRNL1", 8) != 0) { CloseHandle(hj); return fail("Bad journal magic"); }
+
+    std::vector<WpkJournalGroupEntry> jentries(jh.n_groups);
+    if (jh.n_groups > 0) {
+        if (auto r = read_at(hj, sizeof(WpkJournalHeader), jentries.data(),
+                             jentries.size() * sizeof(WpkJournalGroupEntry)); !r) {
+            CloseHandle(hj); return r.error();
+        }
+    }
+
+    // If footer was already written and passes full SHA-256 verification, complete the rename!
+    if (auto pf = PackedFile::open(src_gguf)) {
+        Sha256Digest exp{};
+        std::memcpy(exp.data(), jh.source_sha256, 32);
+        if (verify_packed_hash(*pf, exp)) {
+            CloseHandle(hj);
+            if (src_gguf != out_packed) {
+                if (auto rr = posix_replace_rename(src_gguf, out_packed); !rr) return rr.error();
+            }
+            DeleteFileW(journal_path.c_str());
+            return true;
+        }
+    }
+
+    // Otherwise roll back every group that reached JOURNALED or COMMITTED from the journal backup
+    HANDLE hs = CreateFileW(src_gguf.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (hs == INVALID_HANDLE_VALUE) { CloseHandle(hj); return fail("Cannot open source for rollback"); }
+
+    std::vector<uint8_t> orig;
+    for (const auto& je : jentries) {
+        if (je.state == JGRP_JOURNALED || je.state == JGRP_COMMITTED) {
+            orig.resize(static_cast<size_t>(je.src_bytes));
+            if (auto r = read_at(hj, je.j_backup_off, orig.data(), orig.size()); !r) {
+                CloseHandle(hs); CloseHandle(hj); return r.error();
+            }
+            if (auto r = write_at(hs, je.src_off, orig.data(), orig.size()); !r) {
+                CloseHandle(hs); CloseHandle(hj); return r.error();
+            }
+        }
+    }
+    LARGE_INTEGER trunc{};
+    trunc.QuadPart = static_cast<LONGLONG>(jh.src_file_bytes);
+    SetFilePointerEx(hs, trunc, nullptr, FILE_BEGIN);
+    SetEndOfFile(hs);
+    FlushFileBuffers(hs);
+    CloseHandle(hs);
+    CloseHandle(hj);
+
+    auto cur_sha = sha256_file(src_gguf);
+    if (!cur_sha) return cur_sha.error();
+    Sha256Digest exp{};
+    std::memcpy(exp.data(), jh.source_sha256, 32);
+    if (*cur_sha != exp) {
+        return fail("Rollback SHA-256 mismatch after crash recovery");
+    }
+    DeleteFileW(journal_path.c_str());
+    return false; // rolled back cleanly to intact source
+}
+
+Result<PackStats> unpack_to_gguf(const std::wstring& packed_path, const std::wstring& out_gguf) {
+    auto pf_r = PackedFile::open(packed_path);
+    if (!pf_r) return pf_r.error();
+    const auto& pf = *pf_r;
+
+    HANDLE hp = CreateFileW(packed_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hp == INVALID_HANDLE_VALUE) return fail("Cannot open .packed for unpack");
+
+    std::wstring tmp_out = out_gguf + L".tmp";
+    HANDLE ho = CreateFileW(tmp_out.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (ho == INVALID_HANDLE_VALUE) { CloseHandle(hp); return fail("Cannot create unpacked output"); }
+
+    const bool inplace = (pf.footer.flags & WPK_FLAG_INPLACE) != 0;
+    const uint64_t data_off = pf.footer.src_data_offset;
+    const uint64_t src_size = pf.footer.src_file_bytes;
+
+    // 1. Restore header [0 .. data_off)
+    std::vector<uint8_t> hdr(static_cast<size_t>(data_off));
+    if (auto r = read_at(hp, inplace ? 0ull : pf.footer.hdr_copy_off, hdr.data(), hdr.size()); !r) {
+        CloseHandle(hp); CloseHandle(ho); DeleteFileW(tmp_out.c_str()); return r.error();
+    }
+    if (auto r = write_all(ho, hdr.data(), hdr.size()); !r) {
+        CloseHandle(hp); CloseHandle(ho); DeleteFileW(tmp_out.c_str()); return r.error();
+    }
+
+    // 2. Restore tensors in ascending src_off order
+    std::vector<const WpkTensor*> ordered;
+    ordered.reserve(pf.tensors.size());
+    for (const auto& t : pf.tensors) ordered.push_back(&t);
+    std::sort(ordered.begin(), ordered.end(), [](const WpkTensor* a, const WpkTensor* b) {
+        return a->src_off < b->src_off;
+    });
+
+    uint64_t cursor = data_off;
+    std::vector<uint8_t> pbuf, ubuf;
+    std::vector<uint8_t> pad_buf(4096, 0);
+
+    for (const WpkTensor* t : ordered) {
+        if (t->src_off > cursor) {
+            uint64_t gap = t->src_off - cursor;
+            while (gap > 0) {
+                size_t chunk = static_cast<size_t>((std::min)(gap, static_cast<uint64_t>(pad_buf.size())));
+                if (inplace) {
+                    if (auto r = read_at(hp, cursor, pad_buf.data(), chunk); !r) {
+                        CloseHandle(hp); CloseHandle(ho); DeleteFileW(tmp_out.c_str()); return r.error();
+                    }
+                } else {
+                    std::fill(pad_buf.begin(), pad_buf.begin() + chunk, 0);
+                }
+                write_all(ho, pad_buf.data(), chunk);
+                cursor += chunk;
+                gap -= chunk;
+            }
+        }
+        pbuf.resize(static_cast<size_t>(t->bytes));
+        if (auto r = read_at(hp, t->off, pbuf.data(), pbuf.size()); !r) {
+            CloseHandle(hp); CloseHandle(ho); DeleteFileW(tmp_out.c_str()); return r.error();
+        }
+        if (t->pack_type == P_ROWPANEL8) {
+            ubuf.resize(static_cast<size_t>(t->src_bytes));
+            unpack_rowpanel8(pbuf.data(), ubuf.data(), t->shape[0], t->shape[1],
+                             static_cast<GGMLType>(t->src_type));
+            write_all(ho, ubuf.data(), ubuf.size());
+        } else {
+            write_all(ho, pbuf.data(), pbuf.size());
+        }
+        cursor = t->src_off + t->src_bytes;
+    }
+
+    if (src_size > cursor) {
+        uint64_t tail = src_size - cursor;
+        while (tail > 0) {
+            size_t chunk = static_cast<size_t>((std::min)(tail, static_cast<uint64_t>(pad_buf.size())));
+            if (inplace) {
+                read_at(hp, cursor, pad_buf.data(), chunk);
+            } else {
+                std::fill(pad_buf.begin(), pad_buf.begin() + chunk, 0);
+            }
+            write_all(ho, pad_buf.data(), chunk);
+            cursor += chunk;
+            tail -= chunk;
+        }
+    }
+    CloseHandle(hp);
+    FlushFileBuffers(ho);
+    CloseHandle(ho);
+
+    auto out_sha = sha256_file(tmp_out);
+    if (!out_sha) { DeleteFileW(tmp_out.c_str()); return out_sha.error(); }
+    Sha256Digest exp{};
+    std::memcpy(exp.data(), pf.footer.source_sha256, 32);
+    if (*out_sha != exp) {
+        DeleteFileW(tmp_out.c_str());
+        return fail("Unpack SHA-256 mismatch vs source_sha256");
+    }
+    if (auto rr = posix_replace_rename(tmp_out, out_gguf); !rr) {
+        DeleteFileW(tmp_out.c_str());
+        return rr.error();
+    }
+
+    PackStats st{};
+    st.src_bytes = src_size;
+    st.packed_bytes = pf.footer.file_bytes;
+    st.bytes_written = src_size;
+    st.n_tensors = pf.footer.n_tensors;
+    st.n_groups = pf.footer.n_groups;
+    st.source_sha256 = exp;
+    st.verified = true;
+    return st;
+}
+
+} // namespace winfer

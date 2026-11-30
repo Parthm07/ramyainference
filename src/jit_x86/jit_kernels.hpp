@@ -1,0 +1,126 @@
+#pragma once
+
+#include "core/types.hpp"
+#include "core/thread_pool.hpp"
+#include "jit_x86/cpu_probe.hpp"
+#include "jit_x86/jit_arena.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace winfer {
+
+// Pre-quantized Q8_0 activation batch with precomputed 128*sum(qs) correction per block.
+struct Q8ActBatch {
+    size_t n_tokens = 0;
+    size_t k = 0;
+    size_t n_kb = 0;
+    std::vector<int8_t>  qs;       // [n_tokens, k], 32-byte contiguous blocks
+    std::vector<float>   dx;       // [n_tokens, n_kb]
+    std::vector<int32_t> xsum128;  // [n_tokens, n_kb]
+
+    void resize(size_t tokens, size_t cols);
+};
+
+// Function pointer signatures for Xbyak-generated kernels (Windows x64 ABI):
+// K1: 8 rows x 1 token over SoA+XOR80 P_ROWPANEL8 weights
+using GemvPanel8Fn = void(*)(const uint8_t* w_panel, const int8_t* x_qs, const float* x_dx,
+                             const int32_t* x_sum128, float* out8, size_t n_kb);
+using GemvPanel8MultiFn = void(*)(const uint8_t* w_panel_start, const int8_t* x_qs,
+                                  const float* x_dx, const int32_t* x_sum128,
+                                  float* out, size_t n_kb, size_t n_panels);
+
+// K2/K3: 4 rows (half-panel) x 3 tokens in strict kb=0..n_kb-1 order (bit-identical to K1).
+// half_panel_base points to start of 8-row panel (lane_offset_bytes = 0 for rows 0..3, 128 for rows 4..7,
+// scale_offset_bytes = 0 for rows 0..3, 8 for rows 4..7).
+using GemmPanel4x3Fn = void(*)(const uint8_t* w_panel, const int8_t* const* x_qs3,
+                               const float* const* x_dx3, const int32_t* const* x_sum3,
+                               float* const* out4_3, size_t n_kb, size_t half_idx);
+
+struct GemmBatchArgs {
+    const uint8_t* w_panel;
+    const int8_t*  x_qs;
+    const float*   x_dx;
+    const int32_t* x_sum128;
+    float*         out;
+    size_t         n_kb;
+    size_t         half_idx;
+    size_t         n_triplets;
+    size_t         qs_tok_bytes;
+    size_t         dx_tok_bytes;
+    size_t         out_tok_bytes;
+};
+using GemmTile4x3Fn = void(*)(const GemmBatchArgs* args);
+
+struct JitKernels {
+    IsaTier tier = IsaTier::Scalar;
+    GemvPanel8Fn gemv_panel8 = nullptr;
+    GemvPanel8MultiFn gemv_panel8_multi = nullptr;
+    GemmPanel4x3Fn gemm_panel4x3 = nullptr;
+    GemmTile4x3Fn gemm_tile4x3 = nullptr;
+
+    Result<void> init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTier max_tier = IsaTier::AVX10_2);
+};
+
+// Quantizes [n_tokens, k] floats into Q8ActBatch (matching quantize_row_q8_0_ref bit-for-bit).
+void prepare_q8_activations(const float* x, size_t n_tokens, size_t k, Q8ActBatch& out, ComputePool* pool = nullptr);
+
+// Fused RMSNorm + Q8 activation quantization (skips intermediate float buffer read/write traffic).
+void rmsnorm_quantize_q8_f32_avx2(ComputePool& pool, const float* x, const float* w, Q8ActBatch& out,
+                                  size_t n_tokens, size_t k, float eps);
+
+// Fused residual add (dst += add_src) + RMSNorm + Q8 activation quantization (skips extra L1/L2 passes).
+void add_rmsnorm_quantize_q8_f32_avx2(ComputePool& pool, float* dst, const float* add_src, const float* w,
+                                      Q8ActBatch& out, size_t n_tokens, size_t k, float eps);
+
+// Fused gate + up + SwiGLU directly into Q8ActBatch for n_tokens == 1 when (rows % 32 == 0).
+void ffn_swiglu_q8_0_packed_to_q8(const JitKernels& jk, ComputePool& pool,
+                                  const uint8_t* packed_gate, const uint8_t* packed_up,
+                                  const Q8ActBatch& act_in, Q8ActBatch& act_out,
+                                  size_t cols, size_t rows);
+
+// Dispatches batch GEMV/GEMM over P_ROWPANEL8 weights across ComputePool P-cores.
+// out has shape [n_tokens, rows].
+void matmul_q8_0_packed(const JitKernels& jk, ComputePool& pool,
+                        const uint8_t* packed_w, const Q8ActBatch& act,
+                        float* out, size_t cols, size_t rows);
+
+// Dispatches multiple projections (e.g. Q, K, V) sharing one Q8ActBatch in a single parallel barrier.
+struct Q8MatmulTarget {
+    const uint8_t* packed_w = nullptr;
+    float*         out = nullptr;
+    size_t         rows = 0;
+};
+void matmul_q8_0_multi_packed(const JitKernels& jk, ComputePool& pool,
+                              const Q8MatmulTarget* targets, size_t n_targets,
+                              const Q8ActBatch& act, size_t cols);
+
+// Fused gate + up + SwiGLU for n=1 or batched prefill (panels read sequentially in parallel).
+void ffn_swiglu_q8_0_packed(const JitKernels& jk, ComputePool& pool,
+                            const uint8_t* packed_gate, const uint8_t* packed_up,
+                            const Q8ActBatch& act, float* out, size_t cols, size_t rows,
+                            float* scratch_gate_up);
+
+// Fast AVX2 elementwise / attention kernels (strict batch/thread-invariant decode!)
+void rmsnorm_f32_avx2(const float* x, const float* w, float* y, size_t n, float eps);
+void rmsnorm_batch_f32(ComputePool& pool, const float* x, const float* w, float* y,
+                       size_t n_tokens, size_t n, float eps);
+void rope_neox_f32_avx2(float* qk, size_t n_heads, size_t head_dim, size_t rotary_dim,
+                        uint32_t pos, float freq_base);
+
+// Fixed 256-token chunk GQA attention decode (bit-identical regardless of thread count).
+// When q8_out != nullptr and (head_dim % 32 == 0), quantizes output directly into q8_out inside workers.
+void attn_decode_chunked_avx2(ComputePool& pool, const float* q,
+                              const uint16_t* k_cache_bf16, const uint16_t* v_cache_bf16,
+                              float* out, size_t n_q_heads, size_t n_kv_heads, size_t head_dim,
+                              size_t max_seq, size_t seq_len, float scale,
+                              Q8ActBatch* q8_out = nullptr);
+
+// Causal tiled GQA prefill attention (writes into K/V caches or reads from [n_kv, max_seq, head_dim]).
+void attn_prefill_avx2(ComputePool& pool, const float* q_all,
+                       const uint16_t* k_cache_bf16, const uint16_t* v_cache_bf16,
+                       float* out_all, size_t n_tokens, size_t pos0,
+                       size_t n_q_heads, size_t n_kv_heads, size_t head_dim,
+                       size_t max_seq, float scale);
+
+} // namespace winfer

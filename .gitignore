@@ -1,0 +1,33 @@
+# Build outputs & MSVC artifacts
+/build/
+/out/
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.lastbuildstate
+.vs/
+
+# Model weights, packed caches & scratch artifacts
+/models/
+*.gguf
+*.packed
+*.safetensors
+*.bin
+*.tmp
+*.tmp.*
+*.wpk*
+
+# External downloaded reference sources & docs
+/research_sources/
+*.pdf
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/

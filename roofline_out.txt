@@ -1,0 +1,167 @@
+## A. Parameter accounting (derived from config.json)
+
+| Model | total params | read/token (decode) | KV per token (BF16) | recurrent state |
+|---|---|---|---|---|
+| Qwen3-0.6B | 0.60 B | 0.60 B | 112 KiB | – |
+| Qwen3-1.7B | 1.72 B | 1.72 B | 112 KiB | – |
+| Qwen3-4B | 4.02 B | 4.02 B | 144 KiB | – |
+| Qwen3-8B | 8.19 B | 7.57 B | 144 KiB | – |
+| Qwen3-14B | 14.77 B | 13.99 B | 160 KiB | – |
+| Qwen3-32B | 32.76 B | 31.98 B | 256 KiB | – |
+| Qwen3.8-27B | 26.89 B (backbone 24.35 B) | 25.62 B | 64 KiB | 146.8 MiB |
+| Qwen3.6-35B-A3B | 34.66 B | dense 1.94 B + routed 1.01 B | 20 KiB | 61.4 MiB |
+| Qwen3-30B-A3B | 30.53 B | dense 1.23 B + routed 1.81 B | 96 KiB | – |
+| Inkling 2 Mini (text) | experts 24.46 B + attn 0.645 B + emb/head 0.93 B | 48 layer applications | 32 KiB global (8 caches) + 160 MiB fixed sliding (40 caches × 1024) | conv states (small) |
+
+### Qwen3.8-27B cross-check against Prism's published split
+
+- backbone computed: 24.351 B (Prism card: 24.35 B)
+- embedding + LM head computed: 2.543 B (Prism card: 2.54 B)
+- GDN layer 115.8 M, attention layer 104.9 M, MLP 267.4 M
+- PTQ1_0 exact: file 5.99 GB, tensor data 5.983 GB, decode read 5.705 GB (embedding row only)
+- MTP block 64: 0.239 GB (8 Q4_0 matrices + norms); -mtp file 6.232 GB
+
+## B. Bytes that must be read per decoded token (weights only, batch 1)
+
+| Model / format | GB per token |
+|---|---|
+| Qwen3-0.6B BF16 | 1.19 |
+| Qwen3-0.6B Q8_0 | 0.63 |
+| Qwen3-0.6B Q4_K_M | 0.36 |
+| Qwen3-1.7B BF16 | 3.44 |
+| Qwen3-1.7B Q8_0 | 1.83 |
+| Qwen3-1.7B Q4_K_M | 1.04 |
+| Qwen3-4B BF16 | 8.04 |
+| Qwen3-4B Q8_0 | 4.27 |
+| Qwen3-4B Q4_K_M | 2.44 |
+| Qwen3-8B BF16 | 15.14 |
+| Qwen3-8B Q8_0 | 8.04 |
+| Qwen3-8B Q4_K_M | 4.59 |
+| Qwen3-14B BF16 | 27.98 |
+| Qwen3-14B Q8_0 | 14.86 |
+| Qwen3-14B Q4_K_M | 8.48 |
+| Qwen3-32B BF16 | 63.97 |
+| Qwen3-32B Q8_0 | 33.98 |
+| Qwen3-32B Q4_K_M | 19.39 |
+| Qwen3.8-27B BF16 | 51.24 |
+| Qwen3.8-27B FP8 | 26.42 |
+| Qwen3.8-27B Q8_0 | 27.22 |
+| Qwen3.8-27B Q4_K_M | 15.53 |
+| Ternary Bonsai 2.5 27B PQ2_0 | 6.90 |
+| Ternary Bonsai 2.5 27B PTQ1_0 | 5.70 |
+| Qwen3.6-35B-A3B BF16 | 5.89 |
+| Qwen3-30B-A3B BF16 | 6.08 |
+| Qwen3.6-35B-A3B Q8_0 | 3.13 |
+| Qwen3-30B-A3B Q8_0 | 3.23 |
+| Qwen3.6-35B-A3B Q4_K_M | 1.79 |
+| Qwen3-30B-A3B Q4_K_M | 1.84 |
+| Inkling 2 Mini (native NVFP4/MXFP8 experts, BF16 attn+head) | 5.49 |
+
+Inkling split: experts 1.84 GB, attention 2.58 GB, LM head 0.93 GB, routers+gates 0.14 GB.
+
+## C. Decode roofline (tok/s, batch 1, no speculation, ctx ≈ 4K)
+
+| Model | A-low | A-typ | B | C-4060 | C-4090 | C-5090 |
+|---|---|---|---|---|---|---|
+| Qwen3-0.6B Q8_0 (0.63 GB) | 55 | 103 | 103 | 378 | 1,433 | 2,547 |
+| Qwen3-4B Q8_0 (4.27 GB) | 8.1† | 15† | 15 | 56 | 212 | 377 |
+| Qwen3-4B Q4_K_M (2.44 GB) | 14 | 27 | 27 | 98 | 372 | 661 |
+| Qwen3-8B Q4_K_M (4.59 GB) | 7.1† | 13† | 14 | 52 | 198 | 352 |
+| Bonsai 2.5 27B PTQ1_0 (5.70 GB) | 1.6† | 3.0† | 10 | 38 | 144 | 257 |
+| Qwen3.8-27B Q4_K_M (15.53 GB) | 0.27† | 0.51† | 4.0 | 5.8 | 56 | 100 |
+| Qwen3.8-27B FP8 (26.42 GB) | 0.14† | 0.26† | 2.2† | 2.9 | 11 | 60 |
+| Qwen3.8-27B BF16 (51.24 GB) | 0.07† | 0.13† | 0.22† | 0.30† | 1.4† | 2.9 |
+| Qwen3-32B Q4_K_M (19.39 GB) | 0.21† | 0.40† | 3.4 | 4.5 | 47 | 83 |
+
+† = part of the weights must stream from NVMe every token on that profile.
+
+## D. MoE decode on Profile A (8 GB) with a RAM expert cache
+
+Model: dense part pinned in RAM; experts cached LRU in the remaining budget; misses streamed.
+hit-rate is the free variable (published traces put realistic LRU hit-rates for 10–25% cache fractions roughly in the 40–75% range; we show the spread).
+
+| Model (Q4_K_M) | dense GB/token | routed GB/token | budget left for experts | hit 40% | hit 60% | hit 80% |
+|---|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B [A-low] | 1.18 | 0.61 | 2.5 GB | 8.7 | 13 | 18 |
+| Qwen3.6-35B-A3B [A-typ] | 1.18 | 0.61 | 2.5 GB | 16 | 25 | 34 |
+| Qwen3-30B-A3B [A-low] | 0.75 | 1.10 | 2.9 GB | 4.9 | 7.3 | 15 |
+| Qwen3-30B-A3B [A-typ] | 0.75 | 1.10 | 2.9 GB | 9.1 | 14 | 27 |
+
+## E. Inkling 2 Mini decode
+
+Resident non-expert set (attention + routers + controllers + LM head, BF16): 2.29 GB; all experts: 15.67 GB.
+
+| Profile | where experts live | expert hit-rate | roofline tok/s |
+|---|---|---|---|
+| A-low  (8GB, 1ch DDR5-5600, Gen3-class SSD) | 1.4 GB RAM expert cache (9% of experts) + NVMe | 40% | 5.8 |
+| A-low  (8GB, 1ch DDR5-5600, Gen3-class SSD) | 1.4 GB RAM expert cache (9% of experts) + NVMe | 60% | 6.0 |
+| A-low  (8GB, 1ch DDR5-5600, Gen3-class SSD) | 1.4 GB RAM expert cache (9% of experts) + NVMe | 80% | 6.2 |
+| A-typ  (8GB, 2ch DDR5-5600/LPDDR5-6400, Gen4) | 1.4 GB RAM expert cache (9% of experts) + NVMe | 40% | 11 |
+| A-typ  (8GB, 2ch DDR5-5600/LPDDR5-6400, Gen4) | 1.4 GB RAM expert cache (9% of experts) + NVMe | 60% | 11 |
+| A-typ  (8GB, 2ch DDR5-5600/LPDDR5-6400, Gen4) | 1.4 GB RAM expert cache (9% of experts) + NVMe | 80% | 11 |
+| B      (32GB 2ch DDR5-5600, no dGPU) | all in RAM | 100% | 12 |
+| C-4060 (32GB + RTX 4060 8GB) | 28% of experts in VRAM, rest in RAM (CPU computes cold experts) | ≈62% of expert traffic on GPU (assumed) | 32 |
+| C-4090 (32GB + RTX 4090 24GB) | all in VRAM | 100% | 165 |
+| C-5090 (32GB + RTX 5090 32GB) | all in VRAM | 100% | 294 |
+
+Per-expert size: NVFP4 4.27 MiB, MXFP8 7.83 MiB.
+- unique core experts per layer per token if passes pick identical experts: 8.0 (vs 24 expert applications)
+- unique core experts per layer per token if passes pick independent experts: 22.5 (vs 24 expert applications)
+
+## F. Speculative verification cost: dense vs MoE (bandwidth-bound regime)
+
+Verifying n = k+1 tokens reads dense weights once, but MoE layers read the *union* of experts chosen by the n tokens. Upper bound with independent routing: E·(1−(1−topk/E)^n).
+
+Expected tokens per verify for a chain of k = n−1 drafts with per-token acceptance α: τ = (1−αⁿ)/(1−α) (includes the bonus token). Speedup = τ / verify-cost.
+
+| Model | n verified | unique experts/layer | verify cost vs 1 token | speedup α=0.60 | α=0.75 | α=0.85 |
+|---|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B | 2 | 15.8 | 1.33× | 1.20× | 1.31× | 1.39× |
+| Qwen3.6-35B-A3B | 4 | 30.5 | 1.96× | 1.11× | 1.39× | 1.62× |
+| Qwen3.6-35B-A3B | 8 | 57.4 | 3.11× | 0.79× | 1.16× | 1.56× |
+| Qwen3-30B-A3B | 2 | 15.5 | 1.56× | 1.03× | 1.12× | 1.19× |
+| Qwen3-30B-A3B | 4 | 29.1 | 2.57× | 0.85× | 1.06× | 1.24× |
+| Qwen3-30B-A3B | 8 | 51.6 | 4.25× | 0.58× | 0.85× | 1.14× |
+| Qwen3.8-27B / Bonsai (dense, CPU) | 2 | – | ≈1.05× (assumed; compute grows with n) | 1.52× | 1.67× | 1.76× |
+| Qwen3.8-27B / Bonsai (dense, CPU) | 4 | – | ≈1.10× (assumed; compute grows with n) | 1.98× | 2.49× | 2.90× |
+| Qwen3.8-27B / Bonsai (dense, CPU) | 8 | – | ≈1.30× (assumed; compute grows with n) | 1.89× | 2.77× | 3.73× |
+
+## G. Context memory (lossless BF16 KV)
+
+| Context | Qwen3.8/Bonsai 27B (64 KiB/tok) | Qwen3-32B full attn (256 KiB/tok) | Qwen3.6-35B-A3B (20 KiB/tok) | Inkling 2 Mini (32 KiB/tok + 160 MiB) |
+|---|---|---|---|---|
+| 8,192 | 0.50 GiB | 2.00 GiB | 0.16 GiB | 0.41 GiB |
+| 32,768 | 2.00 GiB | 8.00 GiB | 0.62 GiB | 1.16 GiB |
+| 131,072 | 8.00 GiB | 32.00 GiB | 2.50 GiB | 4.16 GiB |
+| 262,144 | 16.00 GiB | 64.00 GiB | 5.00 GiB | 8.16 GiB |
+| 1,048,576 | 64.00 GiB | 256.00 GiB | 20.00 GiB | 32.16 GiB |
+
+Decode-time KV read per token (exact attention must touch every cached key/value):
+
+| Context | 27B hybrid KV GiB/token | Profile A (KV from NVMe beyond RAM window) | Profile B (RAM) | RTX 4090 (VRAM, if it fits) |
+|---|---|---|---|---|
+| 32,768 | 2.00 | 1.6 tok/s | 8.3 tok/s | 116 tok/s |
+| 131,072 | 8.00 | 0.58 tok/s | 4.5 tok/s | 63 tok/s |
+| 262,144 | 16.00 | 0.32 tok/s | 2.8 tok/s | does not fit → hybrid |
+| 1,048,576 | 64.00 | 0.09 tok/s | 0.12 tok/s | does not fit → hybrid |
+
+## H. Warm-context resume: restore snapshot vs recompute prefill (Qwen3.8/Bonsai 27B)
+
+| Prefix | KV + DeltaNet state bytes | restore @ 6 GB/s NVMe | recompute @ 60 tok/s (CPU) | recompute @ 3,000 tok/s (RTX 4090) |
+|---|---|---|---|---|
+| 8,192 | 0.64 GiB | 0.12 s | 137 s | 2.7 s |
+| 32,768 | 2.14 GiB | 0.38 s | 546 s | 10.9 s |
+| 131,072 | 8.14 GiB | 1.46 s | 2,185 s | 43.7 s |
+
+## I. SSD wear from snapshots (writes only)
+
+- 10 GB/day of snapshot writes → 3.6 TB/year → 0.6% of a 600 TBW (1 TB TLC) drive per year
+- 40 GB/day of snapshot writes → 14.6 TB/year → 2.4% of a 600 TBW (1 TB TLC) drive per year
+- 100 GB/day of snapshot writes → 36.5 TB/year → 6.1% of a 600 TBW (1 TB TLC) drive per year
+
+## J. Prefill (compute) roofline, dense 27B, 2·N_active FLOP-equivalent ops per token
+
+- 8 P-core Intel client, AVX-VNNI 256-bit (2×vpdpbusd/cycle @4.5 GHz): peak 4.6 INT8 TOPS → at 60% efficiency ≈ 54 tok/s prefill
+- 16-core Zen 5 desktop, AVX-512 VNNI (2×512-bit/cycle @5.0 GHz): peak 20.5 INT8 TOPS → at 60% efficiency ≈ 240 tok/s prefill
+- 4 P + 4 E laptop, AVX-VNNI (@3.8 GHz P, E-cores ≈ 0.5×): peak 2.9 INT8 TOPS → at 60% efficiency ≈ 34 tok/s prefill
+

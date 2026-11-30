@@ -1,0 +1,82 @@
+# ramyainference (`winfer`) — Build & Verification Log
+
+> Ground truth only: every benchmark number, parity test, and slice gate recorded here is measured directly on this machine.
+
+## Test Hardware & Installed Toolchain (Probed 2026-11-30)
+
+- **OS:** Microsoft Windows 11 Home Single Language (Build `26300`)
+- **CPU:** 13th Gen Intel Core `i5-13420H` — 8 cores (4 P-cores + 4 E-cores), 12 logical processors (`AVX2`, `FMA`, `F16C`, `AVX-VNNI`; no AVX-512)
+- **RAM:** 16 GB (`2 × 8 GB` dual-channel DDR5 configured at `4800 MT/s` → `76.8 GB/s` theoretical peak)
+- **iGPU:** Intel UHD Graphics (`UMA`, Vulkan `fp16=1`, `int_dot=1`, driver `32.0.101.7088`)
+- **SSD:** WD PC SN5000S `512 GB` NVMe (`C:`, ~249 GB free)
+- **Compiler / SDK:** MSVC `19.44.35229` x64 (`VS 2022 BuildTools`), CMake `3.31.6`, Ninja `1.12.1`, Windows SDK `10.0.26100.0`
+- **Baseline Engine:** `llama.cpp` `b12669` (`commit 30ec35ae2`, built with Clang 22.1.8, `ggml-cpu-alderlake.dll` + `ggml-vulkan.dll`)
+- **Cached Target Models Found:**
+  - `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` (`7,492,338,944` bytes) + `mmproj-Q8_0.gguf` (`629,246,976` bytes) in HuggingFace hub cache (held for Phase 2/Slice 3+ validation after small Qwen3 succeeds)
+
+---
+
+## Log
+
+### 2026-11-30 — Step 0 & Machine Probe
+- **Blueprint cleanup:** Removed duplicate `_claude` drafts, fixed Inkling 2 Mini attention/controller math in `roofline.py`, regenerated clean UTF-8 `roofline_out.txt`, and synced `RESEARCH.md` & `ARCHITECTURE.md`.
+- **Machine probe complete:** Confirmed Win11 Build `26300` (full `IoRing` read+write+flush support), `i5-13420H` hybrid P/E topology, dual-channel DDR5-4800, MSVC 19.44 + WinSDK 10.0.26100, and `llama.cpp` b12669.
+
+### 2026-11-30 — Slice 1 Complete & Verified (`test_slice1.exe`)
+- **Build:** MSVC 19.44.35229 x64 Release + Ninja + CMake 3.31.6 (`winfer_core.lib`, `ramyainfer.exe`, `test_slice1.exe`) built with **0 warnings, 0 errors**.
+- **Downloaded test dependencies & model:** `xbyak v7.46`, `xxHash v0.8.4`, and `models/Qwen3-0.6B-Q8_0.gguf` (`639,446,688` bytes, `sha256=9465e63a22add535...`).
+- **Measured on-hardware results:**
+  - `ramyainfer.exe probe`: `i5-13420H` (`4` P-cores, `4` E-cores, `12` logical), `AVX-VNNI`, `WAITPKG`, `H_ram=1.57 GiB`, `B_ram=4.50 GiB`, `IoRing v400` (`read+write+flush`).
+  - `ramyainfer.exe bench-io`: `128 KiB QD=4: 1.33 GB/s`, `1 MiB QD=1: 3.42 GB/s`, `4 MiB QD=2: 4.72 GB/s` (unbuffered `IoRing`).
+  - `ramyainfer.exe inspect` on `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf`: `arch=qwen35`, `866` tensors, `7,492,338,944` bytes, `prism.hadamard.block_size=1024`.
+  - **Gate 1 (`jit_x86`):** Xbyak W^X `VirtualAlloc RW -> VirtualProtect RX` AVX2+FMA JIT dot-product verified across 10 lengths (`0..1025`).
+  - **Gate 2 (`thread_pool`):** P-core `CPU Sets` pinning + `WaitOnAddress` barrier verified; **500 ms idle CPU = `0.000 ms` (`0.000%`)**.
+  - **Gate 3 (`win32_io`):** Unbuffered `IoRing` P0–P3 read/write/flush byte-exact verified.
+  - **Gate 4 (`memory_gov`):** Hot 4K hard-WS-min arena + offerable `OfferVirtualMemory`/`ReclaimVirtualMemory` cache + state machine (`TIGHT`/`SHED`/`EMERGENCY`/`RECOVER`/`STEADY`) + 256 MB ballast verified.
+  - **Gate 5 (`Qwen3-0.6B-Q8_0` `.packed`):** Sidecar pack (`29` groups, `310` tensors) + stream unpack verified **byte-identical** (`sha256=9465e63a22add535...`).
+  - **Gate 6 (Crash safety):** **1,000 / 1,000** kill-during-pack `--pack-inplace` fault-injection trials passed (`890` rolled back cleanly, `110` completed cleanly, `0` corruptions).
+  - **Re-verification after hybrid standby E-core pool changes (`2026-11-30`):** All 6 Slice 1 gates re-passed (`0.000 ms (0.000%)` idle CPU over 500 ms).
+
+---
+
+## 2026-11-30 — Slice 2 Complete & Verified (`Qwen3-0.6B-Q8_0`)
+
+- **Built & Verified Targets:** `winfer_core.lib`, `ramyainfer.exe`, `test_slice1.exe`, `test_slice2_kernels.exe`, `test_slice2.exe` (MSVC C++20, zero errors).
+- **Engineering Milestones Delivered:**
+  - **Pure C++20 BPE Tokenizer:** GPT-2 byte-level BPE + Qwen2 regex pretokenizer parsing directly from GGUF or `.packed` `hdr_copy_off` with roundtrip decode.
+  - **Custom Xbyak VEX AVX2 + AVX-VNNI JIT Kernels (`src/jit_x86/jit_kernels.cpp`):**
+    - `GenGemvPanel8Vnni` (`prefetcht0 [rcx+1088]` -> `51.97 GB/s` isolated vs `54.63 GB/s` 4T DDR5 peak) + `GenGemvPanel8MultiVnni` (eliminates per-panel XMM/vzeroupper spills across `n_panels`).
+    - `GenGemmTile4x3Vnni` (4×3 register-blocked VEX `vpdpbusd` tile, preloaded `x0..x2`, 1-uop `vpunpckldq/hdq` transpose, bit-exact `vfmadd213ps` accumulation).
+    - Bit-exact AVX2 Q8 activation quantization (`std::roundf` parity), `rmsnorm_quantize_q8_f32_avx2`, L1/L2-tiled fused `ffn_swiglu_q8_0_packed_to_q8`, unified Q+K+V barrier `matmul_q8_0_multi_packed`, stack-local 32-dim cache-line decode attention, and register-tiled `kBq=4` LPT `attn_prefill_avx2`.
+  - **Zero-Idle Hybrid Scheduler (`src/core/thread_pool.cpp`):** Wait-free `__rdtsc()` spin + `WaitOnAddress` (`0.42 us` 4P barrier in `bench-hw`) plus auto standby E-core `e_workers_` activated via dynamic scheduling for prefill GEMM (`M >= 16`, `4P+4E dynamic = 567.0 GOP/s` vs `4P = 508.3 GOP/s`) while keeping decode latency optimal on P-cores.
+  - **Lossless N-gram `SuffixDecoding` (`src/speculative/suffix_decoder.cpp`):** Multi-token draft + batched `eval_verify_tokens` guaranteeing `speculate=ON === speculate=OFF` bit-exact greedy parity.
+- **Automated Test Gate Results (all exited 0):**
+  - `test_slice1.exe` (**6/6 passed**): JIT AVX2 dot, `0.000%` idle CPU, IoRing P0–P3 (`ver=400`), MemoryGovernor (`hot_4k_hard_ws_min`), `.packed` SHA-256 roundtrip, `1,000/1,000` crash safety trials.
+  - `test_slice2_kernels.exe` (**5/5 passed**): Tokenizer 24-token parity (`.gguf` & `.packed`), bit-exact `prepare_q8_activations`, bit-exact `matmul_q8_0_packed` (4 shapes × 8 batches × `{1,2,4}` threads), decode `1==4` threads (`diff=2.61e-08`) & prefill (`0.00e+00`), RMSNorm/RoPE (`0.00e+00`) & FFN SwiGLU (`M=1==M=3` bit-exact).
+  - `test_slice2.exe` (**4/4 passed**):
+    - **Gate 1 (Quality Parity):** **100% EXACT** 60-token greedy output match with `llama-completion.exe`.
+    - **Gate 2 (Batch & Thread Invariance):** End-to-end 28-layer Qwen3 logits **BIT-IDENTICAL** across `t=1 vs t=4` AND `n=1 vs n=4`; `Prefill(9) max_diff=0.000e+00 | Prefill(16) max_diff=0.000e+00`.
+    - **Gate 3 (Lossless Speculation):** `SuffixDecoding` `speculate=ON === OFF` bit-exact across 97 tokens on C++ struct edit prompt, speeding up decode from `61.3 t/s` (`OFF`) to **`85.1 t/s` (`ON`, `43/68` accepted, `1.39x` after post-edit warm run; `95.6–99.5 t/s` cool CLI/cold run)**.
+    - **Gate 4 (Longer Context):** `1024`-token prefill + `pos=1024` decode verified cleanly.
+- **Verified Back-to-Back Benchmarks vs `llama.cpp` (`b12669` / `30ec35ae2`, `-ngl 0 -t 4`):**
+  - **Model Load (`Qwen3-0.6B-Q8_0`):** `ramyainfer` **`404.4 – 456.3 ms`** (`io ~133–142 ms`, parallel token embedding repack `~59–68 ms` via `IoRing`) vs `llama-completion` (`3482.19 ms` default context; `~1930 ms` earlier run).
+  - **`pp512` Prefill (clean back-to-back):** `ramyainfer` **`503.46 ± 3.88 t/s`** (`1016.97 ms`, `-t 0`) vs `llama-bench` `403.30 ± 8.97 t/s` (**+24.8% faster**; earlier run hit `520.85 ± 5.20 t/s` vs `427.47 ± 5.03 t/s`).
+  - **`pp2048` Prefill (back-to-back):** `ramyainfer` **`313.01 ± 15.06 t/s`** (`6542.91 ms`) vs `llama-bench` `298.84 ± 14.84 t/s` (**+4.7% faster**, both constrained by sustained laptop 45W PL1 thermal throttling).
+  - **`tg128` Decode (isolated `p1/n128` steady 5 runs vs `llama-bench p0/n128`):** `ramyainfer -t 0` **`66.59 ± 0.44 t/s`** (`15.02 ms/tok`, `[66.2, 66.8, 66.0, 66.8, 67.0]`) vs `llama-bench -t 4` `59.32 ± 0.67 t/s` (**+12.3% faster**); clean after-`pp512` run hit **`72.47 ± 4.90 t/s`** (peak `76.3 t/s`) vs `llama-bench` `63.21 ± 2.09 t/s`, and `62.54 ± 6.55` vs `57.93 ± 2.14` warm.
+  - **Speculative Decoding Head-to-Head (`TelemetryPacket` C++ struct edit prompt, identical output, `--reasoning off` on `llama-cli`):**
+    - `ramyainfer` `spec=OFF`: `60.81 t/s` (`pp89 = 507.04 t/s`)
+    - `ramyainfer` **`spec=ON` (`SuffixDecoding`)**: **`99.51 t/s`** (`43/68` accepted, **1.64× faster**, `test_slice2` `85.1 t/s` = `1.39×` warm)
+    - `llama-cli b12669` `--spec-type none`: `60.4 t/s` | `ngram-simple` (`n=12,m=48`): `61.0 t/s` | `ngram-simple` (`n=2,m=8`): `45.4 t/s` | `ngram-map-k` (`n=2,m=8`): `44.7 t/s`.
+- **Decode Silicon Ceiling Tuning (`2026-12-01`):**
+  - Probed `bench-hw`: `4` P-cores alone cap out at `52.08 GB/s` raw read (`52.33 GB/s` GEMV), whereas recruiting `4` standby E-cores via dynamic stealing reaches **`56.90 GB/s`** raw read, **`58.17 GB/s`** `256 MB` GEMV, and **`56.22 GB/s`** across `28 × 8.9 MB` DRAM bursts.
+  - Implemented asymmetric `P/E` dynamic chunking with E-core tail cutoff (`parallel_for_dynamic(..., e_chunk_size, e_cutoff)`) for `total_groups >= 256` (`qkv`, `ffn_gate+up`, `lm_head` hitting `3.16 ms` = `52.3 GB/s`, `2.93 ms` = `56.4 GB/s` cold), fused residual `add + rmsnorm + Q8`, zero-alloc `attn_decode_gqa2_fast` writing directly to `Q8ActBatch`, and AVX2 branchless `sample_argmax_f32`.
+  - Re-verified **all 3 suites (`test_slice1` 6/6 with `0.000%` idle CPU, `test_slice2_kernels` 5/5, `test_slice2` 4/4 with `0.000e+00` logit parity & 60/60 exact text match)** passing cleanly (`exit 0`).
+- **Cross-Machine CPU Portability & Non-VNNI Verification (`2026-12-01`):**
+  - Unified [jit_kernels.cpp](file:///C:/Users/suyash/Downloads/ramyainference/src/jit_x86/jit_kernels.cpp) into `GenGemvPanel8Gen(use_vnni, multi)` (`prefetcht0+1088` across all paths) and `GenGemmTile4x3Gen(use_vnni)`, bringing full multi-panel decode + 4×3 register-tiled prefill to non-VNNI **`AVX2+FMA+F16C`** CPUs (Ryzen 1000–5000 / Intel 8th–11th Gen).
+  - Replaced per-layer `std::vector` churn in generic `GQA != 2` decode attention with zero-alloc `thread_local` scratch (`gqa=4` + direct-Q8 verified in `test_slice2_kernels.exe`).
+  - Added `--isa <auto|avx_vnni|avx2>` CLI override ([main.cpp](file:///C:/Users/suyash/Downloads/ramyainference/src/app/main.cpp)) and re-verified **all 3 suites (`test_slice1` 6/6, `test_slice2_kernels` 5/5 testing BOTH `AVX-VNNI` and forced `AVX2` bit-exact `memcmp==0`, `test_slice2` 4/4 hitting `OFF=71.2 t/s -> ON=106.4 t/s` lossless `SuffixDecoding`)**.
+  - Benchmarked forced non-VNNI **`--isa avx2`** (`Qwen3-0.6B-Q8_0`): `pp512 = 394.90 ± 6.70 t/s`, **`tg128 = 64.26 ± 6.39 t/s` (`[69.0, 66.8, 57.0]`)** vs `llama-bench b12669` (`-t 4` alderlake VNNI) `426.20 ± 1.68` / `61.19 ± 0.26 t/s`, plus CLI `run --isa avx2` 60-token exact text parity.
+- **Slice 3 Baseline Probe (`Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf`, `2026-12-01`):**
+  - Inspected cached model (`7,492,338,944` bytes): `arch=qwen35`, `65` blocks (`64` main layers: 48 DeltaNet + 16 GQA + `1` MTP block `blk.64`), `248,320` vocab, `402` `PQ2_0` (type `142`), `8` `Q4_0` (type `2`, MTP), `456` `F32` tensors, `prism.hadamard.block_size=1024` (`401` folded weights, `1` inverse `token_embd`, `sign_values=28672`, `gdn_v_grouped=True`).
+  - Verified upstream `llama-bench b12669` fails to load `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` (`invalid ggml type 142`).
+- **Next (Slice 3):** Implement `PQ2_0` (type `142`) & `Q4_0` (type `2`) sub-byte LUT JIT kernels, FWHT `block_size=1024` Hadamard transforms (`prism_graph.cpp` reference), `qwen35` Gated DeltaNet + MRoPE + GQA forward pass, deferred-commit DeltaNet replay + MTP speculation, and Vulkan iGPU/dGPU backend.
