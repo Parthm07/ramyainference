@@ -186,3 +186,9 @@
 
 - `Qwen35Model` records the exact tokens held in its KV cache / DeltaNet state (`state_tokens_`, maintained through prefill, decode and speculative verify; invalidated by any external `eval_tokens`/`verify`/`reset_state`). `generate()` evaluates only the uncached suffix: any common prefix for attention-only models (qwen3, qwen3moe), an exact extension for DeltaNet hybrids; off while MTP drafting is active. The server benefits automatically on multi-turn chats.
 - New `test_slice3` Test 1e: second chat turn on Qwen3.5-0.8B (hybrid) and Qwen3-0.6B (dense) reuses 32/47 prompt tokens and is token-identical to a fresh run, spec OFF and ON.
+
+### 2026-12-01 — Qwen3-8B Q4_K_M (dense, K-quant) vs llama.cpp; skip unused Q8_0 activations
+
+- `Qwen3-8B-Q4_K_M` (unsloth): 48-token greedy output **byte-identical** to llama.cpp b12669 CPU.
+- **Back-to-back (`llama-bench -t 4 -dev none`):** `pp512 37.10 ± 0.75` vs `27.53 ± 0.89 t/s` (**+35%**), `tg128 8.27 ± 0.15` vs `7.54 ± 0.08 t/s` (**+10%**). Decode streams ~42 GB/s end-to-end; the Q4_K M=1 kernel alone reaches 47.3 GB/s on 4 threads (micro-benchmark, 4096×12288), Q6_K 43.3 GB/s.
+- Activation prep now builds Q8_0 only when some consumer of the batch is not a K-quant (`act_mode_`); pure K-quant models skip it. First measurement on Qwen3-8B pp512: `42.68 ± 1.41 t/s`; outputs unchanged (byte-identical). Note: after hours of continuous benchmarking the laptop throttles (Qwen3.5-4B pp512 fell 71.6 → 54.8 t/s over four consecutive identical runs), so late-session numbers are conservative.

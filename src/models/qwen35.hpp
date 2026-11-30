@@ -352,7 +352,8 @@ private:
     std::vector<float> replay_beta_;
 
     bool loaded_ = false;
-    bool uses_kq_ = false;              // model has Q4_K/Q5_K/Q6_K weights -> also build Q8_K activations
+    bool uses_kq_ = false;
+    int  act_mode_ = 0;                 // prepare_act_kq mode: 0 Q8_0, 1 Q8_0+Q8_K, 2 Q8_K only              // model has Q4_K/Q5_K/Q6_K weights -> also build Q8_K activations
     Sampler* active_sampler_ = nullptr; // set for the duration of generate(); nullptr = greedy
     bool stop_requested_ = false;
     bool in_generate_ = false;

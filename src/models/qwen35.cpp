@@ -361,12 +361,20 @@ void prepare_act_maybe_hadamard(ComputePool& pool, const float* x, Q8ActBatch& a
 }
 
 // Q8_0 activations for the RowPanel8 kernels, plus Q8_K when K-quant weights consume this batch.
-void prepare_act_kq(bool kq, ComputePool& pool, const float* x, Q8ActBatch& act,
+// mode: 0 = Q8_0 only, 1 = Q8_0 + Q8_K, 2 = Q8_K only (every consumer of the batch is a K-quant).
+void prepare_act_kq(int mode, ComputePool& pool, const float* x, Q8ActBatch& act,
                     size_t n_tokens, size_t k, bool hadamard,
                     uint32_t block_size, const float* signs,
                     size_t perm_hd = 0, size_t perm_nk = 0, size_t perm_rep = 0) {
-    prepare_act_maybe_hadamard(pool, x, act, n_tokens, k, hadamard, block_size, signs, perm_hd, perm_nk, perm_rep);
-    if (kq && (k % 256) == 0) prepare_q8k_activations(x, n_tokens, k, act, &pool);
+    const bool kq_ok = (mode != 0) && (k % 256) == 0;
+    if (!kq_ok || mode == 1) {
+        prepare_act_maybe_hadamard(pool, x, act, n_tokens, k, hadamard, block_size, signs, perm_hd, perm_nk, perm_rep);
+    } else {
+        act.n_tokens = n_tokens; // Q8_0 part intentionally left stale: no Q8_0 consumer reads it
+        act.k = k;
+        act.n_kb = k / 32;
+    }
+    if (kq_ok) prepare_q8k_activations(x, n_tokens, k, act, &pool);
 }
 
 void matmul_qweight(const JitKernels& jk, ComputePool& pool,
@@ -1033,6 +1041,24 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             }
         }
     }
+    // Q8_0 activations are only needed if some matmul that reads the shared batch is not a K-quant
+    // (ssm_alpha/beta read their own batch unless fused with an identically typed attn_qkv).
+    {
+        bool need_q80 = false;
+        auto q80 = [&](const Qwen35TensorRef& r) {
+            if (r.bytes > 0 && r.type != GGMLType::F32 && !is_kquant(r.type)) need_q80 = true;
+        };
+        q80(output_w_);
+        for (const auto& lw : layers_) {
+            for (const Qwen35TensorRef* r : {&lw.ffn_gate, &lw.ffn_up, &lw.ffn_down, &lw.attn_qkv, &lw.attn_gate,
+                                             &lw.ssm_out, &lw.attn_q, &lw.attn_k, &lw.attn_v, &lw.attn_output,
+                                             &lw.nextn_eh_proj, &lw.nextn_shared_head,
+                                             &lw.ffn_gate_exps, &lw.ffn_up_exps, &lw.ffn_down_exps}) {
+                q80(*r);
+            }
+        }
+        act_mode_ = !uses_kq_ ? 0 : (need_q80 ? 1 : 2);
+    }
     if (uses_kq_ && cfg_.has_hadamard) {
         return fail("K-quant weights combined with Prism Hadamard rotation are not supported");
     }
@@ -1214,7 +1240,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
         matmul_qweight(jit_, pool_, L.ssm_beta,  q8_aux_, gdn_beta_.data());
     }
 
-    prepare_act_kq(uses_kq_, pool_, norm_buf_.data(), q8_act_, M, E, L.attn_qkv.hadamard,
+    prepare_act_kq(act_mode_, pool_, norm_buf_.data(), q8_act_, M, E, L.attn_qkv.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     if (ab_fused) {
         const Qwen35TensorRef ws[4]{L.attn_qkv, L.attn_gate, L.ssm_alpha, L.ssm_beta};
@@ -1315,7 +1341,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
         norm_gate_range(0, M * Hv);
     }
 
-    prepare_act_kq(uses_kq_, pool_, gdn_out_.data(), q8_act_, M, Di, L.ssm_out.hadamard,
+    prepare_act_kq(act_mode_, pool_, gdn_out_.data(), q8_act_, M, Di, L.ssm_out.hadamard,
                                cfg_.hdmd_block_size, signs_for(Di),
                                L.ssm_out.gdn_v_perm ? S : 0,
                                L.ssm_out.gdn_v_perm ? Hk : 0,
@@ -1337,7 +1363,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
 
     // Assume caller already ran attn_norm into norm_buf_ unless called directly for non-normed input?
     // Wait: both main layer loop AND MTP normalize hidden_ -> norm_buf_ BEFORE calling!
-    prepare_act_kq(uses_kq_, pool_, norm_buf_.data(), q8_act_, M, E, L.attn_q.hadamard,
+    prepare_act_kq(act_mode_, pool_, norm_buf_.data(), q8_act_, M, E, L.attn_q.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
 
     q_full_buf_.resize(M * q_dim * 2);
@@ -1416,7 +1442,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
 
     if (gated) mul_sigmoid_gate_avx2(&pool_, attn_out_buf_.data(), gate_buf_.data(), M * q_dim);
 
-    prepare_act_kq(uses_kq_, pool_, attn_out_buf_.data(), q8_act_, M, q_dim, L.attn_output.hadamard,
+    prepare_act_kq(act_mode_, pool_, attn_out_buf_.data(), q8_act_, M, q_dim, L.attn_output.hadamard,
                                cfg_.hdmd_block_size, signs_for(q_dim));
     matmul_qweight(jit_, pool_, L.attn_output, q8_act_, residual_.data());
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
@@ -1481,7 +1507,7 @@ void Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
         if (m == 0) continue;
         moe_x_.resize(m * E);
         for (size_t j = 0; j < m; ++j) std::memcpy(moe_x_.data() + j * E, norm_buf_.data() + moe_tok_[j] * E, E * sizeof(float));
-        prepare_act_kq(uses_kq_, pool_, moe_x_.data(), moe_act_, m, E, false, cfg_.hdmd_block_size, nullptr);
+        prepare_act_kq(act_mode_, pool_, moe_x_.data(), moe_act_, m, E, false, cfg_.hdmd_block_size, nullptr);
 
         auto view = [&](const Qwen35TensorRef& w) {
             Qwen35TensorRef v = w;
@@ -1494,7 +1520,7 @@ void Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
         matmul_qweight(jit_, pool_, view(L.ffn_up_exps), moe_act_, moe_u_.data());
         for (size_t i = 0; i < m * F; ++i) moe_g_[i] = (moe_g_[i] / (1.0f + std::exp(-moe_g_[i]))) * moe_u_[i];
 
-        prepare_act_kq(uses_kq_, pool_, moe_g_.data(), moe_act_, m, F, false, cfg_.hdmd_block_size, nullptr);
+        prepare_act_kq(act_mode_, pool_, moe_g_.data(), moe_act_, m, F, false, cfg_.hdmd_block_size, nullptr);
         moe_y_.resize(m * E);
         matmul_qweight(jit_, pool_, view(L.ffn_down_exps), moe_act_, moe_y_.data());
         for (size_t j = 0; j < m; ++j) {
@@ -1518,12 +1544,12 @@ void Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
 
     rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(L.post_attention_norm.ptr),
                       norm_buf_.data(), M, E, cfg_.rms_eps);
-    prepare_act_kq(uses_kq_, pool_, norm_buf_.data(), q8_act_, M, E, L.ffn_gate.hadamard,
+    prepare_act_kq(act_mode_, pool_, norm_buf_.data(), q8_act_, M, E, L.ffn_gate.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     ffn_buf_.resize(M * F);
     ffn_swiglu_qweight(jit_, pool_, L.ffn_gate, L.ffn_up, q8_act_, ffn_buf_.data());
 
-    prepare_act_kq(uses_kq_, pool_, ffn_buf_.data(), q8_act_, M, F, L.ffn_down.hadamard,
+    prepare_act_kq(act_mode_, pool_, ffn_buf_.data(), q8_act_, M, F, L.ffn_down.hadamard,
                                cfg_.hdmd_block_size, signs_for(F));
     matmul_qweight(jit_, pool_, L.ffn_down, q8_act_, residual_.data());
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
@@ -1531,7 +1557,7 @@ void Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
 
 void Qwen35Model::run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits) {
     const size_t E = cfg_.n_embd;
-    prepare_act_kq(uses_kq_, pool_, hidden_vec, q8_act_, 1, E, head_w.hadamard,
+    prepare_act_kq(act_mode_, pool_, hidden_vec, q8_act_, 1, E, head_w.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     matmul_qweight(jit_, pool_, head_w, q8_act_, out_logits);
 }
@@ -1700,7 +1726,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     // Batched LM head across all n_tokens rows once (n_tokens <= 6 fits 4x3 GEMM tile!)
     std::vector<float> logits_all(n_tokens * cfg_.vocab_size);
     const double tlm0 = qpc_now_ms(vqpf);
-    prepare_act_kq(uses_kq_, pool_, h_all.data(), q8_act_, n_tokens, E, output_w_.hadamard,
+    prepare_act_kq(act_mode_, pool_, h_all.data(), q8_act_, n_tokens, E, output_w_.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     matmul_qweight(jit_, pool_, output_w_, q8_act_, logits_all.data());
     timing_.verify_lm_ms += qpc_now_ms(vqpf) - tlm0;
@@ -1812,7 +1838,7 @@ Result<void> Qwen35Model::mtp_catchup_and_step(const int32_t* tokens, const floa
     hidden_.resize(n_rows * E);
     residual_.resize(n_rows * E);
     norm_buf_.resize(n_rows * E);
-    prepare_act_kq(uses_kq_, pool_, concat_all.data(), q8_act_, n_rows, 2 * E, L.nextn_eh_proj.hadamard,
+    prepare_act_kq(act_mode_, pool_, concat_all.data(), q8_act_, n_rows, 2 * E, L.nextn_eh_proj.hadamard,
                                cfg_.hdmd_block_size, signs_for(2 * E));
     matmul_qweight(jit_, pool_, L.nextn_eh_proj, q8_act_, hidden_.data());
 
