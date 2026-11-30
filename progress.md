@@ -114,3 +114,8 @@
 - **Bonsai 27B forward cost vs tokens:** 1 → `157 ms`, 2 → `162 ms` (was 328), 4 → `187 ms` (was 489), 6 → `285 ms` (was 614), `pp64 = 23.44 t/s` (was 19.32; PrismML 10.45 → **2.24×**).
 - **End-to-end 96-token code prompt (identical output ON vs OFF):** spec OFF `5.96 t/s`, **MTP spec ON `8.45 t/s`** (66/101 accepted, 1.42×) — vs PrismML llama.cpp `tg32 = 3.82 t/s` → **2.2×**. Verify per call `749 → 337 ms`.
 - All suites green (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3 --real`).
+
+### 2026-12-01 — Slice 3 quality gate: byte-identical to PrismML llama.cpp CPU
+
+- Greedy outputs on two prompts (64-token explanation, 96-token C code) are **byte-identical** to the PrismML fork CPU build (`llama-completion` b12232 `f70247610`, `--temp 0 -t 4 -dev none`), with speculation OFF and MTP+suffix speculation ON. Captured as golden text in `test_slice3 --real` (Gate `test_bonsai_golden_parity`).
+- `test_slice3` synthetic now also checks batch invariance (batched prefill + decode == strict 1-by-1 evaluation); it was computed but never compared before.

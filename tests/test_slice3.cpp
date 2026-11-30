@@ -318,6 +318,10 @@ bool test_synthetic_qwen35_end_to_end() {
     CHECK(static_cast<bool>(m_vnni.generate_greedy(prompt, 13, false, [&](int32_t t){ toks_off.push_back(t); })), "");
     CHECK(static_cast<bool>(m_vnni.generate_greedy(prompt, 13, true,  [&](int32_t t){ toks_on.push_back(t);  })), "");
     CHECK(toks_off == toks_on, "Lossless speculative vs non-speculative token mismatch!");
+    // Batch invariance: batched prefill + decode must reproduce the strict 1-by-1 reference run.
+    CHECK(!toks_off.empty() && toks_off.size() <= seq_ref.size() &&
+          std::equal(toks_off.begin(), toks_off.end(), seq_ref.begin()),
+          "Batched prefill diverged from 1-by-1 token evaluation!");
 
     // Explicit forced-mismatch verify replay check
     m_vnni.reset_state();
@@ -356,6 +360,54 @@ bool test_synthetic_qwen35_end_to_end() {
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
     std::printf("  PASS (Prefill, MTP spec, Deferred Replay, AVX-VNNI==AVX2 100%% exact!)\n");
+    return true;
+}
+
+
+// Golden greedy outputs captured from the PrismML llama.cpp fork CPU build (tools/prism_cpu, b12232 f70247610):
+//   llama-completion.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf -p <prompt> -n <N> --temp 0 -t 4 -dev none -no-cnv
+// (text after "</think>\n\n", ANSI colour codes stripped). ramyainfer must reproduce them exactly, spec OFF and ON.
+struct BonsaiGolden { const char* question; size_t n; const char* text; };
+const BonsaiGolden kBonsaiGolden[] = {
+    {"Explain in three sentences why the sky is blue.", 64, R"GOLD(Sunlight contains all colors of the visible spectrum, but when it enters Earth's atmosphere, it interacts with gas molecules. These molecules scatter shorter wavelengths of light, such as blue and violet, much more effectively than longer wavelengths like red and orange. Although violet light is scattered even more, our eyes are more sensitive to blue)GOLD"},
+    {"Write a C function that reverses a singly linked list in place.", 96, R"GOLD(```c
+#include <stdio.h>
+
+typedef struct Node {
+    int data;
+    struct Node* next;
+} Node;
+
+Node* reverseLinkedList(Node* head) {
+    Node* prev = NULL;
+    Node* current = head;
+    Node* next = NULL;
+
+    while (current != NULL) {
+        next = current->next;
+        current->next = prev;
+        prev = current;
+       )GOLD"},
+};
+
+bool test_bonsai_golden_parity(Qwen35Model& model) {
+    for (const auto& g : kBonsaiGolden) {
+        const std::string prompt = std::string("<|im_start|>user\n") + g.question +
+                                   "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        auto ids = model.tokenizer().encode(prompt, true);
+        for (bool spec : {false, true}) {
+            std::string out;
+            auto gr = model.generate_greedy(ids, g.n, spec, [&](int32_t t) { out += model.tokenizer().decode_token(t); });
+            CHECK(static_cast<bool>(gr), "golden generate failed");
+            if (out != g.text) {
+                std::fprintf(stderr, "Golden mismatch (spec=%d) for '%s':\n--- got ---\n%s\n--- want ---\n%s\n",
+                             spec ? 1 : 0, g.question, out.c_str(), g.text);
+                return false;
+            }
+        }
+    }
+    std::printf("  PASS: %zu prompts byte-identical to PrismML llama.cpp CPU greedy output (spec OFF and ON)\n",
+                std::size(kBonsaiGolden));
     return true;
 }
 
@@ -418,6 +470,7 @@ bool test_real_bonsai_27b() {
     CHECK(base_toks == spec_toks, "Bonsai 27B speculative output differed from greedy baseline!");
     CHECK(base_text.find('4') != std::string::npos || base_text.find("four") != std::string::npos,
           "Bonsai 27B response did not answer 2+2=4 cleanly!");
+    if (!test_bonsai_golden_parity(model)) return false;
     std::printf("  PASS (Real 27B coherent + lossless MTP verified!)\n");
     return true;
 }
