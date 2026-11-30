@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/packed_format.hpp"
+#include "core/sampling.hpp"
 #include "core/thread_pool.hpp"
 #include "core/types.hpp"
 #include "jit_x86/cpu_probe.hpp"
@@ -197,6 +198,14 @@ public:
                                            bool speculate = false,
                                            const std::function<void(int32_t)>& on_token = nullptr);
 
+    // Sampled generation (temperature/top-k/top-p/min-p, position-keyed RNG). Speculation stays
+    // lossless: verify accepts a draft only if it equals the token this sampler picks at that position.
+    Result<Qwen35GenStats> generate(const std::vector<int32_t>& prompt_ids,
+                                    size_t max_new_tokens,
+                                    bool speculate,
+                                    const SamplerParams& sampling,
+                                    const std::function<void(int32_t)>& on_token = nullptr);
+
     const float* logits() const { return logits_buf_.data(); }
     const std::vector<float>& last_hidden() const { return last_h_; }
     uint32_t sample_greedy() const;
@@ -317,6 +326,8 @@ private:
     std::vector<float> replay_beta_;
 
     bool loaded_ = false;
+    Sampler* active_sampler_ = nullptr; // set for the duration of generate(); nullptr = greedy
+    uint32_t pick_token(const float* logits, uint64_t pos);
 
     Result<void> lookup_embeddings(const int32_t* tokens, size_t n_tokens, float* out_embd);
     const float* signs_for(size_t width) const;

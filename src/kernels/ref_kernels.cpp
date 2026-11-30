@@ -176,6 +176,21 @@ uint32_t pq2_panel_code(const uint8_t* q_base, size_t lanes, size_t lane, size_t
     return (qs[j >> 2] >> (2 * (j & 3))) & 0x03u;
 }
 
+void dequantize_row_ptq1_0_ref(const BlockPTQ1_0* x, float* y, size_t k) {
+    static constexpr uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    auto trit = [](uint8_t b, int n) {
+        return static_cast<int>((static_cast<uint16_t>(static_cast<uint8_t>(b * pow3[n])) * 3) >> 8);
+    };
+    for (size_t kb = 0; kb < k / 128; ++kb) {
+        const BlockPTQ1_0& b = x[kb];
+        const float d = fp16_to_fp32(b.d);
+        float* o = y + kb * 128;
+        for (int n = 0; n < 5; ++n) for (int m = 0; m < 16; ++m) o[n * 16 + m] = static_cast<float>(trit(b.qs[m], n) - 1) * d;
+        for (int n = 0; n < 5; ++n) for (int m = 0; m < 8; ++m) o[80 + n * 8 + m] = static_cast<float>(trit(b.qs[16 + m], n) - 1) * d;
+        for (int n = 0; n < 4; ++n) for (int m = 0; m < 2; ++m) o[120 + n * 2 + m] = static_cast<float>(trit(b.qh[m], n) - 1) * d;
+    }
+}
+
 void dequantize_row_pq2_0_ref(const BlockPQ2_0* x, float* y, size_t k) {
     const size_t n_kb = k / 128;
     for (size_t kb = 0; kb < n_kb; ++kb) {

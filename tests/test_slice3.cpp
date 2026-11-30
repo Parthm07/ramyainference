@@ -449,6 +449,27 @@ bool test_qwen35_small_golden() {
     return true;
 }
 
+
+// PTQ1_0 (base-3, 1.75 bpw) holds the same ternary weights as PQ2_0, losslessly repacked to bit-plane
+// panels at pack time; its greedy output must match the same PrismML goldens.
+constexpr const wchar_t* kBonsaiPtq1Path =
+    L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.packed";
+
+bool test_real_bonsai_ptq1() {
+    if (!std::filesystem::exists(kBonsaiPtq1Path)) {
+        std::printf("Test 3 [SKIP]: Bonsai 27B PTQ1_0 .packed not found\n");
+        return true;
+    }
+    std::printf("Test 3: Real Ternary-Bonsai-2.5-27B-PTQ1_0-mtp golden parity...\n");
+    Qwen35RunConfig cfg;
+    cfg.max_context = 512;
+    cfg.use_mtp = true;
+    Qwen35Model model;
+    auto lr = model.load(kBonsaiPtq1Path, cfg);
+    CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
+    return test_bonsai_golden_parity(model);
+}
+
 bool test_real_bonsai_27b() {
     const wchar_t* target = std::filesystem::exists(kBonsaiPackedPath) ? kBonsaiPackedPath : kBonsai27BPath;
     if (!std::filesystem::exists(target)) {
@@ -526,6 +547,7 @@ int main(int argc, char** argv) {
     if (!test_qwen35_small_golden()) return 1;
     if (run_real) {
         if (!test_real_bonsai_27b()) return 1;
+        if (!test_real_bonsai_ptq1()) return 1;
     }
     std::printf("ALL SLICE 3 MODEL TESTS PASSED.\n");
     return 0;

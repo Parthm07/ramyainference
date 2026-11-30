@@ -102,6 +102,11 @@ Currently **Slice 2 supports `Qwen3` (`general.architecture = qwen3`) in `Q8_0`*
 | `--ctx <N>` | `4096` | KV cache context capacity (capped at model max) |
 | `--isa <tier>` | `auto` | Force JIT ISA tier: `auto`, `avx_vnni`, `avx2`, or `scalar` |
 | `--speculate` | off | Enable lossless `SuffixDecoding` multi-token verification |
+| `--temp <T>` | `0` | Sampling temperature (`0` = greedy). `qwen35` models |
+| `--top-k <K>` / `--top-p <P>` / `--min-p <M>` | `40` / `0.95` / `0.05` | Candidate truncation when `--temp > 0` |
+| `--seed <S>` | `0` | Sampling seed. The draw for each position depends only on `(seed, position)`, so `--speculate` output is identical to non-speculative output even when sampling |
+| `--mem-mode <m>` | `auto` | `qwen35`: `ram`, `hybrid` (pin prefix, map the rest) or `stream` (IoRing double-buffered) |
+| `--no-mtp` / `--mtp-steps <N>` | MTP on, `3` | `qwen35` models with a NextN head: disable MTP drafting or change draft depth |
 | `--profile` | off | Print per-stage latency breakdown (`qkv`, `attn`, `o`, `ffn`, `lmhead`) to `stderr` |
 
 ### Example: Lossless Speculative Acceleration

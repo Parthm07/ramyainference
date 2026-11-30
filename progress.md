@@ -125,3 +125,10 @@
 - `Qwen35Model` now runs stock llama.cpp-converted Qwen3.5 GGUFs: tied `token_embd` LM head (RowPanel8 copy built at load) and quantized `ssm_alpha/ssm_beta` (fused into the `attn_qkv/attn_gate` multi-target matmul when no Hadamard is involved).
 - **`Qwen3.5-0.8B-Q8_0` (unsloth):** 64-token greedy output byte-identical to upstream llama.cpp b12669 (`30ec35ae2`) CPU, spec OFF and ON (new `test_slice3` Test 1b).
 - **Back-to-back vs llama.cpp b12669 (`llama-bench -t 4 -dev none`):** `pp512 394.09 ± 4.08` vs `238.80 ± 5.93 t/s` (**+65%**), `tg128 51.70 ± 4.24` vs `41.69 ± 0.77 t/s` (**+24%**).
+
+### 2026-12-01 — PTQ1_0 Bonsai (K4) via lossless bit-plane repack; position-keyed sampling (K12)
+
+- **PTQ1_0:** base-3 blocks (28 B / 128 weights, TQ1_0-style `ceil(t·256/243)` trit bytes, fp16 `d` last) are repacked at pack time into the PQ2_0 bit-plane panels (`P_ROWPANEL8_PQ2PL`, 34 B/block) and run on the same JIT kernels. Verified: pack `sha256(unpack(pack(x)))` == source over the whole 6.23 GB file; random-block codec + dequant parity in `test_slice3_kernels`; greedy output byte-identical to PrismML llama.cpp CPU on the same PTQ1_0 GGUF (spec OFF/ON, `test_slice3 --real` Test 3).
+- **PTQ1_0 back-to-back vs PrismML fork CPU (`llama-bench -t 4`):** `pp64 17.54 ± 2.16` vs `2.32 ± 0.00 t/s` (**7.6×**), `tg32 5.09 ± 0.26` vs `1.68 ± 0.08 t/s` (**3.0×**).
+- **Sampling:** `core/sampling.{hpp,cpp}` — temperature, top-k, top-p, min-p, deterministic tie-break; the uniform draw is a pure function of `(seed, position)`. `Qwen35Model::generate()` + verify use it, so speculation stays lossless under sampling (Qwen3.5-0.8B, `--temp 0.8 --seed 7`: spec ON/OFF outputs identical md5). CLI: `--temp --top-k --top-p --min-p --seed`.
+- All suites green.

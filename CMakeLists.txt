@@ -31,6 +31,7 @@ add_library(winfer_core STATIC
     src/core/json_min.cpp
     src/core/safetensors.cpp
     src/core/thread_pool.cpp
+    src/core/sampling.cpp
     src/core/packed_format.cpp
     src/win32_io/io_engine.cpp
     src/memory_gov/memory_gov.cpp

@@ -236,9 +236,15 @@ int cmd_run(int argc, char** argv) {
     uint32_t mtp_steps = 3;
     IsaTier max_isa = IsaTier::AVX10_2;
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
+    SamplerParams sampling;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
+        if (a == "--temp" && i + 1 < argc) { sampling.temperature = static_cast<float>(std::atof(argv[++i])); continue; }
+        if (a == "--top-k" && i + 1 < argc) { sampling.top_k = static_cast<uint32_t>(std::atoi(argv[++i])); continue; }
+        if (a == "--top-p" && i + 1 < argc) { sampling.top_p = static_cast<float>(std::atof(argv[++i])); continue; }
+        if (a == "--min-p" && i + 1 < argc) { sampling.min_p = static_cast<float>(std::atof(argv[++i])); continue; }
+        if (a == "--seed" && i + 1 < argc) { sampling.seed = std::strtoull(argv[++i], nullptr, 10); continue; }
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if ((a == "-n" || a == "--n-predict") && i + 1 < argc) n_predict = std::atoi(argv[++i]);
@@ -252,7 +258,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--speculate") speculate = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--speculate] [--no-mtp] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
         return 1;
     }
 
@@ -272,8 +278,8 @@ int cmd_run(int argc, char** argv) {
         if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
         std::vector<int32_t> prompt_ids = model.tokenizer().encode(prompt, true);
         if (prompt_ids.empty()) { std::fprintf(stderr, "Empty prompt tokens\n"); return 1; }
-        auto gr = model.generate_greedy(prompt_ids, static_cast<size_t>(n_predict), speculate,
-                                        [&](int32_t tid) {
+        auto gr = model.generate(prompt_ids, static_cast<size_t>(n_predict), speculate, sampling,
+                                 [&](int32_t tid) {
             std::string piece = model.tokenizer().decode_token(tid);
             std::fwrite(piece.data(), 1, piece.size(), stdout);
             std::fflush(stdout);

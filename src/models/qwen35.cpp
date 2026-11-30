@@ -1,4 +1,5 @@
 #include "models/qwen35.hpp"
+#include "core/sampling.hpp"
 #include "kernels/ref_kernels.hpp"
 #include "core/gguf.hpp"
 #include "speculative/suffix_decoder.hpp"
@@ -361,7 +362,8 @@ void prepare_act_maybe_hadamard(ComputePool& pool, const float* x, Q8ActBatch& a
 void matmul_qweight(const JitKernels& jk, ComputePool& pool,
                     const Qwen35TensorRef& w, const Q8ActBatch& act, float* out) {
     switch (w.type) {
-        case GGMLType::PQ2_0: matmul_pq2_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows); break;
+        case GGMLType::PQ2_0:
+        case GGMLType::PTQ1_0: matmul_pq2_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows); break; // same bit-plane panels
         case GGMLType::Q4_0:  matmul_q4_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows);  break;
         case GGMLType::Q8_0:  matmul_q8_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows);  break;
         default: break;
@@ -378,7 +380,8 @@ void matmul_qweight_multi(const JitKernels& jk, ComputePool& pool,
     }
     const size_t cols = static_cast<size_t>(ws[0].cols);
     switch (ws[0].type) {
-        case GGMLType::PQ2_0: matmul_pq2_0_multi_packed(jk, pool, targets, n_targets, act, cols); break;
+        case GGMLType::PQ2_0:
+        case GGMLType::PTQ1_0: matmul_pq2_0_multi_packed(jk, pool, targets, n_targets, act, cols); break;
         case GGMLType::Q4_0:  matmul_q4_0_multi_packed(jk, pool, targets, n_targets, act, cols);  break;
         case GGMLType::Q8_0:  matmul_q8_0_multi_packed(jk, pool, targets, n_targets, act, cols);  break;
         default: break;
@@ -389,7 +392,8 @@ void ffn_swiglu_qweight(const JitKernels& jk, ComputePool& pool,
                         const Qwen35TensorRef& wg, const Qwen35TensorRef& wu,
                         const Q8ActBatch& act, float* out) {
     switch (wg.type) {
-        case GGMLType::PQ2_0: ffn_swiglu_pq2_0_packed(jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows); break;
+        case GGMLType::PQ2_0:
+        case GGMLType::PTQ1_0: ffn_swiglu_pq2_0_packed(jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows); break;
         case GGMLType::Q4_0:  ffn_swiglu_q4_0_packed(jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows);  break;
         case GGMLType::Q8_0:  ffn_swiglu_q8_0_packed(jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows, nullptr); break;
         default: break;
@@ -849,7 +853,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             return fail("Tied output with Prism Hadamard (prism.hadamard.tied_output) is not supported yet");
         }
         const GGMLType et = token_embd_.type;
-        if (et != GGMLType::Q8_0 && et != GGMLType::Q4_0 && et != GGMLType::PQ2_0) {
+        if (et != GGMLType::Q8_0 && et != GGMLType::Q4_0 && et != GGMLType::PQ2_0 && et != GGMLType::PTQ1_0) {
             return fail("Tied token_embd type not supported for the LM head");
         }
         const size_t head_bytes = static_cast<size_t>(token_embd_.bytes);
@@ -1066,6 +1070,7 @@ Result<void> Qwen35Model::lookup_embeddings(const int32_t* tokens, size_t n_toke
         float* dst = out_embd + t * E;
         switch (token_embd_.type) {
             case GGMLType::PQ2_0: dequantize_row_pq2_0_ref(reinterpret_cast<const BlockPQ2_0*>(row_src), dst, E); break;
+            case GGMLType::PTQ1_0: dequantize_row_ptq1_0_ref(reinterpret_cast<const BlockPTQ1_0*>(row_src), dst, E); break;
             case GGMLType::Q4_0:  dequantize_row_q4_0_ref(reinterpret_cast<const BlockQ4_0*>(row_src), dst, E); break;
             case GGMLType::Q8_0:  dequantize_row_q8_0_ref(reinterpret_cast<const BlockQ8_0*>(row_src), dst, E); break;
             case GGMLType::F32:   std::memcpy(dst, row_src, E * sizeof(float)); break;
@@ -1431,7 +1436,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
         std::vector<float> cap;
         if (auto r = eval_tokens(tokens, 1, pos0, true, out_h_accepted ? &cap : nullptr); !r) return r.error();
         out_accepted = 1;
-        out_tokens = {static_cast<int32_t>(sample_greedy())};
+        out_tokens = {static_cast<int32_t>(pick_token(logits_buf_.data(), pos0 + 1))};
         if (out_h_accepted) *out_h_accepted = std::move(cap);
         return {};
     }
@@ -1514,7 +1519,8 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     out_tokens.clear();
     out_accepted = 0;
     for (size_t i = 0; i < n_tokens; ++i) {
-        const uint32_t pred = sample_argmax_f32(logits_all.data() + i * cfg_.vocab_size, cfg_.vocab_size);
+        // Row i evaluates tokens[i] at pos0 + i and predicts the token at pos0 + i + 1.
+        const uint32_t pred = pick_token(logits_all.data() + i * cfg_.vocab_size, pos0 + i + 1);
         out_tokens.push_back(static_cast<int32_t>(pred));
         ++out_accepted;
         if (i + 1 < n_tokens && static_cast<int32_t>(pred) != tokens[i + 1]) {
@@ -1645,10 +1651,26 @@ uint32_t Qwen35Model::sample_greedy() const {
     return sample_argmax_f32(logits_buf_.data(), cfg_.vocab_size);
 }
 
+uint32_t Qwen35Model::pick_token(const float* logits, uint64_t pos) {
+    return active_sampler_ ? active_sampler_->sample(logits, cfg_.vocab_size, pos)
+                           : sample_argmax_f32(logits, cfg_.vocab_size);
+}
+
 Result<Qwen35GenStats> Qwen35Model::generate_greedy(const std::vector<int32_t>& prompt_ids,
                                                     size_t max_new_tokens,
                                                     bool speculate,
                                                     const std::function<void(int32_t)>& on_token) {
+    return generate(prompt_ids, max_new_tokens, speculate, SamplerParams{}, on_token);
+}
+
+Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_ids,
+                                             size_t max_new_tokens,
+                                             bool speculate,
+                                             const SamplerParams& sampling,
+                                             const std::function<void(int32_t)>& on_token) {
+    Sampler sampler(sampling);
+    active_sampler_ = sampling.greedy() ? nullptr : &sampler;
+    struct ResetSampler { Sampler*& p; ~ResetSampler() { p = nullptr; } } reset_sampler{active_sampler_};
     if (!loaded_) return fail("Model not loaded");
     if (prompt_ids.empty()) return fail("Prompt cannot be empty");
     if (prompt_ids.size() + max_new_tokens > run_cfg_.max_context) {
@@ -1692,7 +1714,7 @@ Result<Qwen35GenStats> Qwen35Model::generate_greedy(const std::vector<int32_t>& 
     std::vector<int32_t> generated;
     if (max_new_tokens == 0) return st;
 
-    int32_t next_tok = static_cast<int32_t>(sample_greedy());
+    int32_t next_tok = static_cast<int32_t>(pick_token(logits_buf_.data(), prompt_ids.size()));
     generated.push_back(next_tok);
     if (speculate) suffix.append(next_tok);
     if (on_token) on_token(next_tok);
@@ -1763,7 +1785,7 @@ Result<Qwen35GenStats> Qwen35Model::generate_greedy(const std::vector<int32_t>& 
             if (auto r = eval_tokens(&next_tok, 1, pos, true, nullptr); !r) {
                 return r.error();
             }
-            next_tok = static_cast<int32_t>(sample_greedy());
+            next_tok = static_cast<int32_t>(pick_token(logits_buf_.data(), pos + 1));
             ++pos;
             generated.push_back(next_tok);
             if (speculate) suffix.append(next_tok);

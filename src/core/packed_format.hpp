@@ -110,6 +110,8 @@ void unpack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t 
                       bool legacy_pq2 = false);
 // Pack type recorded for a RowPanel8-packed tensor of this GGML type.
 uint16_t rowpanel8_pack_type(GGMLType type);
+// Packed payload size of a RowPanel8 tensor (PTQ1_0 grows 28 -> 34 B per block when repacked).
+uint64_t rowpanel8_packed_bytes(GGMLType type, uint64_t cols, uint64_t rows);
 
 struct PackedFile {
     std::wstring path;

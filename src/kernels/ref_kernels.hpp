@@ -28,6 +28,7 @@ void gemv_q4_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
 
 // 2-bit code u (weight = (u - 1) * d) of column c (0..127) of `lane` in a packed PQ2_0 panel K-block's code area.
 uint32_t pq2_panel_code(const uint8_t* q_base, size_t lanes, size_t lane, size_t c);
+void dequantize_row_ptq1_0_ref(const BlockPTQ1_0* x, float* y, size_t k);
 void dequantize_row_pq2_0_ref(const BlockPQ2_0* x, float* y, size_t k);
 void dequantize_row_pq2_0_panel_lane(const uint8_t* panel_ptr, size_t lanes_in_panel, size_t lane,
                                      size_t n_kb, float* out);

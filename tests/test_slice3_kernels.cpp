@@ -101,6 +101,36 @@ bool test_packing_roundtrip_and_real_gguf() {
         }
     }
 
+    // PTQ1_0: lossless repack into the PQ2_0 bit-plane layout (28 -> 34 B per block).
+    for (const Shape sh : {Shape{128, 8}, Shape{1024, 16}, Shape{5120, 64}}) {
+        const size_t n_kb = sh.cols / 128;
+        std::mt19937 rng(static_cast<uint32_t>(sh.cols * 13 + sh.rows));
+        std::vector<uint8_t> raw(sh.rows * n_kb * 28);
+        auto enc = [](uint16_t q) { return static_cast<uint8_t>((q * 256 + 242) / 243); };
+        for (size_t b = 0; b < sh.rows * n_kb; ++b) {
+            uint8_t u[128];
+            for (auto& v : u) v = static_cast<uint8_t>(rng() % 3);
+            uint8_t* blk = raw.data() + b * 28;
+            for (int m = 0; m < 16; ++m) { uint16_t q = 0; for (int n = 0; n < 5; ++n) q = static_cast<uint16_t>(q * 3 + u[n * 16 + m]); blk[m] = enc(q); }
+            for (int m = 0; m < 8; ++m)  { uint16_t q = 0; for (int n = 0; n < 5; ++n) q = static_cast<uint16_t>(q * 3 + u[80 + n * 8 + m]); blk[16 + m] = enc(q); }
+            for (int m = 0; m < 2; ++m)  { uint16_t q = 0; for (int n = 0; n < 4; ++n) q = static_cast<uint16_t>(q * 3 + u[120 + n * 2 + m]); blk[24 + m] = enc(static_cast<uint16_t>(q * 3)); }
+            const uint16_t d = static_cast<uint16_t>(0x2800 + rng() % 0x0E00);
+            std::memcpy(blk + 26, &d, 2);
+        }
+        CHECK(rowpanel8_packed_bytes(GGMLType::PTQ1_0, sh.cols, sh.rows) == sh.rows * n_kb * 34, "PTQ1_0 packed size");
+        std::vector<uint8_t> packed(sh.rows * n_kb * 34), unpacked(raw.size());
+        pack_rowpanel8(raw.data(), packed.data(), sh.cols, sh.rows, GGMLType::PTQ1_0);
+        unpack_rowpanel8(packed.data(), unpacked.data(), sh.cols, sh.rows, GGMLType::PTQ1_0);
+        CHECK(std::memcmp(raw.data(), unpacked.data(), raw.size()) == 0, "PTQ1_0 pack/unpack bijection mismatch");
+        std::vector<float> ref_row(sh.cols), pack_row(sh.cols);
+        for (size_t r = 0; r < sh.rows; ++r) {
+            dequantize_row_ptq1_0_ref(reinterpret_cast<const BlockPTQ1_0*>(raw.data() + r * n_kb * 28), ref_row.data(), sh.cols);
+            dequantize_row_pq2_0_panel_lane(packed.data() + (r / 8) * 8 * n_kb * 34, 8, r % 8, n_kb, pack_row.data());
+            CHECK(std::memcmp(ref_row.data(), pack_row.data(), sh.cols * sizeof(float)) == 0,
+                  "PTQ1_0 repacked lane dequant differs from raw PTQ1_0 row");
+        }
+    }
+
     for (const Shape sh : {Shape{32, 8}, Shape{128, 19}, Shape{5120, 29}}) {
         auto raw = make_random_q4_raw(sh.cols, sh.rows, static_cast<uint32_t>(sh.cols * 7 + sh.rows));
         std::vector<uint8_t> packed(raw.size()), unpacked(raw.size());
