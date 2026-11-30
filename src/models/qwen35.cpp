@@ -528,32 +528,34 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     const GGUFFile& gf = *gf_r;
 
     const std::string arch = gf.get_str("general.architecture").value_or("");
-    if (arch != "qwen35") {
+    if (arch != "qwen35" && arch != "qwen3") {
         return fail("Expected general.architecture=qwen35, got '" + arch + "'");
     }
 
     if (auto r = tokenizer_.load_from_gguf(gf); !r) return r.error();
 
     cfg_.vocab_size         = static_cast<uint32_t>(tokenizer_.vocab_size());
-    cfg_.n_layer_all        = static_cast<uint32_t>(gf.get_u64("qwen35.block_count").value_or(65));
-    const uint32_t n_nextn  = static_cast<uint32_t>(gf.get_u64("qwen35.nextn_predict_layers").value_or(0));
+    const bool dense = (arch == "qwen3");
+    auto ak = [&](const char* key) { return arch + "." + key; };
+    cfg_.n_layer_all        = static_cast<uint32_t>(gf.get_u64(ak("block_count")).value_or(65));
+    const uint32_t n_nextn  = static_cast<uint32_t>(gf.get_u64(ak("nextn_predict_layers")).value_or(0));
     cfg_.has_mtp            = (n_nextn > 0 && cfg_.n_layer_all > n_nextn);
     cfg_.n_layer            = cfg_.has_mtp ? (cfg_.n_layer_all - n_nextn) : cfg_.n_layer_all;
-    cfg_.n_embd             = static_cast<uint32_t>(gf.get_u64("qwen35.embedding_length").value_or(5120));
-    cfg_.n_ff               = static_cast<uint32_t>(gf.get_u64("qwen35.feed_forward_length").value_or(17408));
-    cfg_.n_head             = static_cast<uint32_t>(gf.get_u64("qwen35.attention.head_count").value_or(24));
-    cfg_.n_head_kv          = static_cast<uint32_t>(gf.get_u64("qwen35.attention.head_count_kv").value_or(4));
-    cfg_.head_dim           = static_cast<uint32_t>(gf.get_u64("qwen35.attention.key_length").value_or(256));
-    cfg_.rotary_dim         = static_cast<uint32_t>(gf.get_u64("qwen35.rope.dimension_count").value_or(64));
-    cfg_.full_attn_interval = static_cast<uint32_t>(gf.get_u64("qwen35.full_attention_interval").value_or(4));
-    cfg_.max_seq_model      = static_cast<uint32_t>(gf.get_u64("qwen35.context_length").value_or(262144));
-    cfg_.rope_freq_base     = static_cast<float>(gf.get_f64("qwen35.rope.freq_base").value_or(10000000.0));
-    cfg_.rms_eps            = static_cast<float>(gf.get_f64("qwen35.attention.layer_norm_rms_epsilon").value_or(1e-6));
-    cfg_.ssm_conv_kernel    = static_cast<uint32_t>(gf.get_u64("qwen35.ssm.conv_kernel").value_or(4));
-    cfg_.ssm_d_state        = static_cast<uint32_t>(gf.get_u64("qwen35.ssm.state_size").value_or(128));
-    cfg_.ssm_n_group        = static_cast<uint32_t>(gf.get_u64("qwen35.ssm.group_count").value_or(16));
-    cfg_.ssm_dt_rank        = static_cast<uint32_t>(gf.get_u64("qwen35.ssm.time_step_rank").value_or(48));
-    cfg_.ssm_d_inner        = static_cast<uint32_t>(gf.get_u64("qwen35.ssm.inner_size").value_or(6144));
+    cfg_.n_embd             = static_cast<uint32_t>(gf.get_u64(ak("embedding_length")).value_or(5120));
+    cfg_.n_ff               = static_cast<uint32_t>(gf.get_u64(ak("feed_forward_length")).value_or(17408));
+    cfg_.n_head             = static_cast<uint32_t>(gf.get_u64(ak("attention.head_count")).value_or(24));
+    cfg_.n_head_kv          = static_cast<uint32_t>(gf.get_u64(ak("attention.head_count_kv")).value_or(4));
+    cfg_.head_dim           = static_cast<uint32_t>(gf.get_u64(ak("attention.key_length")).value_or(dense ? cfg_.n_embd / cfg_.n_head : 256));
+    cfg_.rotary_dim         = static_cast<uint32_t>(gf.get_u64(ak("rope.dimension_count")).value_or(dense ? cfg_.head_dim : 64));
+    cfg_.full_attn_interval = static_cast<uint32_t>(gf.get_u64(ak("full_attention_interval")).value_or(dense ? 1 : 4));
+    cfg_.max_seq_model      = static_cast<uint32_t>(gf.get_u64(ak("context_length")).value_or(262144));
+    cfg_.rope_freq_base     = static_cast<float>(gf.get_f64(ak("rope.freq_base")).value_or(10000000.0));
+    cfg_.rms_eps            = static_cast<float>(gf.get_f64(ak("attention.layer_norm_rms_epsilon")).value_or(1e-6));
+    cfg_.ssm_conv_kernel    = static_cast<uint32_t>(gf.get_u64(ak("ssm.conv_kernel")).value_or(4));
+    cfg_.ssm_d_state        = static_cast<uint32_t>(gf.get_u64(ak("ssm.state_size")).value_or(128));
+    cfg_.ssm_n_group        = static_cast<uint32_t>(gf.get_u64(ak("ssm.group_count")).value_or(16));
+    cfg_.ssm_dt_rank        = static_cast<uint32_t>(gf.get_u64(ak("ssm.time_step_rank")).value_or(48));
+    cfg_.ssm_d_inner        = static_cast<uint32_t>(gf.get_u64(ak("ssm.inner_size")).value_or(6144));
     cfg_.ssm_conv_channels  = cfg_.ssm_d_inner + 2 * cfg_.ssm_n_group * cfg_.ssm_d_state;
 
     // Load Prism Hadamard metadata & explicit sign vectors
@@ -797,12 +799,17 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     k_cache_ = static_cast<uint16_t*>(kv_arena_.base);
     v_cache_ = k_cache_ + static_cast<size_t>(n_kv_layers_) * kv_layer_elems_;
 
-    auto sa_r = gov_.alloc_hot_arena(state_bytes, false);
-    if (!sa_r) return sa_r.error();
-    state_arena_ = *sa_r;
-    std::memset(state_arena_.base, 0, state_bytes);
-    recr_s_curr_ = static_cast<float*>(state_arena_.base);
-    recr_conv_ = recr_s_curr_ + static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_;
+    if (state_bytes > 0) { // dense models (qwen3) have no DeltaNet state
+        auto sa_r = gov_.alloc_hot_arena(state_bytes, false);
+        if (!sa_r) return sa_r.error();
+        state_arena_ = *sa_r;
+        std::memset(state_arena_.base, 0, state_bytes);
+        recr_s_curr_ = static_cast<float*>(state_arena_.base);
+        recr_conv_ = recr_s_curr_ + static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_;
+    } else {
+        recr_s_curr_ = nullptr;
+        recr_conv_ = nullptr;
+    }
 
     if (use_stream_ioring) {
         stream_slab_bytes_ = max_layer_bytes;
@@ -940,7 +947,10 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         };
 
         if (auto r = load_t(lw.attn_norm, "attn_norm.weight"); !r) return r.error();
-        if (auto r = load_t(lw.post_attention_norm, "post_attention_norm.weight"); !r) return r.error();
+        if (auto r = load_t(lw.post_attention_norm, "post_attention_norm.weight", false); !r) return r.error();
+        if (lw.post_attention_norm.bytes == 0) {
+            if (auto r = load_t(lw.post_attention_norm, "ffn_norm.weight"); !r) return r.error();
+        }
         if (auto r = load_t(lw.ffn_gate, "ffn_gate.weight"); !r) return r.error();
         if (auto r = load_t(lw.ffn_up, "ffn_up.weight"); !r) return r.error();
         if (auto r = load_t(lw.ffn_down, "ffn_down.weight"); !r) return r.error();
@@ -1294,6 +1304,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     const size_t q_dim = H * D;
     const size_t kv_dim = Hkv * D;
     const int32_t kvi = layer_kv_idx_[il];
+    const bool gated = (L.attn_q.rows == 2 * q_dim); // qwen35 output-gated attention vs plain qwen3
 
     // Assume caller already ran attn_norm into norm_buf_ unless called directly for non-normed input?
     // Wait: both main layer loop AND MTP normalize hidden_ -> norm_buf_ BEFORE calling!
@@ -1326,12 +1337,17 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     auto qk_prep_tokens = [&](size_t tb, size_t te) {
         for (size_t t = tb; t < te; ++t) {
             if (!kv_only) {
-                const float* qf_t = q_full_buf_.data() + t * q_dim * 2;
                 float* qt = q_buf_.data() + t * q_dim;
-                float* gt = gate_buf_.data() + t * q_dim;
-                for (size_t h = 0; h < H; ++h) {
-                    rmsnorm_f32_avx2(qf_t + h * (2 * D), qn_w, qt + h * D, D, cfg_.rms_eps);
-                    std::memcpy(gt + h * D, qf_t + h * (2 * D) + D, D * sizeof(float));
+                if (gated) {
+                    const float* qf_t = q_full_buf_.data() + t * q_dim * 2;
+                    float* gt = gate_buf_.data() + t * q_dim;
+                    for (size_t h = 0; h < H; ++h) {
+                        rmsnorm_f32_avx2(qf_t + h * (2 * D), qn_w, qt + h * D, D, cfg_.rms_eps);
+                        std::memcpy(gt + h * D, qf_t + h * (2 * D) + D, D * sizeof(float));
+                    }
+                } else {
+                    const float* qf_t = q_full_buf_.data() + t * q_dim;
+                    for (size_t h = 0; h < H; ++h) rmsnorm_f32_avx2(qf_t + h * D, qn_w, qt + h * D, D, cfg_.rms_eps);
                 }
                 rope_neox_f32_avx2(qt, H, D, cfg_.rotary_dim, pos0 + static_cast<uint32_t>(t), cfg_.rope_freq_base);
             }
@@ -1369,7 +1385,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
                           M, pos0, H, Hkv, D, max_ctx, attn_scale);
     }
 
-    mul_sigmoid_gate_avx2(&pool_, attn_out_buf_.data(), gate_buf_.data(), M * q_dim);
+    if (gated) mul_sigmoid_gate_avx2(&pool_, attn_out_buf_.data(), gate_buf_.data(), M * q_dim);
 
     prepare_act_kq(uses_kq_, pool_, attn_out_buf_.data(), q8_act_, M, q_dim, L.attn_output.hadamard,
                                cfg_.hdmd_block_size, signs_for(q_dim));
@@ -1505,7 +1521,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     timing_.verify_rows += n_tokens;
 
     // Lazily allocate DeltaNet deferred-commit S_work arena (zero overhead when non-speculative)
-    if (!state_work_arena_.base) {
+    if (!state_work_arena_.base && n_recr_layers_ > 0) {
         const size_t s_bytes = static_cast<size_t>(align_up_u64(
             static_cast<uint64_t>(n_recr_layers_) * recr_s_layer_elems_ * sizeof(float), 4096));
         auto snap = gov_.sample();
@@ -1526,7 +1542,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
 
     // Backup conv_states (tiny: ~5.6 MiB) + prepare replay buffers (~10 MiB)
     replay_conv_backup_.resize(static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_);
-    std::memcpy(replay_conv_backup_.data(), recr_conv_, replay_conv_backup_.size() * sizeof(float));
+    if (!replay_conv_backup_.empty()) std::memcpy(replay_conv_backup_.data(), recr_conv_, replay_conv_backup_.size() * sizeof(float));
     replay_qkv_.resize(static_cast<size_t>(n_recr_layers_) * n_tokens * C);
     replay_g_.resize(static_cast<size_t>(n_recr_layers_) * n_tokens * Hv);
     replay_beta_.resize(static_cast<size_t>(n_recr_layers_) * n_tokens * Hv);
@@ -1589,7 +1605,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     if (out_accepted == n_tokens) {
         std::swap(recr_s_curr_, recr_s_work_);
     } else {
-        std::memcpy(recr_conv_, replay_conv_backup_.data(), replay_conv_backup_.size() * sizeof(float));
+        if (!replay_conv_backup_.empty()) std::memcpy(recr_conv_, replay_conv_backup_.data(), replay_conv_backup_.size() * sizeof(float));
         const size_t K_acc = out_accepted;
         const float q_scale = 1.0f / std::sqrt(static_cast<float>(S));
 

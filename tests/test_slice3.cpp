@@ -2,6 +2,7 @@
 #include "core/packed_format.hpp"
 #include "core/types.hpp"
 #include "kernels/ref_kernels.hpp"
+#include "models/qwen3.hpp"
 #include "models/qwen35.hpp"
 
 #include <cmath>
@@ -470,6 +471,45 @@ bool test_real_bonsai_ptq1() {
     return test_bonsai_golden_parity(model);
 }
 
+
+// Dense qwen3 through the general Qwen35Model must reproduce the Q8_0-specialised Qwen3Model exactly
+// (Qwen3Model itself is gated against llama.cpp in test_slice2).
+bool test_dense_qwen3_generic() {
+    const wchar_t* path = L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3-0.6B-Q8_0.gguf";
+    if (!std::filesystem::exists(path)) {
+        std::printf("Test 1c [SKIP]: Qwen3-0.6B-Q8_0.gguf not found\n");
+        return true;
+    }
+    std::printf("Test 1c: dense Qwen3-0.6B on Qwen35Model == Qwen3Model...\n");
+    const std::string prompt = "<|im_start|>user\nExplain in three sentences why the sky is blue.<|im_end|>\n"
+                               "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    std::vector<int32_t> ded;
+    {
+        Qwen3RunConfig c3;
+        c3.max_context = 256;
+        Qwen3Model m3;
+        auto lr = m3.load(path, c3);
+        CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
+        auto ids = m3.tokenizer().encode(prompt, true);
+        auto gr = m3.generate_greedy(ids, 48, false, [&](int32_t t) { ded.push_back(t); });
+        CHECK(static_cast<bool>(gr), "Qwen3Model generate failed");
+    }
+    Qwen35RunConfig cfg;
+    cfg.max_context = 256;
+    Qwen35Model m;
+    auto lr = m.load(path, cfg);
+    CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
+    auto ids = m.tokenizer().encode(prompt, true);
+    for (bool spec : {false, true}) {
+        std::vector<int32_t> gen;
+        auto gr = m.generate_greedy(ids, 48, spec, [&](int32_t t) { gen.push_back(t); });
+        CHECK(static_cast<bool>(gr), "Qwen35Model (dense) generate failed");
+        CHECK(gen == ded, "dense qwen3 on Qwen35Model differs from Qwen3Model");
+    }
+    std::printf("  PASS (%zu tokens identical, spec OFF and ON)\n", ded.size());
+    return true;
+}
+
 bool test_real_bonsai_27b() {
     const wchar_t* target = std::filesystem::exists(kBonsaiPackedPath) ? kBonsaiPackedPath : kBonsai27BPath;
     if (!std::filesystem::exists(target)) {
@@ -545,6 +585,7 @@ int main(int argc, char** argv) {
     }
     if (!test_synthetic_qwen35_end_to_end()) return 1;
     if (!test_qwen35_small_golden()) return 1;
+    if (!test_dense_qwen3_generic()) return 1;
     if (run_real) {
         if (!test_real_bonsai_27b()) return 1;
         if (!test_real_bonsai_ptq1()) return 1;

@@ -224,6 +224,22 @@ std::string detect_model_arch(const std::wstring& path) {
     return "qwen3";
 }
 
+// qwen35 always runs on Qwen35Model. Dense qwen3 uses the Q8_0-specialised Qwen3Model unless its
+// weights are another format (e.g. Q4_K_M) or --generic is given, then the general Qwen35Model.
+bool use_generic_engine(const std::wstring& path, const std::string& arch, bool force_generic) {
+    if (arch == "qwen35") return true;
+    if (arch != "qwen3") return false;
+    if (force_generic) return true;
+    uint32_t t = static_cast<uint32_t>(GGMLType::Q8_0);
+    if (path.ends_with(L".packed")) {
+        auto pf = PackedFile::open(path);
+        if (pf) if (const WpkTensor* wt = pf->find_tensor("blk.0.ffn_gate.weight")) t = wt->src_type;
+    } else if (auto gf = GGUFFile::open(path)) {
+        if (const GGUFTensorInfo* ti = gf->find_tensor("blk.0.ffn_gate.weight")) t = static_cast<uint32_t>(ti->type);
+    }
+    return t != static_cast<uint32_t>(GGMLType::Q8_0);
+}
+
 int cmd_run(int argc, char** argv) {
     std::string model_path;
     std::string prompt = "Hello";
@@ -237,6 +253,7 @@ int cmd_run(int argc, char** argv) {
     IsaTier max_isa = IsaTier::AVX10_2;
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
     SamplerParams sampling;
+    bool force_generic = false;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -245,6 +262,7 @@ int cmd_run(int argc, char** argv) {
         if (a == "--top-p" && i + 1 < argc) { sampling.top_p = static_cast<float>(std::atof(argv[++i])); continue; }
         if (a == "--min-p" && i + 1 < argc) { sampling.min_p = static_cast<float>(std::atof(argv[++i])); continue; }
         if (a == "--seed" && i + 1 < argc) { sampling.seed = std::strtoull(argv[++i], nullptr, 10); continue; }
+        if (a == "--generic") { force_generic = true; continue; }
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if ((a == "-p" || a == "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if ((a == "-n" || a == "--n-predict") && i + 1 < argc) n_predict = std::atoi(argv[++i]);
@@ -263,7 +281,7 @@ int cmd_run(int argc, char** argv) {
     }
 
     const std::wstring wpath = utf8_to_wide(model_path);
-    if (detect_model_arch(wpath) == "qwen35") {
+    if (use_generic_engine(wpath, detect_model_arch(wpath), force_generic)) {
         Qwen35RunConfig rcfg;
         rcfg.max_context = max_ctx;
         rcfg.threads = threads;
@@ -289,8 +307,9 @@ int cmd_run(int argc, char** argv) {
         const auto& ls = model.load_stats();
         const auto& gs = *gr;
         std::fprintf(stderr,
-            "[stats] arch=qwen35 mode=%s pin=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, map=%.1f MiB, ioring=%d, mtp=%d) | threads=%u | spec=%s (%llu/%llu acc)\n"
+            "[stats] arch=%s mode=%s pin=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, map=%.1f MiB, ioring=%d, mtp=%d) | threads=%u | spec=%s (%llu/%llu acc)\n"
             "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",
+            model.config().full_attn_interval == 1 ? "qwen3" : "qwen35",
             ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
             ls.load_ms, ls.io_ms, ls.hot_bytes / (1024.0 * 1024.0), ls.mapped_bytes / (1024.0 * 1024.0),
             ls.used_ioring ? 1 : 0, ls.mtp_loaded ? 1 : 0,
@@ -379,7 +398,8 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
     auto lr = model.load(wpath, rcfg);
     if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
     const auto& ls = model.load_stats();
-    std::printf("ramyainfer bench | arch=qwen35 | mode=%s | pin=%u/%u | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms)\n",
+    std::printf("ramyainfer bench | arch=%s | mode=%s | pin=%u/%u | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms)\n",
+                model.config().full_attn_interval == 1 ? "qwen3" : "qwen35",
                 ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
                 isa_tier_name(model.jit().tier), model.pool().num_threads(), ls.load_ms, ls.io_ms);
 
@@ -447,6 +467,7 @@ int cmd_bench(int argc, char** argv) {
     uint32_t max_ctx = 4096;
     bool profile = false;
     bool use_mtp = false;
+    bool force_generic = false;
     IsaTier max_isa = IsaTier::AVX10_2;
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
 
@@ -461,6 +482,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
         else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
         else if (a == "--mtp") use_mtp = true;
+        else if (a == "--generic") force_generic = true;
         else if (a == "--profile") profile = true;
     }
     if (model_path.empty()) {
@@ -479,7 +501,7 @@ int cmd_bench(int argc, char** argv) {
     };
 
     const std::wstring wpath = utf8_to_wide(model_path);
-    if (detect_model_arch(wpath) == "qwen35") {
+    if (use_generic_engine(wpath, detect_model_arch(wpath), force_generic)) {
         return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, use_mtp, profile, mean_std);
     }
 

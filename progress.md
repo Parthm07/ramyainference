@@ -163,3 +163,8 @@
 | Qwen3.5-4B Q4_K_M | tg128 | **14.13 ± 0.44** | 12.04 ± 0.06 | **+17%** |
 
 - All suites green (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels` 8/8, `test_slice3 --real`).
+
+### 2026-12-01 — Dense Qwen3 on the general engine (K-quant Qwen3 models)
+
+- `Qwen35Model` also loads `general.architecture = qwen3`: arch-prefixed metadata, every layer full attention, ungated `attn_q` (detected from its row count), RoPE over the full head, `ffn_norm` naming, no DeltaNet state. The CLI uses it for qwen3 whenever the weights are not Q8_0 (e.g. Q4_K_M), or with `--generic`.
+- New `test_slice3` Test 1c: Qwen3-0.6B-Q8_0 on `Qwen35Model` is token-identical to the dedicated `Qwen3Model` (48 tokens, spec OFF and ON).
