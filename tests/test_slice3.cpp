@@ -1,0 +1,440 @@
+#include "core/gguf.hpp"
+#include "core/packed_format.hpp"
+#include "core/types.hpp"
+#include "kernels/ref_kernels.hpp"
+#include "models/qwen35.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace winfer;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        return false; \
+    } \
+} while (0)
+
+namespace {
+
+constexpr const wchar_t* kBonsaiPackedPath =
+    L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Ternary-Bonsai-2.5-27B-PQ2_0-mtp.packed";
+constexpr const wchar_t* kBonsai27BPath =
+    L"C:\\Users\\suyash\\.cache\\huggingface\\hub\\models--prism-ml--Ternary-Bonsai-2.5-27B-GGUF"
+    L"\\snapshots\\28a7093cc25bc151cc2b284c5570f12ce343fdcf\\Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf";
+
+// Minimal GGUF v3 binary builder for synthetic Qwen3.5 + Hadamard + DeltaNet + MTP tests
+struct SynthGgufWriter {
+    struct Kv {
+        std::string key;
+        uint32_t type = 0; // GGUFValType
+        uint64_t u64 = 0;
+        float f32 = 0.0f;
+        bool b = false;
+        std::string str;
+        uint32_t arr_elem_type = 0;
+        std::vector<std::string> arr_str;
+        std::vector<int32_t> arr_i32;
+    };
+    struct Tensor {
+        std::string name;
+        std::vector<uint64_t> dims;
+        GGMLType type = GGMLType::F32;
+        std::vector<uint8_t> data;
+        uint64_t rel_off = 0;
+    };
+    std::vector<Kv> kvs;
+    std::vector<Tensor> tensors;
+
+    void add_str(const std::string& k, const std::string& v) {
+        Kv kv; kv.key = k; kv.type = 8; kv.str = v; kvs.push_back(std::move(kv));
+    }
+    void add_u32(const std::string& k, uint32_t v) {
+        Kv kv; kv.key = k; kv.type = 4; kv.u64 = v; kvs.push_back(std::move(kv));
+    }
+    void add_f32(const std::string& k, float v) {
+        Kv kv; kv.key = k; kv.type = 6; kv.f32 = v; kvs.push_back(std::move(kv));
+    }
+    void add_bool(const std::string& k, bool v) {
+        Kv kv; kv.key = k; kv.type = 7; kv.b = v; kvs.push_back(std::move(kv));
+    }
+    void add_str_arr(const std::string& k, std::vector<std::string> arr) {
+        Kv kv; kv.key = k; kv.type = 9; kv.arr_elem_type = 8; kv.arr_str = std::move(arr); kvs.push_back(std::move(kv));
+    }
+    void add_i32_arr(const std::string& k, std::vector<int32_t> arr) {
+        Kv kv; kv.key = k; kv.type = 9; kv.arr_elem_type = 5; kv.arr_i32 = std::move(arr); kvs.push_back(std::move(kv));
+    }
+    void add_tensor(const std::string& name, std::vector<uint64_t> dims, GGMLType tp, std::vector<uint8_t> data) {
+        Tensor t; t.name = name; t.dims = std::move(dims); t.type = tp; t.data = std::move(data);
+        tensors.push_back(std::move(t));
+    }
+
+    bool write(const std::wstring& path) {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        auto w_u32 = [&](uint32_t x) { ofs.write(reinterpret_cast<const char*>(&x), 4); };
+        auto w_i32 = [&](int32_t x)  { ofs.write(reinterpret_cast<const char*>(&x), 4); };
+        auto w_u64 = [&](uint64_t x) { ofs.write(reinterpret_cast<const char*>(&x), 8); };
+        auto w_f32 = [&](float x)    { ofs.write(reinterpret_cast<const char*>(&x), 4); };
+        auto w_str = [&](const std::string& s) {
+            w_u64(s.size());
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+
+        ofs.write("GGUF", 4);
+        w_u32(3);
+        w_u64(tensors.size());
+        w_u64(kvs.size());
+
+        for (const auto& kv : kvs) {
+            w_str(kv.key);
+            w_u32(kv.type);
+            if (kv.type == 4) w_u32(static_cast<uint32_t>(kv.u64));
+            else if (kv.type == 6) w_f32(kv.f32);
+            else if (kv.type == 7) { uint8_t b = kv.b ? 1 : 0; ofs.write(reinterpret_cast<const char*>(&b), 1); }
+            else if (kv.type == 8) w_str(kv.str);
+            else if (kv.type == 9) {
+                w_u32(kv.arr_elem_type);
+                if (kv.arr_elem_type == 8) {
+                    w_u64(kv.arr_str.size());
+                    for (const auto& s : kv.arr_str) w_str(s);
+                } else {
+                    w_u64(kv.arr_i32.size());
+                    for (int32_t v : kv.arr_i32) w_i32(v);
+                }
+            }
+        }
+
+        uint64_t cursor = 0;
+        for (auto& t : tensors) {
+            cursor = (cursor + 31ull) & ~31ull;
+            t.rel_off = cursor;
+            w_str(t.name);
+            w_u32(static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t d : t.dims) w_u64(d);
+            w_u32(static_cast<uint32_t>(t.type));
+            w_u64(t.rel_off);
+            cursor += t.data.size();
+        }
+        const uint64_t pos = static_cast<uint64_t>(ofs.tellp());
+        const uint64_t pad = ((pos + 31ull) & ~31ull) - pos;
+        for (uint64_t i = 0; i < pad; ++i) ofs.put(0);
+
+        uint64_t data_written = 0;
+        for (const auto& t : tensors) {
+            while (data_written < t.rel_off) { ofs.put(0); ++data_written; }
+            ofs.write(reinterpret_cast<const char*>(t.data.data()), static_cast<std::streamsize>(t.data.size()));
+            data_written += t.data.size();
+        }
+        return static_cast<bool>(ofs);
+    }
+};
+
+std::vector<uint8_t> gen_f32(size_t n, std::mt19937& rng, float lo, float hi) {
+    std::uniform_real_distribution<float> d(lo, hi);
+    std::vector<uint8_t> buf(n * sizeof(float));
+    float* p = reinterpret_cast<float*>(buf.data());
+    for (size_t i = 0; i < n; ++i) p[i] = d(rng);
+    return buf;
+}
+
+std::vector<uint8_t> gen_pq2(size_t cols, size_t rows, std::mt19937& rng) {
+    std::uniform_int_distribution<int> c_dist(0, 2);
+    std::uniform_int_distribution<int> s_dist(0x2800, 0x3600);
+    const size_t n_kb = cols / 128;
+    std::vector<uint8_t> buf(rows * n_kb * 34);
+    for (size_t i = 0; i < rows * n_kb; ++i) {
+        auto* b = reinterpret_cast<BlockPQ2_0*>(buf.data() + i * 34);
+        b->d = static_cast<uint16_t>(s_dist(rng));
+        for (size_t k = 0; k < 32; ++k) {
+            uint8_t v = 0;
+            for (int s = 0; s < 4; ++s) v |= static_cast<uint8_t>((c_dist(rng) & 3) << (2 * s));
+            b->qs[k] = v;
+        }
+    }
+    return buf;
+}
+
+std::vector<uint8_t> gen_q4(size_t cols, size_t rows, std::mt19937& rng) {
+    std::uniform_int_distribution<int> b_dist(0, 255);
+    std::uniform_int_distribution<int> s_dist(0x2800, 0x3600);
+    const size_t n_kb = cols / 32;
+    std::vector<uint8_t> buf(rows * n_kb * 18);
+    for (size_t i = 0; i < rows * n_kb; ++i) {
+        auto* b = reinterpret_cast<BlockQ4_0*>(buf.data() + i * 18);
+        b->d = static_cast<uint16_t>(s_dist(rng));
+        for (size_t k = 0; k < 16; ++k) b->qs[k] = static_cast<uint8_t>(b_dist(rng));
+    }
+    return buf;
+}
+
+bool test_synthetic_qwen35_end_to_end() {
+    std::printf("Test 1: Synthetic Qwen3.5 (DeltaNet + FullAttn + Hadamard-1024 + MTP + Deferred Replay)...\n");
+
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "winfer_slice3_test";
+    std::filesystem::create_directories(tmp_dir);
+    const std::wstring gguf_path = (tmp_dir / "synth_qwen35.gguf").wstring();
+    const std::wstring pack_path = (tmp_dir / "synth_qwen35.packed").wstring();
+    std::filesystem::remove(gguf_path);
+    std::filesystem::remove(pack_path);
+
+    constexpr uint32_t V = 64, E = 1024, FF = 2048, H = 8, Hkv = 2, D = 128;
+    constexpr uint32_t S_d = 128, Hk_s = 4, Hv_s = 8, Di_s = 1024, ConvC = 2048;
+
+    SynthGgufWriter w;
+    w.add_str("general.architecture", "qwen35");
+    w.add_u32("qwen35.block_count", 5);
+    w.add_u32("qwen35.nextn_predict_layers", 1);
+    w.add_u32("qwen35.embedding_length", E);
+    w.add_u32("qwen35.feed_forward_length", FF);
+    w.add_u32("qwen35.attention.head_count", H);
+    w.add_u32("qwen35.attention.head_count_kv", Hkv);
+    w.add_u32("qwen35.attention.key_length", D);
+    w.add_u32("qwen35.attention.value_length", D);
+    w.add_u32("qwen35.rope.dimension_count", 64);
+    w.add_u32("qwen35.full_attention_interval", 4);
+    w.add_u32("qwen35.context_length", 512);
+    w.add_f32("qwen35.rope.freq_base", 10000000.0f);
+    w.add_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.add_u32("qwen35.ssm.conv_kernel", 4);
+    w.add_u32("qwen35.ssm.state_size", S_d);
+    w.add_u32("qwen35.ssm.group_count", Hk_s);
+    w.add_u32("qwen35.ssm.time_step_rank", Hv_s);
+    w.add_u32("qwen35.ssm.inner_size", Di_s);
+
+    w.add_str("tokenizer.ggml.model", "gpt2");
+    std::vector<std::string> vocab;
+    for (uint32_t i = 0; i < V; ++i) vocab.push_back("tok" + std::to_string(i));
+    vocab[60] = "<|endoftext|>";
+    vocab[61] = "<|im_start|>";
+    vocab[62] = "<|im_end|>";
+    w.add_str_arr("tokenizer.ggml.tokens", vocab);
+    w.add_u32("tokenizer.ggml.eos_token_id", 62);
+    w.add_u32("tokenizer.ggml.bos_token_id", 60);
+
+    std::mt19937 rng(202612);
+    w.add_u32("prism.hadamard.version", 1);
+    w.add_u32("prism.hadamard.block_size", 1024);
+    w.add_bool("prism.hadamard.gdn_v_grouped", true);
+    w.add_str_arr("prism.hadamard.inverse_weight_names", {"token_embd.weight"});
+    w.add_i32_arr("prism.hadamard.sign_widths", {1024, 2048});
+    std::vector<int32_t> sv(1024 + 2048);
+    for (size_t i = 0; i < sv.size(); ++i) sv[i] = (rng() & 1u) ? 1 : -1;
+    w.add_i32_arr("prism.hadamard.sign_values", sv);
+
+    std::vector<std::string> hnames{"output.weight"};
+    w.add_tensor("output.weight", {E, V}, GGMLType::PQ2_0, gen_pq2(E, V, rng));
+    w.add_tensor("output_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+    w.add_tensor("token_embd.weight", {E, V}, GGMLType::PQ2_0, gen_pq2(E, V, rng));
+
+    for (uint32_t l = 0; l < 5; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool is_mtp = (l == 4);
+        const bool is_recr = (l < 4 && ((l + 1) % 4) != 0);
+        auto wt = is_mtp ? GGMLType::Q4_0 : GGMLType::PQ2_0;
+        auto mk_w = [&](const std::string& nm, size_t c, size_t r) {
+            if (!is_mtp) hnames.push_back(p + nm);
+            w.add_tensor(p + nm, {c, r}, wt, is_mtp ? gen_q4(c, r, rng) : gen_pq2(c, r, rng));
+        };
+
+        w.add_tensor(p + "attn_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+        w.add_tensor(p + "post_attention_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+        if (is_recr) {
+            mk_w("attn_qkv.weight", E, ConvC);
+            mk_w("attn_gate.weight", E, Di_s);
+            w.add_tensor(p + "ssm_a", {Hv_s}, GGMLType::F32, gen_f32(Hv_s, rng, -0.08f, -0.01f));
+            w.add_tensor(p + "ssm_dt.bias", {Hv_s}, GGMLType::F32, gen_f32(Hv_s, rng, -1.0f, 1.5f));
+            w.add_tensor(p + "ssm_alpha.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng, -0.05f, 0.05f));
+            w.add_tensor(p + "ssm_beta.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng, -0.05f, 0.05f));
+            w.add_tensor(p + "ssm_conv1d.weight", {4, ConvC}, GGMLType::F32, gen_f32(4 * ConvC, rng, -0.3f, 0.3f));
+            w.add_tensor(p + "ssm_norm.weight", {S_d}, GGMLType::F32, gen_f32(S_d, rng, 0.8f, 1.2f));
+            mk_w("ssm_out.weight", Di_s, E);
+        } else {
+            mk_w("attn_q.weight", E, E * 2);
+            mk_w("attn_k.weight", E, Hkv * D);
+            mk_w("attn_v.weight", E, Hkv * D);
+            mk_w("attn_output.weight", E, E);
+            w.add_tensor(p + "attn_q_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng, 0.8f, 1.2f));
+            w.add_tensor(p + "attn_k_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng, 0.8f, 1.2f));
+        }
+        mk_w("ffn_gate.weight", E, FF);
+        mk_w("ffn_up.weight", E, FF);
+        mk_w("ffn_down.weight", FF, E);
+        if (is_mtp) {
+            w.add_tensor(p + "nextn.enorm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+            w.add_tensor(p + "nextn.hnorm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+            w.add_tensor(p + "nextn.eh_proj.weight", {2 * E, E}, GGMLType::Q4_0, gen_q4(2 * E, E, rng));
+            w.add_tensor(p + "nextn.shared_head_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+        }
+    }
+    w.add_str_arr("prism.hadamard.weight_names", hnames);
+    CHECK(w.write(gguf_path), "Failed writing synthetic GGUF");
+
+    // 1. Strict 1-by-1 vs Prefill + Deferred-Commit Replay + AVX-VNNI vs AVX2
+    Qwen35RunConfig cfg;
+    cfg.max_context = 128;
+    cfg.use_mtp = true;
+
+    Qwen35Model m_vnni;
+    auto lres = m_vnni.load(gguf_path, cfg);
+    CHECK(static_cast<bool>(lres), lres ? "" : lres.error().message.c_str());
+    const std::vector<int32_t> prompt{1, 5, 9, 13, 17, 21};
+
+    // Strict 1-by-1 reference run (14 tokens)
+    std::vector<int32_t> seq_ref;
+    {
+        m_vnni.reset_state();
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            CHECK(static_cast<bool>(m_vnni.eval_tokens(&prompt[i], 1, static_cast<uint32_t>(i), (i + 1 == prompt.size()))),
+                  "eval 1-by-1 failed");
+        }
+        int32_t cur = static_cast<int32_t>(m_vnni.sample_greedy());
+        seq_ref.push_back(cur);
+        for (int step = 0; step < 12; ++step) {
+            CHECK(static_cast<bool>(m_vnni.eval_tokens(&cur, 1, static_cast<uint32_t>(prompt.size() + step), true)),
+                  "decode step failed");
+            cur = static_cast<int32_t>(m_vnni.sample_greedy());
+            seq_ref.push_back(cur);
+        }
+    }
+
+    // Generate non-speculative (prefill batch + decode) vs Speculative (MTP + Suffix)
+    auto gr_off = m_vnni.generate_greedy(prompt, 13, false);
+    CHECK(static_cast<bool>(gr_off), "generate_greedy(spec=false) failed");
+
+    auto gr_on = m_vnni.generate_greedy(prompt, 13, true);
+    CHECK(static_cast<bool>(gr_on), "generate_greedy(spec=true) failed");
+    CHECK(gr_on->generated_tokens == gr_off->generated_tokens, "Speculative token count diverged");
+
+    // Capture exact tokens of off vs on
+    std::vector<int32_t> toks_off, toks_on;
+    CHECK(static_cast<bool>(m_vnni.generate_greedy(prompt, 13, false, [&](int32_t t){ toks_off.push_back(t); })), "");
+    CHECK(static_cast<bool>(m_vnni.generate_greedy(prompt, 13, true,  [&](int32_t t){ toks_on.push_back(t);  })), "");
+    CHECK(toks_off == toks_on, "Lossless speculative vs non-speculative token mismatch!");
+
+    // Explicit forced-mismatch verify replay check
+    m_vnni.reset_state();
+    CHECK(static_cast<bool>(m_vnni.eval_tokens(prompt.data(), prompt.size(), 0, true)), "prefill failed");
+    int32_t anchor = static_cast<int32_t>(m_vnni.sample_greedy());
+    std::vector<int32_t> bad_batch{anchor, (anchor + 1) % 50, (anchor + 2) % 50, (anchor + 3) % 50};
+    size_t accepted = 0;
+    std::vector<int32_t> preds;
+    CHECK(static_cast<bool>(m_vnni.verify_draft_tokens(bad_batch.data(), bad_batch.size(),
+                                                       static_cast<uint32_t>(prompt.size()), accepted, preds)),
+          "verify_draft_tokens failed");
+    CHECK(accepted >= 1 && accepted <= bad_batch.size(), "Unexpected accepted count");
+    // Now continue straight eval and compare against clean non-speculative continuation!
+    std::vector<int32_t> replay_cont = preds;
+    int32_t next_t = preds.back();
+    uint32_t pos_c = static_cast<uint32_t>(prompt.size() + accepted);
+    while (replay_cont.size() + 1 < toks_off.size()) {
+        CHECK(static_cast<bool>(m_vnni.eval_tokens(&next_t, 1, pos_c++, true)), "post-replay eval failed");
+        next_t = static_cast<int32_t>(m_vnni.sample_greedy());
+        replay_cont.push_back(next_t);
+    }
+    for (size_t i = 0; i < replay_cont.size(); ++i) {
+        CHECK(replay_cont[i] == toks_off[i + 1], "Post-replay token mismatch vs sequential decode!");
+    }
+
+    // Forced AVX2 ISA parity check
+    m_vnni.shutdown();
+    cfg.max_isa = IsaTier::AVX2_FMA_F16C;
+    Qwen35Model m_avx2;
+    CHECK(static_cast<bool>(m_avx2.load(pack_path, cfg)), "Failed loading synthetic qwen35 (AVX2)");
+    std::vector<int32_t> toks_avx2;
+    CHECK(static_cast<bool>(m_avx2.generate_greedy(prompt, 13, false, [&](int32_t t){ toks_avx2.push_back(t); })), "");
+    CHECK(toks_avx2 == toks_off, "AVX2 vs AVX-VNNI token divergence!");
+    m_avx2.shutdown();
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("  PASS (Prefill, MTP spec, Deferred Replay, AVX-VNNI==AVX2 100%% exact!)\n");
+    return true;
+}
+
+bool test_real_bonsai_27b() {
+    const wchar_t* target = std::filesystem::exists(kBonsaiPackedPath) ? kBonsaiPackedPath : kBonsai27BPath;
+    if (!std::filesystem::exists(target)) {
+        std::printf("Test 2 [SKIP]: Bonsai 27B GGUF not found\n");
+        return true;
+    }
+    std::printf("Test 2: Real Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf end-to-end verification...\n");
+
+    Qwen35RunConfig cfg;
+    cfg.max_context = 512;
+    cfg.mem_mode = Qwen35MemMode::Auto;
+    cfg.use_mtp = true;
+    cfg.mtp_draft_steps = 3;
+
+    Qwen35Model model;
+    auto lr = model.load(target, cfg);
+    CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
+
+    const auto& ls = model.load_stats();
+    std::printf("  Loaded Bonsai 27B: mode=%s pin=%u/%u hot=%.1f MiB map=%.1f MiB stream=%.1f MiB load=%.1f ms\n",
+                ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
+                ls.hot_bytes / (1024.0 * 1024.0), ls.mapped_bytes / (1024.0 * 1024.0),
+                ls.streamed_bytes / (1024.0 * 1024.0), ls.load_ms);
+
+    const std::string prompt =
+        "<|im_start|>user\nWhat is 2 + 2? Answer in one short sentence.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    auto ids = model.tokenizer().encode(prompt, true);
+    CHECK(!ids.empty(), "Empty Bonsai prompt ids");
+    std::printf("  Prompt tokens=%zu\n  Baseline (spec=OFF): ", ids.size());
+
+    std::vector<int32_t> base_toks, spec_toks;
+    std::string base_text;
+    auto gr_off = model.generate_greedy(ids, 24, false, [&](int32_t t) {
+        base_toks.push_back(t);
+        std::string p = model.tokenizer().decode_token(t);
+        base_text += p;
+        std::fwrite(p.data(), 1, p.size(), stdout);
+        std::fflush(stdout);
+    });
+    CHECK(static_cast<bool>(gr_off), "Bonsai baseline generate failed");
+    std::printf("\n  [Base] pp=%.2f t/s | tg=%.2f t/s\n  Speculative (MTP):   ",
+                gr_off->prefill_tps, gr_off->decode_tps);
+
+    auto gr_on = model.generate_greedy(ids, 24, true, [&](int32_t t) {
+        spec_toks.push_back(t);
+        std::string p = model.tokenizer().decode_token(t);
+        std::fwrite(p.data(), 1, p.size(), stdout);
+        std::fflush(stdout);
+    });
+    CHECK(static_cast<bool>(gr_on), "Bonsai speculative generate failed");
+    std::printf("\n  [Spec] pp=%.2f t/s | tg=%.2f t/s | acc=%llu/%llu\n",
+                gr_on->prefill_tps, gr_on->decode_tps,
+                static_cast<unsigned long long>(gr_on->spec_accepted),
+                static_cast<unsigned long long>(gr_on->spec_drafted));
+
+    CHECK(base_toks == spec_toks, "Bonsai 27B speculative output differed from greedy baseline!");
+    CHECK(base_text.find('4') != std::string::npos || base_text.find("four") != std::string::npos,
+          "Bonsai 27B response did not answer 2+2=4 cleanly!");
+    std::printf("  PASS (Real 27B coherent + lossless MTP verified!)\n");
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    bool run_real = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--real") run_real = true;
+    }
+    if (!test_synthetic_qwen35_end_to_end()) return 1;
+    if (run_real) {
+        if (!test_real_bonsai_27b()) return 1;
+    }
+    std::printf("ALL SLICE 3 MODEL TESTS PASSED.\n");
+    return 0;
+}

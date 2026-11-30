@@ -8,6 +8,7 @@
 #include "jit_x86/jit_arena.hpp"
 #include "memory_gov/memory_gov.hpp"
 #include "models/qwen3.hpp"
+#include "models/qwen35.hpp"
 #include "win32_io/io_engine.hpp"
 
 #include <windows.h>
@@ -202,6 +203,27 @@ IsaTier parse_isa_flag(std::string_view s) {
     return IsaTier::AVX10_2;
 }
 
+Qwen35MemMode parse_mem_mode_flag(std::string_view s) {
+    if (s == "ram")    return Qwen35MemMode::RamOnly;
+    if (s == "hybrid") return Qwen35MemMode::HybridMap;
+    if (s == "stream") return Qwen35MemMode::StreamIoRing;
+    return Qwen35MemMode::Auto;
+}
+
+std::string detect_model_arch(const std::wstring& path) {
+    if (path.ends_with(L".packed")) {
+        auto pf = PackedFile::open(path);
+        if (pf) {
+            auto gf = GGUFFile::open(path, pf->footer.hdr_copy_off);
+            if (gf) return gf->get_str("general.architecture").value_or("qwen3");
+        }
+        return "qwen3";
+    }
+    auto gf = GGUFFile::open(path);
+    if (gf) return gf->get_str("general.architecture").value_or("qwen3");
+    return "qwen3";
+}
+
 int cmd_run(int argc, char** argv) {
     std::string model_path;
     std::string prompt = "Hello";
@@ -210,7 +232,10 @@ int cmd_run(int argc, char** argv) {
     uint32_t max_ctx = 4096;
     bool profile = false;
     bool speculate = false;
+    bool use_mtp = true;
+    uint32_t mtp_steps = 3;
     IsaTier max_isa = IsaTier::AVX10_2;
+    Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -220,12 +245,54 @@ int cmd_run(int argc, char** argv) {
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) threads = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
+        else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
+        else if (a == "--mtp-steps" && i + 1 < argc) mtp_steps = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--no-mtp") use_mtp = false;
         else if (a == "--profile") profile = true;
         else if (a == "--speculate") speculate = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--speculate] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--speculate] [--no-mtp] [--profile]\n");
         return 1;
+    }
+
+    const std::wstring wpath = utf8_to_wide(model_path);
+    if (detect_model_arch(wpath) == "qwen35") {
+        Qwen35RunConfig rcfg;
+        rcfg.max_context = max_ctx;
+        rcfg.threads = threads;
+        rcfg.max_isa = max_isa;
+        rcfg.mem_mode = mem_mode;
+        rcfg.use_mtp = use_mtp;
+        rcfg.mtp_draft_steps = mtp_steps;
+        rcfg.profile = profile;
+
+        Qwen35Model model;
+        auto lr = model.load(wpath, rcfg);
+        if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
+        std::vector<int32_t> prompt_ids = model.tokenizer().encode(prompt, true);
+        if (prompt_ids.empty()) { std::fprintf(stderr, "Empty prompt tokens\n"); return 1; }
+        auto gr = model.generate_greedy(prompt_ids, static_cast<size_t>(n_predict), speculate,
+                                        [&](int32_t tid) {
+            std::string piece = model.tokenizer().decode_token(tid);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+        });
+        if (!gr) { std::fprintf(stderr, "\nRun failed: %s\n", gr.error().message.c_str()); return 1; }
+        std::printf("\n");
+        const auto& ls = model.load_stats();
+        const auto& gs = *gr;
+        std::fprintf(stderr,
+            "[stats] arch=qwen35 mode=%s pin=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, map=%.1f MiB, ioring=%d, mtp=%d) | threads=%u | spec=%s (%llu/%llu acc)\n"
+            "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",
+            ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
+            ls.load_ms, ls.io_ms, ls.hot_bytes / (1024.0 * 1024.0), ls.mapped_bytes / (1024.0 * 1024.0),
+            ls.used_ioring ? 1 : 0, ls.mtp_loaded ? 1 : 0,
+            model.pool().num_threads(), speculate ? "ON" : "OFF",
+            static_cast<unsigned long long>(gs.spec_accepted), static_cast<unsigned long long>(gs.spec_drafted),
+            gs.prompt_tokens, gs.prefill_ms, gs.prefill_tps,
+            gs.generated_tokens, gs.decode_ms, gs.decode_tps);
+        return 0;
     }
 
     Qwen3RunConfig rcfg;
@@ -235,7 +302,7 @@ int cmd_run(int argc, char** argv) {
     rcfg.max_isa = max_isa;
 
     Qwen3Model model;
-    auto lr = model.load(utf8_to_wide(model_path), rcfg);
+    auto lr = model.load(wpath, rcfg);
     if (!lr) {
         std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str());
         return 1;
@@ -281,6 +348,81 @@ int cmd_run(int argc, char** argv) {
     return 0;
 }
 
+template <typename MeanFn>
+int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int reps,
+                     uint32_t threads, uint32_t max_ctx, IsaTier max_isa,
+                     Qwen35MemMode mem_mode, bool use_mtp, bool profile, MeanFn&& mean_std) {
+    Qwen35RunConfig rcfg;
+    rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_prompt + n_gen + 64));
+    rcfg.threads = threads;
+    rcfg.max_isa = max_isa;
+    rcfg.mem_mode = mem_mode;
+    rcfg.use_mtp = use_mtp;
+    rcfg.profile = profile;
+
+    Qwen35Model model;
+    auto lr = model.load(wpath, rcfg);
+    if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
+    const auto& ls = model.load_stats();
+    std::printf("ramyainfer bench | arch=qwen35 | mode=%s | pin=%u/%u | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms)\n",
+                ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
+                isa_tier_name(model.jit().tier), model.pool().num_threads(), ls.load_ms, ls.io_ms);
+
+    if (n_prompt > 0) {
+        std::vector<int32_t> pp_toks(static_cast<size_t>(n_prompt));
+        for (int i = 0; i < n_prompt; ++i) pp_toks[static_cast<size_t>(i)] = 100 + (i % 5000);
+        model.reset_state();
+        if (auto wr = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true); !wr) return 1;
+        std::vector<double> tps_list;
+        model.reset_timing();
+        for (int r = 0; r < reps; ++r) {
+            model.reset_state();
+            double t0 = now_ms();
+            if (auto er = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true); !er) return 1;
+            tps_list.push_back(1000.0 * n_prompt / (now_ms() - t0));
+        }
+        auto [m, sd] = mean_std(tps_list);
+        std::printf("  pp%-5d : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, m, sd, 1000.0 * n_prompt / m);
+        if (profile) {
+            const auto& tm = model.timing();
+            std::printf("    [pp prof/run] gdn=%.1f | attn=%.1f | ffn=%.1f | lm=%.1f | pin_L=%.1f | map_L=%.1f ms | pf=%llu\n",
+                        tm.decode_gdn_ms / reps, tm.decode_attn_ms / reps, tm.decode_ffn_ms / reps,
+                        tm.decode_lm_head_ms / reps, tm.pin_layers_ms / reps, tm.map_layers_ms / reps,
+                        static_cast<unsigned long long>(tm.eval_page_faults / reps));
+        }
+    }
+    if (n_gen > 0) {
+        model.reset_state();
+        int32_t seed_tok = 9707;
+        if (auto wr = model.eval_tokens(&seed_tok, 1, 0, true); !wr) return 1;
+        model.reset_timing();
+        std::vector<double> tps_list;
+        for (int r = 0; r < reps; ++r) {
+            model.reset_state();
+            int32_t cur = 9707;
+            double t0 = now_ms();
+            for (int step = 0; step < n_gen; ++step) {
+                if (auto er = model.eval_tokens(&cur, 1, static_cast<uint32_t>(step), true); !er) return 1;
+                cur = static_cast<int32_t>(model.sample_greedy());
+            }
+            tps_list.push_back(1000.0 * n_gen / (now_ms() - t0));
+        }
+        auto [m, sd] = mean_std(tps_list);
+        std::printf("  tg%-5d : %8.2f +- %5.2f t/s  (%.2f ms/tok) [runs:", n_gen, m, sd, 1000.0 / m);
+        for (double v : tps_list) std::printf(" %.1f", v);
+        std::printf("]\n");
+        if (profile) {
+            const auto& tm = model.timing();
+            const double d = static_cast<double>(reps * n_gen);
+            std::printf("    [tg prof/tok] gdn=%.2f | attn=%.2f | ffn=%.2f | lm=%.2f | pin_L=%.2f | map_L=%.2f ms/tok | pf=%.0f/tok\n",
+                        tm.decode_gdn_ms / d, tm.decode_attn_ms / d, tm.decode_ffn_ms / d,
+                        tm.decode_lm_head_ms / d, tm.pin_layers_ms / d, tm.map_layers_ms / d,
+                        static_cast<double>(tm.eval_page_faults) / d);
+        }
+    }
+    return 0;
+}
+
 int cmd_bench(int argc, char** argv) {
     std::string model_path;
     int n_prompt = 512;
@@ -289,7 +431,9 @@ int cmd_bench(int argc, char** argv) {
     uint32_t threads = 0;
     uint32_t max_ctx = 4096;
     bool profile = false;
+    bool use_mtp = false;
     IsaTier max_isa = IsaTier::AVX10_2;
+    Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -300,11 +444,28 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "-t" && i + 1 < argc) threads = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
+        else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
+        else if (a == "--mtp") use_mtp = true;
         else if (a == "--profile") profile = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--isa auto|avx_vnni|avx2] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--mtp] [--profile]\n");
         return 1;
+    }
+
+    auto mean_std = [](const std::vector<double>& v) -> std::pair<double, double> {
+        double m = 0.0;
+        for (double x : v) m += x;
+        m /= v.size();
+        double s = 0.0;
+        for (double x : v) s += (x - m) * (x - m);
+        s = v.size() > 1 ? std::sqrt(s / (v.size() - 1)) : 0.0;
+        return {m, s};
+    };
+
+    const std::wstring wpath = utf8_to_wide(model_path);
+    if (detect_model_arch(wpath) == "qwen35") {
+        return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, use_mtp, profile, mean_std);
     }
 
     Qwen3RunConfig rcfg;
@@ -314,7 +475,7 @@ int cmd_bench(int argc, char** argv) {
     rcfg.max_isa = max_isa;
 
     Qwen3Model model;
-    auto lr = model.load(utf8_to_wide(model_path), rcfg);
+    auto lr = model.load(wpath, rcfg);
     if (!lr) {
         std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str());
         return 1;
@@ -328,16 +489,6 @@ int cmd_bench(int argc, char** argv) {
     for (int i = 0; i < n_prompt; ++i) {
         pp_toks[static_cast<size_t>(i)] = 100 + (i % 5000);
     }
-
-    auto mean_std = [](const std::vector<double>& v) -> std::pair<double, double> {
-        double m = 0.0;
-        for (double x : v) m += x;
-        m /= v.size();
-        double s = 0.0;
-        for (double x : v) s += (x - m) * (x - m);
-        s = v.size() > 1 ? std::sqrt(s / (v.size() - 1)) : 0.0;
-        return {m, s};
-    };
 
     if (n_prompt > 0) {
         // Warmup
@@ -816,15 +967,15 @@ int cmd_bench_hw(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("ramyainfer (winfer Slice 2) commands:\n"
+        std::printf("ramyainfer (winfer Slice 3) commands:\n"
                     "  probe\n"
                     "  inspect <model.gguf|model.safetensors|model.packed>\n"
                     "  pack [--inplace] <model.gguf> [out.packed]\n"
                     "  unpack <model.packed> <out.gguf>\n"
                     "  bench-io <large_file>\n"
                     "  bench-hw\n"
-                    "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--speculate] [--profile]\n"
-                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--profile]\n");
+                    "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--speculate] [--no-mtp] [--profile]\n"
+                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--mtp] [--profile]\n");
         return 0;
     }
     std::string cmd = argv[1];

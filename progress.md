@@ -80,3 +80,13 @@
   - Inspected cached model (`7,492,338,944` bytes): `arch=qwen35`, `65` blocks (`64` main layers: 48 DeltaNet + 16 GQA + `1` MTP block `blk.64`), `248,320` vocab, `402` `PQ2_0` (type `142`), `8` `Q4_0` (type `2`, MTP), `456` `F32` tensors, `prism.hadamard.block_size=1024` (`401` folded weights, `1` inverse `token_embd`, `sign_values=28672`, `gdn_v_grouped=True`).
   - Verified upstream `llama-bench b12669` fails to load `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` (`invalid ggml type 142`).
 - **Next (Slice 3):** Implement `PQ2_0` (type `142`) & `Q4_0` (type `2`) sub-byte LUT JIT kernels, FWHT `block_size=1024` Hadamard transforms (`prism_graph.cpp` reference), `qwen35` Gated DeltaNet + MRoPE + GQA forward pass, deferred-commit DeltaNet replay + MTP speculation, and Vulkan iGPU/dGPU backend.
+
+---
+
+## 2026-12-01 — Slice 3A Baseline: `Ternary-Bonsai-2.5-27B` (`qwen35`) Runs End-to-End
+
+- **Implemented:** `PQ2_0` (type `142`) and `Q4_0` RowPanel8 SoA packing + AVX-VNNI/AVX2 JIT GEMV/GEMM (incl. u8 K-tile prefill GEMM), Prism Hadamard FWHT-1024 forward/inverse + `gdn_v_perm` + fused Hadamard→Q8, `Qwen35Model` (48 Gated DeltaNet + 16 gated GQA layers, partial NeoX RoPE, BF16 KV), `blk.64` MTP drafting with deferred-commit DeltaNet state replay, `RamOnly`/`HybridMap`/`StreamIoRing` residency planner, `run`/`bench` CLI dispatch on `general.architecture`.
+- **Gates (all exit 0):** `test_slice1` 6/6, `test_slice2_kernels` 5/5, `test_slice2` 4/4 (edit prompt `69.9 → 101.5 t/s` spec), `test_slice3_kernels` 6/6 (PQ2_0 & Q4_0 `memcmp==0` vs scalar ref on AVX-VNNI and AVX2; FWHT err `4.77e-07`), `test_slice3` synthetic (prefill, MTP spec, replay, VNNI==AVX2).
+- **Real model (`test_slice3 --real`):** `HYBRID_MAP`, `48/64` layers pinned (`5430.7 MiB` hot, `1565.7 MiB` mapped), load `2743 ms`. Output `"2 + 2 equals 4."`, speculative == baseline tokens.
+  - `pp26 = 7.58 t/s`, `tg = 5.28 t/s` (spec OFF); MTP spec `tg = 4.68 t/s` with `6/6` accepted → **speculation currently a net loss**.
+- **Open Slice 3 gate items:** logits parity vs PrismML fork CPU (`tools/prism_cpu`), batched (M>1) PQ2_0/DeltaNet throughput (prefill only ~1.4× decode), MTP draft overhead, benchmarks vs PrismML `llama-bench`.

@@ -19,6 +19,28 @@ void dequantize_row_q8_0_panel_lane(const uint8_t* panel_ptr, size_t lanes_in_pa
 void gemv_q8_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
                              float* out, size_t cols, size_t rows);
 
+// Q4_0 and PQ2_0 (Slice 3A) reference dequant + packed RowPanel8 GEMV golden kernels.
+void dequantize_row_q4_0_ref(const BlockQ4_0* x, float* y, size_t k);
+void dequantize_row_q4_0_panel_lane(const uint8_t* panel_ptr, size_t lanes_in_panel, size_t lane,
+                                    size_t n_kb, float* out);
+void gemv_q4_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
+                             float* out, size_t cols, size_t rows);
+
+void dequantize_row_pq2_0_ref(const BlockPQ2_0* x, float* y, size_t k);
+void dequantize_row_pq2_0_panel_lane(const uint8_t* panel_ptr, size_t lanes_in_panel, size_t lane,
+                                     size_t n_kb, float* out);
+void gemv_pq2_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
+                              float* out, size_t cols, size_t rows);
+
+// Prism Hadamard + Gated DeltaNet V-head permutation golden references.
+void gdn_v_perm_ref(const float* in, float* out, size_t hd, size_t nk, size_t rep);
+void fwht_block_ref(const float* in, float* out, size_t n, size_t block_size);
+void hadamard_forward_ref(const float* in, float* out, size_t n, size_t block_size,
+                          const float* signs = nullptr, size_t perm_hd = 0,
+                          size_t perm_nk = 0, size_t perm_rep = 0);
+void hadamard_inverse_ref(const float* in, float* out, size_t n, size_t block_size,
+                          const float* signs = nullptr);
+
 void rmsnorm_f32_ref(const float* x, const float* w, float* y, size_t n, float eps, bool zero_centered = false);
 void rope_neox_f32_ref(float* qk, size_t n_heads, size_t head_dim, size_t rotary_dim, uint32_t pos, float freq_base);
 void swiglu_f32_ref(const float* gate, const float* up, float* out, size_t n);

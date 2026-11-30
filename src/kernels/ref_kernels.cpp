@@ -89,6 +89,199 @@ void gemv_q8_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
     }
 }
 
+namespace {
+
+template <typename GroupFn>
+void run_rowpanel8_ref_loop(const uint8_t* packed_w, size_t n_kb, size_t rows,
+                            size_t lane_kb_bytes, GroupFn&& group_fn) {
+    const size_t full_panels = rows / 8;
+    const size_t tail_rows = rows % 8;
+    size_t offset = 0;
+    for (size_t p = 0; p < full_panels; ++p) {
+        group_fn(packed_w + offset, p * 8, 8);
+        offset += n_kb * 8 * lane_kb_bytes;
+    }
+    if (tail_rows > 0) {
+        group_fn(packed_w + offset, full_panels * 8, tail_rows);
+    }
+}
+
+} // namespace
+
+void dequantize_row_q4_0_ref(const BlockQ4_0* x, float* y, size_t k) {
+    const size_t n_kb = k / 32;
+    for (size_t kb = 0; kb < n_kb; ++kb) {
+        const float d = fp16_to_fp32(x[kb].d);
+        for (size_t j = 0; j < 16; ++j) {
+            const int x0 = static_cast<int>(x[kb].qs[j] & 0x0Fu);
+            const int x1 = static_cast<int>(x[kb].qs[j] >> 4);
+            y[kb * 32 + j]      = static_cast<float>(x0 - 8) * d;
+            y[kb * 32 + j + 16] = static_cast<float>(x1 - 8) * d;
+        }
+    }
+}
+
+void dequantize_row_q4_0_panel_lane(const uint8_t* panel_ptr, size_t lanes_in_panel, size_t lane,
+                                    size_t n_kb, float* out) {
+    const size_t kb_stride = lanes_in_panel * 18;
+    for (size_t kb = 0; kb < n_kb; ++kb) {
+        const uint8_t* kp = panel_ptr + kb * kb_stride;
+        const uint16_t* ds = reinterpret_cast<const uint16_t*>(kp);
+        const float d = fp16_to_fp32(ds[lane]);
+        const uint8_t* q = kp + lanes_in_panel * 2 + lane * 16;
+        for (size_t j = 0; j < 16; ++j) {
+            out[kb * 32 + j]      = static_cast<float>(static_cast<int>(q[j] & 0x0Fu) - 8) * d;
+            out[kb * 32 + j + 16] = static_cast<float>(static_cast<int>(q[j] >> 4) - 8) * d;
+        }
+    }
+}
+
+void gemv_q4_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
+                             float* out, size_t cols, size_t rows) {
+    const size_t n_kb = cols / 32;
+    run_rowpanel8_ref_loop(packed_w, n_kb, rows, 18, [&](const uint8_t* base, size_t base_r, size_t lanes) {
+        const size_t kb_stride = lanes * 18;
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            float sum = 0.0f;
+            for (size_t kb = 0; kb < n_kb; ++kb) {
+                const uint8_t* kp = base + kb * kb_stride;
+                const uint16_t* ds = reinterpret_cast<const uint16_t*>(kp);
+                const float dw = fp16_to_fp32(ds[lane]);
+                const float dx = fp16_to_fp32(x_q8[kb].d);
+                const uint8_t* wq = kp + lanes * 2 + lane * 16;
+                int32_t idot = 0;
+                int32_t xsum = 0;
+                for (size_t j = 0; j < 16; ++j) {
+                    const int32_t x0 = static_cast<int32_t>(x_q8[kb].qs[j]);
+                    const int32_t x1 = static_cast<int32_t>(x_q8[kb].qs[j + 16]);
+                    idot += static_cast<int32_t>(wq[j] & 0x0Fu) * x0 + static_cast<int32_t>(wq[j] >> 4) * x1;
+                    xsum += x0 + x1;
+                }
+                sum = std::fmaf(static_cast<float>(idot - 8 * xsum), dw * dx, sum);
+            }
+            out[base_r + lane] = sum;
+        }
+    });
+}
+
+void dequantize_row_pq2_0_ref(const BlockPQ2_0* x, float* y, size_t k) {
+    const size_t n_kb = k / 128;
+    for (size_t kb = 0; kb < n_kb; ++kb) {
+        const float d = fp16_to_fp32(x[kb].d);
+        for (size_t j = 0; j < 128; ++j) {
+            const int u = static_cast<int>((x[kb].qs[j >> 2] >> (2 * (j & 3))) & 0x03u);
+            y[kb * 128 + j] = static_cast<float>(u - 1) * d;
+        }
+    }
+}
+
+void dequantize_row_pq2_0_panel_lane(const uint8_t* panel_ptr, size_t lanes_in_panel, size_t lane,
+                                     size_t n_kb, float* out) {
+    const size_t kb_stride = lanes_in_panel * 34;
+    for (size_t kb = 0; kb < n_kb; ++kb) {
+        const uint8_t* kp = panel_ptr + kb * kb_stride;
+        const uint16_t* ds = reinterpret_cast<const uint16_t*>(kp);
+        const float d = fp16_to_fp32(ds[lane]);
+        const uint8_t* q_base = kp + lanes_in_panel * 2;
+        for (size_t s = 0; s < 4; ++s) {
+            const uint8_t* qs = q_base + s * (lanes_in_panel * 8) + lane * 8;
+            for (size_t j = 0; j < 32; ++j) {
+                const int u = static_cast<int>((qs[j >> 2] >> (2 * (j & 3))) & 0x03u);
+                out[kb * 128 + s * 32 + j] = static_cast<float>(u - 1) * d;
+            }
+        }
+    }
+}
+
+void gemv_pq2_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
+                              float* out, size_t cols, size_t rows) {
+    const size_t n_kb = cols / 128;
+    run_rowpanel8_ref_loop(packed_w, n_kb, rows, 34, [&](const uint8_t* base, size_t base_r, size_t lanes) {
+        const size_t kb_stride = lanes * 34;
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            float sum = 0.0f;
+            for (size_t kb = 0; kb < n_kb; ++kb) {
+                const uint8_t* kp = base + kb * kb_stride;
+                const uint16_t* ds = reinterpret_cast<const uint16_t*>(kp);
+                const float dw = fp16_to_fp32(ds[lane]);
+                const uint8_t* q_base = kp + lanes * 2;
+                float kb_acc = 0.0f;
+                for (size_t s = 0; s < 4; ++s) {
+                    const BlockQ8_0& xb = x_q8[kb * 4 + s];
+                    const float dx = fp16_to_fp32(xb.d);
+                    const uint8_t* wqs = q_base + s * (lanes * 8) + lane * 8;
+                    int32_t idot = 0;
+                    int32_t xsum = 0;
+                    for (size_t j = 0; j < 32; ++j) {
+                        const int32_t u = static_cast<int32_t>((wqs[j >> 2] >> (2 * (j & 3))) & 0x03u);
+                        const int32_t xv = static_cast<int32_t>(xb.qs[j]);
+                        idot += u * xv;
+                        xsum += xv;
+                    }
+                    kb_acc = std::fmaf(static_cast<float>(idot - xsum), dx, kb_acc);
+                }
+                sum = std::fmaf(kb_acc, dw, sum);
+            }
+            out[base_r + lane] = sum;
+        }
+    });
+}
+
+void gdn_v_perm_ref(const float* in, float* out, size_t hd, size_t nk, size_t rep) {
+    for (size_t k = 0; k < nk; ++k) {
+        for (size_t r = 0; r < rep; ++r) {
+            const float* src = in + (r * nk + k) * hd;
+            float* dst = out + (k * rep + r) * hd;
+            std::memcpy(dst, src, hd * sizeof(float));
+        }
+    }
+}
+
+void fwht_block_ref(const float* in, float* out, size_t n, size_t block_size) {
+    const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(block_size));
+    std::vector<float> buf(block_size);
+    for (size_t off = 0; off < n; off += block_size) {
+        std::memcpy(buf.data(), in + off, block_size * sizeof(float));
+        for (size_t half = block_size >> 1; half >= 1; half >>= 1) {
+            const size_t step = half << 1;
+            for (size_t base = 0; base < block_size; base += step) {
+                for (size_t j = 0; j < half; ++j) {
+                    const float a = buf[base + j];
+                    const float b = buf[base + j + half];
+                    buf[base + j]        = a + b;
+                    buf[base + j + half] = a - b;
+                }
+            }
+        }
+        for (size_t j = 0; j < block_size; ++j) {
+            out[off + j] = buf[j] * inv_sqrt;
+        }
+    }
+}
+
+void hadamard_forward_ref(const float* in, float* out, size_t n, size_t block_size,
+                          const float* signs, size_t perm_hd, size_t perm_nk, size_t perm_rep) {
+    std::vector<float> tmp(n);
+    const float* src = in;
+    if (perm_rep > 1 && perm_hd > 0 && perm_nk > 0) {
+        gdn_v_perm_ref(in, tmp.data(), perm_hd, perm_nk, perm_rep);
+        src = tmp.data();
+    }
+    if (signs) {
+        for (size_t i = 0; i < n; ++i) tmp[i] = src[i] * signs[i];
+        src = tmp.data();
+    }
+    fwht_block_ref(src, out, n, block_size);
+}
+
+void hadamard_inverse_ref(const float* in, float* out, size_t n, size_t block_size,
+                          const float* signs) {
+    fwht_block_ref(in, out, n, block_size);
+    if (signs) {
+        for (size_t i = 0; i < n; ++i) out[i] *= signs[i];
+    }
+}
+
 void rmsnorm_f32_ref(const float* x, const float* w, float* y, size_t n, float eps, bool zero_centered) {
     double ss = 0.0;
     for (size_t i = 0; i < n; ++i) {

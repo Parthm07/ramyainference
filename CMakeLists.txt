@@ -40,6 +40,7 @@ add_library(winfer_core STATIC
     src/kernels/ref_kernels.cpp
     src/tokenizer/tokenizer.cpp
     src/models/qwen3.cpp
+    src/models/qwen35.cpp
     src/speculative/suffix_decoder.cpp
 )
 target_compile_definitions(winfer_core PUBLIC XXH_STATIC_LINKING_ONLY)
@@ -69,3 +70,9 @@ target_link_libraries(test_slice2_kernels PRIVATE winfer_core)
 
 add_executable(test_slice2 tests/test_slice2.cpp)
 target_link_libraries(test_slice2 PRIVATE winfer_core)
+
+add_executable(test_slice3_kernels tests/test_slice3_kernels.cpp)
+target_link_libraries(test_slice3_kernels PRIVATE winfer_core)
+
+add_executable(test_slice3 tests/test_slice3.cpp)
+target_link_libraries(test_slice3 PRIVATE winfer_core)

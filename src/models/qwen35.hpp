@@ -1,0 +1,332 @@
+#pragma once
+
+#include "core/packed_format.hpp"
+#include "core/thread_pool.hpp"
+#include "core/types.hpp"
+#include "jit_x86/cpu_probe.hpp"
+#include "jit_x86/jit_arena.hpp"
+#include "jit_x86/jit_kernels.hpp"
+#include "memory_gov/memory_gov.hpp"
+#include "tokenizer/tokenizer.hpp"
+#include "win32_io/io_engine.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace winfer {
+
+enum class Qwen35MemMode {
+    Auto = 0,
+    RamOnly,       // Pin all trunk (+ MTP if enabled) layers strictly inside MemoryGovernor hot arena
+    HybridMap,     // Pin hot prefix + output/states in RAM; map tail via zero-commit read-only file mapping
+    StreamIoRing,  // Pin hot prefix + states in RAM; stream tail asynchronously via NO_BUFFERING double buffers
+};
+
+struct Qwen35Config {
+    uint32_t vocab_size = 248320;
+    uint32_t n_layer = 64;
+    uint32_t n_layer_all = 65;
+    uint32_t n_embd = 5120;
+    uint32_t n_ff = 17408;
+    uint32_t n_head = 24;
+    uint32_t n_head_kv = 4;
+    uint32_t head_dim = 256;
+    uint32_t rotary_dim = 64;
+    uint32_t full_attn_interval = 4;
+    uint32_t max_seq_model = 262144;
+    float    rope_freq_base = 10000000.0f;
+    float    rms_eps = 1e-6f;
+    bool     tied_embeddings = false;
+    bool     has_mtp = false;
+
+    // Gated DeltaNet parameters
+    uint32_t ssm_conv_kernel = 4;
+    uint32_t ssm_d_state = 128;
+    uint32_t ssm_n_group = 16;
+    uint32_t ssm_dt_rank = 48;
+    uint32_t ssm_d_inner = 6144;
+    uint32_t ssm_conv_channels = 10240;
+
+    // Prism Hadamard parameters
+    bool     has_hadamard = false;
+    uint32_t hdmd_block_size = 1024;
+    bool     hdmd_gdn_v_grouped = false;
+    bool     hdmd_tied_output = false;
+    bool     hdmd_inv_tok_embd = false;
+};
+
+struct Qwen35RunConfig {
+    uint32_t      max_context = 2048;
+    uint32_t      threads = 0; // 0 = auto 4P+4E dynamic
+    PowerProfile  power_profile = PowerProfile::Performance;
+    bool          pin_pcores = true;
+    IsaTier       max_isa = IsaTier::AVX10_2;
+    Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
+    bool          use_mtp = true;
+    uint32_t      mtp_draft_steps = 3;
+    bool          profile = false;
+};
+
+struct Qwen35TensorRef {
+    GGMLType       type = GGMLType::F32;
+    uint16_t       pack_type = P_IDENTITY;
+    uint64_t       cols = 0;
+    uint64_t       rows = 0;
+    const uint8_t* ptr = nullptr;
+    uint64_t       packed_off = 0;
+    uint64_t       bytes = 0;
+    uint32_t       layer = 0xFFFFFFFFu;
+    bool           hadamard = false;
+    bool           gdn_v_perm = false;
+};
+
+struct Qwen35LayerWeights {
+    bool is_recr = false;
+    bool is_mtp = false;
+
+    Qwen35TensorRef attn_norm;
+    Qwen35TensorRef post_attention_norm;
+    Qwen35TensorRef ffn_gate;
+    Qwen35TensorRef ffn_up;
+    Qwen35TensorRef ffn_down;
+
+    // Gated DeltaNet
+    Qwen35TensorRef attn_qkv;
+    Qwen35TensorRef attn_gate;
+    Qwen35TensorRef ssm_a;
+    Qwen35TensorRef ssm_dt_bias;
+    Qwen35TensorRef ssm_alpha;
+    Qwen35TensorRef ssm_beta;
+    Qwen35TensorRef ssm_conv1d;
+    Qwen35TensorRef ssm_norm;
+    Qwen35TensorRef ssm_out;
+
+    // Full Attention / MTP Attention
+    Qwen35TensorRef attn_q;
+    Qwen35TensorRef attn_k;
+    Qwen35TensorRef attn_v;
+    Qwen35TensorRef attn_output;
+    Qwen35TensorRef attn_q_norm;
+    Qwen35TensorRef attn_k_norm;
+
+    // MTP NextN
+    Qwen35TensorRef nextn_enorm;
+    Qwen35TensorRef nextn_hnorm;
+    Qwen35TensorRef nextn_eh_proj;
+    Qwen35TensorRef nextn_shared_head_norm;
+    Qwen35TensorRef nextn_shared_head;
+};
+
+struct Qwen35GenStats {
+    size_t prompt_tokens = 0;
+    size_t generated_tokens = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double prefill_tps = 0.0;
+    double decode_tps = 0.0;
+    double ttft_ms = 0.0;
+    uint32_t stop_reason = 0; // 0=max_tokens, 1=eos
+    uint64_t spec_drafted = 0;
+    uint64_t spec_accepted = 0;
+    uint64_t spec_verifications = 0;
+    uint64_t spec_mtp_drafted = 0;
+    uint64_t spec_suffix_drafted = 0;
+};
+
+struct Qwen35LoadStats {
+    double   load_ms = 0.0;
+    double   io_ms = 0.0;
+    uint64_t bytes_read = 0;
+    uint64_t hot_bytes = 0;
+    uint64_t mapped_bytes = 0;
+    uint64_t streamed_bytes = 0;
+    uint32_t pinned_layers = 0;
+    bool     used_ioring = false;
+    bool     mtp_loaded = false;
+    std::string active_mem_mode;
+};
+
+struct Qwen35Timing {
+    double   prefill_ms = 0.0;
+    double   decode_attn_ms = 0.0;
+    double   decode_gdn_ms = 0.0;
+    double   decode_ffn_ms = 0.0;
+    double   decode_lm_head_ms = 0.0;
+    double   decode_hadamard_ms = 0.0;
+    double   decode_mtp_ms = 0.0;
+    double   decode_stream_io_ms = 0.0;
+    double   pin_layers_ms = 0.0;
+    double   map_layers_ms = 0.0;
+    uint64_t eval_page_faults = 0;
+};
+
+class Qwen35Model {
+public:
+    Qwen35Model() = default;
+    ~Qwen35Model();
+    Qwen35Model(const Qwen35Model&) = delete;
+    Qwen35Model& operator=(const Qwen35Model&) = delete;
+
+    Result<void> load(const std::wstring& model_path, const Qwen35RunConfig& cfg = {});
+    void shutdown();
+
+    void reset_state();
+    void reset_timing() { timing_ = Qwen35Timing{}; }
+
+    // Evaluates [n_tokens] starting at trunk position pos0.
+    // Populates logits() (if compute_logits == true) and saves last_hidden_state (and optionally all hidden states if capture_h).
+    Result<void> eval_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0,
+                             bool compute_logits = true, std::vector<float>* capture_h = nullptr);
+
+    // Lossless verify helper with O(0)-copy / deferred-commit DeltaNet state swap & <2ms replay.
+    // Returns committed_count in [1..n_tokens] and matching greedy argmax tokens up to mismatch.
+    Result<void> verify_draft_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0,
+                                     size_t& out_accepted, std::vector<int32_t>& out_tokens,
+                                     std::vector<float>* out_h_accepted = nullptr);
+
+    Result<Qwen35GenStats> generate_greedy(const std::vector<int32_t>& prompt_ids,
+                                           size_t max_new_tokens,
+                                           bool speculate = false,
+                                           const std::function<void(int32_t)>& on_token = nullptr);
+
+    const float* logits() const { return logits_buf_.data(); }
+    const std::vector<float>& last_hidden() const { return last_h_; }
+    uint32_t sample_greedy() const;
+
+    const Qwen35Config&    config() const { return cfg_; }
+    const Qwen35RunConfig& run_config() const { return run_cfg_; }
+    const Qwen35LoadStats& load_stats() const { return load_stats_; }
+    const Qwen35Timing&    timing() const { return timing_; }
+    const Tokenizer&       tokenizer() const { return tokenizer_; }
+    ComputePool&           pool() { return pool_; }
+    const JitKernels&      jit() const { return jit_; }
+    const MemoryGovernor&  governor() const { return gov_; }
+
+private:
+    enum class LayerResidency : uint8_t {
+        PinnedHot = 0,
+        MappedFile = 1,
+        StreamedIoRing = 2,
+    };
+
+    struct StreamGroupInfo {
+        uint64_t file_off = 0;
+        uint64_t bytes = 0;
+        uint64_t aligned_off = 0;
+        uint32_t aligned_bytes = 0;
+        LayerResidency residency = LayerResidency::PinnedHot;
+    };
+
+    Qwen35Config cfg_{};
+    Qwen35RunConfig run_cfg_{};
+    Qwen35LoadStats load_stats_{};
+    Qwen35Timing timing_{};
+    CpuFeatures cpu_{};
+
+    MemoryGovernor gov_;
+    IoEngine io_;
+    int io_fd_ = -1;
+    JitCodeArena jit_arena_;
+    JitKernels jit_;
+    ComputePool pool_;
+    Tokenizer tokenizer_;
+
+    // Memory Arenas & optional zero-commit read-only file mapping
+    Arena hot_weights_arena_;
+    Arena kv_arena_;
+    Arena state_arena_;
+    Arena state_work_arena_;
+    Arena stream_slab_[2]{};
+    size_t stream_slab_bytes_ = 0;
+    void* file_h_ = nullptr;
+    void* map_h_ = nullptr;
+    const uint8_t* map_base_ = nullptr;
+    uint64_t map_size_ = 0;
+
+    std::wstring packed_path_;
+    PackedFile packed_meta_;
+
+    Qwen35TensorRef token_embd_;
+    Qwen35TensorRef output_norm_;
+    Qwen35TensorRef output_w_;
+    std::vector<Qwen35LayerWeights> layers_;
+    std::vector<StreamGroupInfo> layer_groups_; // index = 0..n_layer_all-1 corresponding to blk.0..blk.N-1
+    mutable std::vector<uint8_t> mapped_prefetched_;
+    std::vector<uint8_t> hot_global_buf_;       // small global tensors if needed
+
+    // Hadamard sign vectors indexed by width (e.g. 5120, 6144, 17408)
+    std::unordered_map<uint32_t, std::vector<float>> hdmd_signs_;
+
+    // Compact KV cache (16 trunk full-attn layers + optional 1 MTP layer)
+    std::vector<int32_t> layer_kv_idx_;
+    uint32_t n_kv_layers_ = 0;
+    size_t kv_layer_elems_ = 0;
+    uint16_t* k_cache_ = nullptr;
+    uint16_t* v_cache_ = nullptr;
+
+    // DeltaNet states: 48 linear layers
+    std::vector<int32_t> layer_recr_idx_;
+    uint32_t n_recr_layers_ = 0;
+    size_t recr_s_layer_elems_ = 0;   // dt_rank * d_state * d_state
+    size_t recr_conv_layer_elems_ = 0; // (conv_kernel - 1) * conv_channels
+    float* recr_s_curr_ = nullptr;
+    float* recr_s_work_ = nullptr;
+    float* recr_conv_ = nullptr;
+    std::vector<float> mtp_k_cache_; // optional or stored in k_cache_[16] directly!
+    uint32_t mtp_kv_pos_ = 0;
+
+    // Preallocated scratch buffers (zero heap churn during inference)
+    Q8ActBatch q8_act_;
+    std::vector<float> hidden_;
+    std::vector<float> residual_;
+    std::vector<float> norm_buf_;
+    std::vector<float> q_full_buf_;
+    std::vector<float> q_buf_;
+    std::vector<float> k_buf_;
+    std::vector<float> v_buf_;
+    std::vector<float> gate_buf_;
+    std::vector<float> attn_out_buf_;
+    std::vector<float> ffn_buf_;
+    std::vector<float> logits_buf_;
+    std::vector<float> last_h_;
+    std::vector<float> mtp_h_;
+    std::vector<float> mtp_e_;
+    std::vector<float> mtp_concat_;
+    // DeltaNet layer scratch
+    std::vector<float> gdn_qkv_mixed_;
+    std::vector<float> gdn_z_;
+    std::vector<float> gdn_alpha_;
+    std::vector<float> gdn_beta_;
+    std::vector<float> gdn_gate_;
+    std::vector<float> gdn_conv_out_;
+    std::vector<float> gdn_out_;
+    // Replay buffers during deferred-commit verification
+    std::vector<float> replay_conv_backup_;
+    std::vector<float> replay_qkv_;
+    std::vector<float> replay_g_;
+    std::vector<float> replay_beta_;
+
+    bool loaded_ = false;
+
+    Result<void> lookup_embeddings(const int32_t* tokens, size_t n_tokens, float* out_embd);
+    const float* signs_for(size_t width) const;
+    Result<void> ensure_stream_layer_loaded(uint32_t layer_idx, int slab_idx, const uint8_t*& out_base);
+    void rebind_layer_pointers(uint32_t layer_idx, const uint8_t* group_base, uint64_t group_off);
+    void prefetch_mapped_layer(uint32_t layer_idx) const;
+
+    // Core block runners
+    void run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, const float* saved_conv,
+                       float* out_replay_qkv, float* out_replay_g, float* out_replay_beta);
+    void run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool kv_only = false);
+    void run_ffn_layer(uint32_t il, size_t M);
+    void run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits);
+
+    // MTP NextN runners (blk.64)
+    Result<void> mtp_catchup_and_step(const int32_t* tokens, const float* h_ptr, size_t n_catchup,
+                                      uint32_t start_pos, bool produce_logits);
+};
+
+} // namespace winfer

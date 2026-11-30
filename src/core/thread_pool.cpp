@@ -199,8 +199,14 @@ void ComputePool::set_profile(PowerProfile profile) {
             break;
     }
     shared_.active_limit = active_threads_;
-    shared_.spin_us.store(spin, std::memory_order_relaxed);
-    e_shared_.spin_us.store(spin, std::memory_order_relaxed);
+    const uint32_t eff_spin = (batch_boost_ && profile_ != PowerProfile::Eco) ? (std::max)(spin, 300u) : spin;
+    shared_.spin_us.store(eff_spin, std::memory_order_relaxed);
+    e_shared_.spin_us.store(eff_spin, std::memory_order_relaxed);
+}
+
+void ComputePool::set_batch_boost(bool enable) {
+    batch_boost_ = enable;
+    set_profile(profile_);
 }
 
 void ComputePool::worker_loop(SharedState* st_ptr, uint32_t tid, uint32_t cpu_set_id, bool check_active_limit) {
@@ -300,6 +306,11 @@ void ComputePool::parallel_for_range(uint64_t total_items, uint64_t chunk_align,
                                      const std::function<void(uint64_t begin, uint64_t end, uint32_t tid)>& fn) {
     if (total_items == 0) return;
     if (chunk_align == 0) chunk_align = 1;
+    if (batch_boost_ && !e_workers_.empty() && profile_ != PowerProfile::Eco &&
+        total_items > chunk_align * active_threads_) {
+        parallel_for_dynamic(total_items, chunk_align, fn, true, chunk_align, 0);
+        return;
+    }
     parallel_for_threads([&](uint32_t tid, uint32_t nthreads) {
         const uint64_t n_chunks = (total_items + chunk_align - 1) / chunk_align;
         const uint64_t c0 = (n_chunks * tid) / nthreads;
@@ -318,7 +329,8 @@ void ComputePool::parallel_for_dynamic(uint64_t total_items, uint64_t chunk_size
     if (total_items == 0) return;
     if (chunk_size == 0) chunk_size = 1;
     const uint64_t ech = (e_chunk_size == 0) ? chunk_size : e_chunk_size;
-    const uint64_t e_stop = (e_cutoff > 0 && total_items > e_cutoff) ? (total_items - e_cutoff) : total_items;
+    const uint64_t eff_cut = batch_boost_ ? (e_cutoff / 2) : e_cutoff;
+    const uint64_t e_stop = (eff_cut > 0 && total_items > eff_cut) ? (total_items - eff_cut) : total_items;
     const uint32_t p_active = active_threads_;
     const bool recruit_e = use_e_cores && !e_workers_.empty() && profile_ != PowerProfile::Eco &&
                            (e_cutoff == 0 || total_items > e_cutoff);

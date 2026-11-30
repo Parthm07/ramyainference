@@ -62,8 +62,24 @@ public:
 
     uint32_t hybrid_total_threads() const { return num_threads_ + static_cast<uint32_t>(e_workers_.size()); }
 
+    // Temporarily recruits hybrid E-cores for parallel_for_range & warms spin windows during batched M>=2 passes.
+    void set_batch_boost(bool enable);
+
     // Explicitly wakes or ensures workers settle into WaitOnAddress idle state.
     void park_idle();
+
+    struct BatchBoostGuard {
+        ComputePool& pool;
+        bool active = false;
+        BatchBoostGuard(ComputePool& p, bool enable) : pool(p), active(enable) {
+            if (active) pool.set_batch_boost(true);
+        }
+        ~BatchBoostGuard() {
+            if (active) pool.set_batch_boost(false);
+        }
+        BatchBoostGuard(const BatchBoostGuard&) = delete;
+        BatchBoostGuard& operator=(const BatchBoostGuard&) = delete;
+    };
 
 private:
     struct alignas(64) SharedState {
@@ -83,6 +99,7 @@ private:
     uint32_t num_threads_ = 1;
     uint32_t active_threads_ = 1;
     PowerProfile profile_ = PowerProfile::Balanced;
+    bool batch_boost_ = false;
     std::vector<std::thread> workers_;
     std::vector<std::thread> e_workers_;
     uint64_t qpc_freq_ = 10000000ull;

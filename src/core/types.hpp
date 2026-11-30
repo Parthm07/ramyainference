@@ -75,8 +75,8 @@ struct BlockPTQ1_0 {
 };
 
 struct BlockPQ2_0 {
-    uint8_t  qs[32];
-    uint16_t d;
+    uint16_t d;      // FP16 group scale for 128 ternary weights (verified on Bonsai GGUF + beellama PR#169)
+    uint8_t  qs[32]; // 4 codes/byte: u = (qs[j/4] >> (2*(j%4))) & 3; weight = (u - 1) * d
 };
 
 struct BlockQ8_0 {

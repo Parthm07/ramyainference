@@ -17,6 +17,7 @@ void Q8ActBatch::resize(size_t tokens, size_t cols) {
     qs.resize(tokens * cols);
     dx.resize(tokens * n_kb);
     xsum128.resize(tokens * n_kb);
+    pq2_valid = false;
 }
 
 namespace {
@@ -523,6 +524,845 @@ void gemv_q8_0_tail_lanes(const uint8_t* kp_base, size_t lanes, size_t n_kb,
     }
 }
 
+void gemv_q4_0_tail_lanes(const uint8_t* kp_base, size_t lanes, size_t n_kb,
+                          const int8_t* x_qs, const float* x_dx, const int32_t* x_sum128,
+                          float* out) {
+    const size_t kb_stride = lanes * 18;
+    for (size_t lane = 0; lane < lanes; ++lane) {
+        float sum = 0.0f;
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            const uint8_t* kp = kp_base + kb * kb_stride;
+            const uint16_t* ds = reinterpret_cast<const uint16_t*>(kp);
+            const float dw = fp16_to_fp32(ds[lane]);
+            const uint8_t* wq = kp + lanes * 2 + lane * 16;
+            const int8_t* xb = x_qs + kb * 32;
+            int32_t idot = 0;
+            for (size_t j = 0; j < 16; ++j) {
+                idot += static_cast<int32_t>(wq[j] & 0x0Fu) * static_cast<int32_t>(xb[j]);
+                idot += static_cast<int32_t>(wq[j] >> 4)    * static_cast<int32_t>(xb[j + 16]);
+            }
+            idot -= (x_sum128[kb] >> 4);
+            sum = std::fmaf(static_cast<float>(idot), dw * x_dx[kb], sum);
+        }
+        out[lane] = sum;
+    }
+}
+
+void gemv_pq2_0_tail_lanes(const uint8_t* kp_base, size_t lanes, size_t n_kb,
+                           const int8_t* x_qs, const float* x_dx, const int32_t* x_sum128,
+                           float* out) {
+    const size_t kb_stride = lanes * 34;
+    for (size_t lane = 0; lane < lanes; ++lane) {
+        float sum = 0.0f;
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            const uint8_t* kp = kp_base + kb * kb_stride;
+            const uint16_t* ds = reinterpret_cast<const uint16_t*>(kp);
+            const float dw = fp16_to_fp32(ds[lane]);
+            const uint8_t* q_base = kp + lanes * 2;
+            float kb_acc = 0.0f;
+            for (size_t s = 0; s < 4; ++s) {
+                const uint8_t* wqs = q_base + s * (lanes * 8) + lane * 8;
+                const int8_t* xb = x_qs + (kb * 4 + s) * 32;
+                int32_t idot = 0;
+                for (size_t j = 0; j < 32; ++j) {
+                    const int32_t u = static_cast<int32_t>((wqs[j >> 2] >> (2 * (j & 3))) & 0x03u);
+                    idot += u * static_cast<int32_t>(xb[j]);
+                }
+                idot -= (x_sum128[kb * 4 + s] >> 7);
+                kb_acc = std::fmaf(static_cast<float>(idot), x_dx[kb * 4 + s], kb_acc);
+            }
+            sum = std::fmaf(kb_acc, dw, sum);
+        }
+        out[lane] = sum;
+    }
+}
+
+alignas(32) constexpr uint8_t kQ4Consts[64] = {
+    0x0F,0x0F,0x0F,0x0F, 0x0F,0x0F,0x0F,0x0F, 0x0F,0x0F,0x0F,0x0F, 0x0F,0x0F,0x0F,0x0F,
+    0x0F,0x0F,0x0F,0x0F, 0x0F,0x0F,0x0F,0x0F, 0x0F,0x0F,0x0F,0x0F, 0x0F,0x0F,0x0F,0x0F,
+    0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00,
+    0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00,
+};
+
+alignas(32) constexpr uint8_t kPq2Consts[160] = {
+    // [0..31]: in-lane 4x4 byte transpose [4*b + j] -> [j*4 + b] inside each 128b lane
+    0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15,
+    0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15,
+    // [32..63]: vpermd dword permutation [0, 4, 1, 5, 2, 6, 3, 7] -> qwords hold j=0..3 for b=0..7
+    0,0,0,0, 4,0,0,0, 1,0,0,0, 5,0,0,0, 2,0,0,0, 6,0,0,0, 3,0,0,0, 7,0,0,0,
+    // [64..95]: uint64_t shifts [0, 2, 4, 6]
+    0,0,0,0,0,0,0,0, 2,0,0,0,0,0,0,0, 4,0,0,0,0,0,0,0, 6,0,0,0,0,0,0,0,
+    // [96..127]: mask 0x03 x 32
+    0x03,0x03,0x03,0x03, 0x03,0x03,0x03,0x03, 0x03,0x03,0x03,0x03, 0x03,0x03,0x03,0x03,
+    0x03,0x03,0x03,0x03, 0x03,0x03,0x03,0x03, 0x03,0x03,0x03,0x03, 0x03,0x03,0x03,0x03,
+    // [128..159]: ones16 0x0001 x 16
+    0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00,
+    0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00, 0x01,0x00,
+};
+
+inline void emit_hreduce_8lanes_ymm(Xbyak::CodeGenerator& g) {
+    using namespace Xbyak::util;
+    g.vphaddd(ymm0, ymm0, ymm1);
+    g.vphaddd(ymm2, ymm2, ymm3);
+    g.vphaddd(ymm4, ymm4, ymm5);
+    g.vphaddd(ymm6, ymm6, ymm7);
+    g.vphaddd(ymm0, ymm0, ymm2);
+    g.vphaddd(ymm4, ymm4, ymm6);
+    g.vperm2i128(ymm1, ymm0, ymm4, 0x20);
+    g.vperm2i128(ymm2, ymm0, ymm4, 0x31);
+    g.vpaddd(ymm0, ymm1, ymm2);
+}
+
+enum class Reduce4x3Mode { Direct, FirstS, MidS, LastS };
+
+inline void emit_hreduce_4_to_xmm(Xbyak::CodeGenerator& g, int ybase,
+                                  const Xbyak::Ymm& t0, const Xbyak::Ymm& t1) {
+    g.vpunpckldq(t0, Xbyak::Ymm(ybase + 0), Xbyak::Ymm(ybase + 1));
+    g.vpunpckhdq(t1, Xbyak::Ymm(ybase + 0), Xbyak::Ymm(ybase + 1));
+    g.vpaddd(Xbyak::Ymm(ybase + 0), t0, t1);
+
+    g.vpunpckldq(t0, Xbyak::Ymm(ybase + 2), Xbyak::Ymm(ybase + 3));
+    g.vpunpckhdq(t1, Xbyak::Ymm(ybase + 2), Xbyak::Ymm(ybase + 3));
+    g.vpaddd(Xbyak::Ymm(ybase + 2), t0, t1);
+
+    g.vpunpcklqdq(t0, Xbyak::Ymm(ybase + 0), Xbyak::Ymm(ybase + 2));
+    g.vpunpckhqdq(t1, Xbyak::Ymm(ybase + 0), Xbyak::Ymm(ybase + 2));
+    g.vpaddd(Xbyak::Ymm(ybase + 0), t0, t1);
+
+    g.vextracti128(Xbyak::Xmm(t0.getIdx()), Xbyak::Ymm(ybase + 0), 1);
+    g.vpaddd(Xbyak::Xmm(ybase + 0), Xbyak::Xmm(ybase + 0), Xbyak::Xmm(t0.getIdx()));
+}
+
+inline void emit_reduce_4x3_half(Xbyak::CodeGenerator& g, int ybase,
+                                 const Xbyak::Reg64& r_sum, const Xbyak::Reg64& r_dx,
+                                 int stack_off, int sum_shift, bool mul_dw_xmm15,
+                                 int s_off_bytes = 0,
+                                 Reduce4x3Mode mode = Reduce4x3Mode::Direct,
+                                 int acc_off = 0) {
+    using namespace Xbyak::util;
+    emit_hreduce_4_to_xmm(g, ybase, ymm12, ymm13);
+
+    g.vpbroadcastd(xmm13, g.ptr[r_sum + s_off_bytes]);
+    g.vpsrad(xmm13, xmm13, static_cast<uint8_t>(sum_shift));
+    g.vpsubd(xmm12, Xbyak::Xmm(ybase), xmm13);
+    g.vcvtdq2ps(xmm12, xmm12);
+    g.vbroadcastss(xmm13, g.ptr[r_dx + s_off_bytes]);
+    if (mul_dw_xmm15) {
+        g.vmulps(xmm13, xmm13, xmm15);
+    }
+    if (mode == Reduce4x3Mode::FirstS) {
+        g.vmulps(xmm12, xmm12, xmm13);
+        g.vmovaps(g.ptr[rsp + stack_off], xmm12);
+    } else if (mode == Reduce4x3Mode::LastS) {
+        g.vfmadd213ps(xmm12, xmm13, g.ptr[rsp + stack_off]);
+        g.vfmadd213ps(xmm12, xmm15, g.ptr[rsp + acc_off]);
+        g.vmovaps(g.ptr[rsp + acc_off], xmm12);
+    } else {
+        g.vfmadd213ps(xmm12, xmm13, g.ptr[rsp + stack_off]);
+        g.vmovaps(g.ptr[rsp + stack_off], xmm12);
+    }
+}
+
+struct GenGemvQ4Panel8Gen : Xbyak::CodeGenerator {
+    GenGemvQ4Panel8Gen(bool use_vnni, bool multi) : Xbyak::CodeGenerator(12288) {
+        using namespace Xbyak;
+        if (use_vnni) setDefaultEncoding(VexEncoding);
+
+        mov(r10, ptr[rsp + 40]);
+        mov(r11, ptr[rsp + 48]);
+        if (multi) mov(rax, ptr[rsp + 56]);
+
+        if (multi) {
+            push(rbx); push(rsi); push(rdi); push(r12); push(r13);
+        }
+        push(r14);
+        sub(rsp, 168);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        test(r11, r11);
+        jz("done_all", T_NEAR);
+        if (multi) {
+            test(rax, rax);
+            jz("done_all", T_NEAR);
+            mov(rbx, rdx); mov(rsi, r8); mov(rdi, r9); mov(r12, r11); mov(r13, rax);
+        }
+        mov(r14, reinterpret_cast<uintptr_t>(kQ4Consts));
+        vmovdqu(ymm13, ptr[r14 + 0]);
+        if (!use_vnni) vmovdqu(ymm14, ptr[r14 + 32]);
+
+        if (multi) {
+            L("panel_loop");
+            mov(rdx, rbx); mov(r8, rsi); mov(r9, rdi); mov(r11, r12);
+        }
+        vxorps(ymm15, ymm15, ymm15);
+
+        L("kb_loop");
+        prefetcht0(ptr[rcx + 576]);
+        vmovdqu(ymm8, ptr[rdx]);
+        if (use_vnni) {
+            for (int lane = 0; lane < 8; ++lane) vxorps(Ymm(lane), Ymm(lane), Ymm(lane));
+        }
+        for (int lane = 0; lane < 8; ++lane) {
+            vmovdqu(xmm9, ptr[rcx + 16 + lane * 16]);
+            vpsrlw(xmm10, xmm9, 4);
+            vinserti128(ymm9, ymm9, xmm10, 1);
+            vpand(ymm9, ymm9, ymm13);
+            if (use_vnni) {
+                vpdpbusd(Ymm(lane), ymm9, ymm8);
+            } else {
+                vpmaddubsw(ymm9, ymm9, ymm8);
+                vpmaddwd(Ymm(lane), ymm9, ymm14);
+            }
+        }
+        emit_hreduce_8lanes_ymm(*this);
+        vpbroadcastd(ymm1, ptr[r9]);
+        vpsrad(ymm1, ymm1, 4);
+        vpsubd(ymm0, ymm0, ymm1);
+        vcvtdq2ps(ymm0, ymm0);
+        vcvtph2ps(ymm1, ptr[rcx]);
+        vbroadcastss(ymm2, ptr[r8]);
+        vmulps(ymm1, ymm1, ymm2);
+        vfmadd231ps(ymm15, ymm0, ymm1);
+
+        add(rcx, 144);
+        add(rdx, 32);
+        add(r8, 4);
+        add(r9, 4);
+        dec(r11);
+        jnz("kb_loop", T_NEAR);
+
+        vmovups(ptr[r10], ymm15);
+        if (multi) {
+            add(r10, 32);
+            dec(r13);
+            jnz("panel_loop", T_NEAR);
+        }
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 168);
+        pop(r14);
+        if (multi) {
+            pop(r13); pop(r12); pop(rdi); pop(rsi); pop(rbx);
+        }
+        ret();
+    }
+};
+
+struct GenGemvPq2Panel8Gen : Xbyak::CodeGenerator {
+    GenGemvPq2Panel8Gen(bool use_vnni, bool multi) : Xbyak::CodeGenerator(24576) {
+        using namespace Xbyak;
+        if (use_vnni) setDefaultEncoding(VexEncoding);
+
+        mov(r10, ptr[rsp + 40]);
+        mov(r11, ptr[rsp + 48]);
+        if (multi) mov(rax, ptr[rsp + 56]);
+
+        if (multi) {
+            push(rbx); push(rsi); push(rdi); push(r12); push(r13);
+        }
+        push(r14);
+        sub(rsp, 168);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        test(r11, r11);
+        jz("done_all", T_NEAR);
+        if (multi) {
+            test(rax, rax);
+            jz("done_all", T_NEAR);
+            mov(rbx, rdx); mov(rsi, r8); mov(rdi, r9); mov(r12, r11); mov(r13, rax);
+        }
+        mov(r14, reinterpret_cast<uintptr_t>(kPq2Consts));
+        vmovdqu(ymm11, ptr[r14 + 64]); // uint64 shifts [0,2,4,6]
+        vmovdqu(ymm12, ptr[r14 + 96]); // mask 0x03 x 32
+        if (!use_vnni) {
+            vmovdqu(ymm13, ptr[r14 + 128]); // ones16
+        }
+
+        if (multi) {
+            L("panel_loop");
+            mov(rdx, rbx); mov(r8, rsi); mov(r9, rdi); mov(r11, r12);
+        }
+        vxorps(ymm15, ymm15, ymm15);
+
+        L("kb_loop");
+        prefetcht0(ptr[rcx + 1088]);
+        vxorps(ymm14, ymm14, ymm14);
+        for (int s = 0; s < 4; ++s) {
+            vmovdqu(ymm8, ptr[rdx + s * 32]);
+            if (use_vnni) {
+                for (int lane = 0; lane < 8; ++lane) vxorps(Ymm(lane), Ymm(lane), Ymm(lane));
+            }
+            for (int lane = 0; lane < 8; ++lane) {
+                vpbroadcastq(ymm9, ptr[rcx + 16 + s * 64 + lane * 8]);
+                vpsrlvq(ymm9, ymm9, ymm11);
+                vpand(ymm9, ymm9, ymm12);
+                if (use_vnni) {
+                    vpdpbusd(Ymm(lane), ymm9, ymm8);
+                } else {
+                    vpmaddubsw(ymm9, ymm9, ymm8);
+                    vpmaddwd(Ymm(lane), ymm9, ymm13);
+                }
+            }
+            emit_hreduce_8lanes_ymm(*this);
+            vpbroadcastd(ymm1, ptr[r9 + s * 4]);
+            vpsrad(ymm1, ymm1, 7);
+            vpsubd(ymm0, ymm0, ymm1);
+            vcvtdq2ps(ymm0, ymm0);
+            vbroadcastss(ymm1, ptr[r8 + s * 4]);
+            vfmadd231ps(ymm14, ymm0, ymm1);
+        }
+        vcvtph2ps(ymm1, ptr[rcx]);
+        vfmadd231ps(ymm15, ymm14, ymm1);
+
+        add(rcx, 272);
+        add(rdx, 128);
+        add(r8, 16);
+        add(r9, 16);
+        dec(r11);
+        jnz("kb_loop", T_NEAR);
+
+        vmovups(ptr[r10], ymm15);
+        if (multi) {
+            add(r10, 32);
+            dec(r13);
+            jnz("panel_loop", T_NEAR);
+        }
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 168);
+        pop(r14);
+        if (multi) {
+            pop(r13); pop(r12); pop(rdi); pop(rsi); pop(rbx);
+        }
+        ret();
+    }
+};
+
+struct GenGemmQ4Tile4x3Gen : Xbyak::CodeGenerator {
+    explicit GenGemmQ4Tile4x3Gen(bool use_vnni) : Xbyak::CodeGenerator(16384) {
+        using namespace Xbyak;
+        if (use_vnni) setDefaultEncoding(VexEncoding);
+
+        push(rbx); push(rsi); push(rdi); push(rbp);
+        push(r12); push(r13); push(r14); push(r15);
+        sub(rsp, 248);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        mov(rbp, rcx);
+        mov(rax, ptr[rbp + 40]); test(rax, rax); jz("done_all", T_NEAR);
+        mov(rax, ptr[rbp + 56]); test(rax, rax); jz("done_all", T_NEAR);
+        mov(ptr[rsp + 216], rax);
+        mov(rax, ptr[rbp + 32]); mov(ptr[rsp + 208], rax);
+
+        mov(rax, ptr[rbp + 48]);
+        test(rax, rax);
+        jz("half0");
+        mov(r9, 8); mov(r8, 16 + 64); jmp("half_ready");
+        L("half0");
+        xor_(r9, r9); mov(r8, 16);
+        L("half_ready");
+
+        mov(rbx, ptr[rbp + 8]);
+        mov(r12, ptr[rbp + 16]);
+        mov(r10, ptr[rbp + 24]);
+
+        L("triplet_loop");
+        mov(rcx, ptr[rbp + 0]);
+        mov(rax, ptr[rbp + 64]);
+        lea(rsi, ptr[rbx + rax]);
+        lea(rdi, ptr[rsi + rax]);
+        mov(rax, ptr[rbp + 72]);
+        lea(r13, ptr[r12 + rax]);
+        lea(r14, ptr[r13 + rax]);
+        lea(r11, ptr[r10 + rax]);
+        lea(r15, ptr[r11 + rax]);
+        mov(rax, ptr[rbp + 40]);
+        mov(rdx, reinterpret_cast<uintptr_t>(kQ4Consts));
+
+        vxorps(xmm0, xmm0, xmm0);
+        vmovaps(ptr[rsp + 160], xmm0);
+        vmovaps(ptr[rsp + 176], xmm0);
+        vmovaps(ptr[rsp + 192], xmm0);
+
+        L("kb_loop");
+        prefetcht0(ptr[rcx + 576]);
+        if (use_vnni) {
+            for (int i = 0; i < 12; ++i) vxorps(Ymm(i), Ymm(i), Ymm(i));
+        } else {
+            vmovdqu(ymm13, ptr[rdx + 32]);
+        }
+        for (int r = 0; r < 4; ++r) {
+            vmovdqu(xmm14, ptr[rcx + r8 + r * 16]);
+            vpsrlw(xmm15, xmm14, 4);
+            vinserti128(ymm14, ymm14, xmm15, 1);
+            vpand(ymm14, ymm14, ptr[rdx + 0]);
+            if (use_vnni) {
+                vmovdqu(ymm15, ptr[rbx]); vpdpbusd(Ymm(0 + r), ymm14, ymm15);
+                vmovdqu(ymm15, ptr[rsi]); vpdpbusd(Ymm(4 + r), ymm14, ymm15);
+                vmovdqu(ymm15, ptr[rdi]); vpdpbusd(Ymm(8 + r), ymm14, ymm15);
+            } else {
+                vpmaddubsw(ymm15, ymm14, ptr[rbx]); vpmaddwd(Ymm(0 + r), ymm15, ymm13);
+                vpmaddubsw(ymm15, ymm14, ptr[rsi]); vpmaddwd(Ymm(4 + r), ymm15, ymm13);
+                vpmaddubsw(ymm15, ymm14, ptr[rdi]); vpmaddwd(Ymm(8 + r), ymm15, ymm13);
+            }
+        }
+        vmovq(xmm15, ptr[rcx + r9]);
+        vcvtph2ps(xmm15, xmm15);
+        emit_reduce_4x3_half(*this, 0, r10, r12, 160, 4, true);
+        emit_reduce_4x3_half(*this, 4, r11, r13, 176, 4, true);
+        emit_reduce_4x3_half(*this, 8, r15, r14, 192, 4, true);
+
+        add(rcx, 144);
+        add(rbx, 32); add(rsi, 32); add(rdi, 32);
+        add(r12, 4);  add(r13, 4);  add(r14, 4);
+        add(r10, 4);  add(r11, 4);  add(r15, 4);
+        dec(rax);
+        jnz("kb_loop", T_NEAR);
+
+        mov(rax, ptr[rsp + 208]);
+        mov(rdx, ptr[rbp + 80]);
+        vmovaps(xmm0, ptr[rsp + 160]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        vmovaps(xmm0, ptr[rsp + 176]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        vmovaps(xmm0, ptr[rsp + 192]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        mov(ptr[rsp + 208], rax);
+
+        mov(rbx, rdi); mov(r12, r14); mov(r10, r15);
+        mov(rdx, ptr[rsp + 216]);
+        dec(rdx);
+        mov(ptr[rsp + 216], rdx);
+        jnz("triplet_loop", T_NEAR);
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 248);
+        pop(r15); pop(r14); pop(r13); pop(r12);
+        pop(rbp); pop(rdi); pop(rsi); pop(rbx);
+        ret();
+    }
+};
+
+struct GenGemmPq2Tile4x3Gen : Xbyak::CodeGenerator {
+    explicit GenGemmPq2Tile4x3Gen(bool use_vnni) : Xbyak::CodeGenerator(32768) {
+        using namespace Xbyak;
+        if (use_vnni) setDefaultEncoding(VexEncoding);
+
+        push(rbx); push(rsi); push(rdi); push(rbp);
+        push(r12); push(r13); push(r14); push(r15);
+        sub(rsp, 296); // 8*8 + 296 + 8 ret = 368 (16B aligned)
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        mov(rbp, rcx);
+        mov(rax, ptr[rbp + 40]); test(rax, rax); jz("done_all", T_NEAR);
+        mov(rax, ptr[rbp + 56]); test(rax, rax); jz("done_all", T_NEAR);
+        mov(ptr[rsp + 216], rax);
+        mov(rax, ptr[rbp + 32]); mov(ptr[rsp + 208], rax);
+
+        mov(rax, ptr[rbp + 48]);
+        test(rax, rax);
+        jz("half0");
+        mov(r9, 8); mov(r8, 16 + 32); jmp("half_ready");
+        L("half0");
+        xor_(r9, r9); mov(r8, 16);
+        L("half_ready");
+
+        mov(rbx, ptr[rbp + 8]);
+        mov(r12, ptr[rbp + 16]);
+        mov(r10, ptr[rbp + 24]);
+
+        L("triplet_loop");
+        mov(rcx, ptr[rbp + 0]);
+        mov(rax, ptr[rbp + 64]);
+        lea(rsi, ptr[rbx + rax]);
+        lea(rdi, ptr[rsi + rax]);
+        mov(rax, ptr[rbp + 72]);
+        lea(r13, ptr[r12 + rax]);
+        lea(r14, ptr[r13 + rax]);
+        lea(r11, ptr[r10 + rax]);
+        lea(r15, ptr[r11 + rax]);
+        mov(rax, ptr[rbp + 40]);
+        mov(rdx, reinterpret_cast<uintptr_t>(kPq2Consts));
+
+        vxorps(xmm0, xmm0, xmm0);
+        vmovaps(ptr[rsp + 160], xmm0);
+        vmovaps(ptr[rsp + 176], xmm0);
+        vmovaps(ptr[rsp + 192], xmm0);
+
+        L("kb_loop");
+        prefetcht0(ptr[rcx + 1088]);
+        vxorps(xmm0, xmm0, xmm0);
+        vmovaps(ptr[rsp + 240], xmm0);
+        vmovaps(ptr[rsp + 256], xmm0);
+        vmovaps(ptr[rsp + 272], xmm0);
+
+        for (int s = 0; s < 4; ++s) {
+            if (use_vnni) {
+                vmovdqu(ymm12, ptr[rbx + s * 32]);
+                vmovdqu(ymm13, ptr[rsi + s * 32]);
+                vmovdqu(ymm14, ptr[rdi + s * 32]);
+                for (int i = 0; i < 12; ++i) vxorps(Ymm(i), Ymm(i), Ymm(i));
+            } else {
+                vmovdqu(ymm12, ptr[rdx + 96]);  // mask 0x03
+                vmovdqu(ymm13, ptr[rdx + 128]); // ones16
+            }
+            for (int r = 0; r < 4; ++r) {
+                vpbroadcastq(ymm15, ptr[rcx + r8 + s * 64 + r * 8]);
+                vpsrlvq(ymm15, ymm15, ptr[rdx + 64]);
+                if (use_vnni) {
+                    vpand(ymm15, ymm15, ptr[rdx + 96]);
+                    vpdpbusd(Ymm(0 + r), ymm15, ymm12);
+                    vpdpbusd(Ymm(4 + r), ymm15, ymm13);
+                    vpdpbusd(Ymm(8 + r), ymm15, ymm14);
+                } else {
+                    vpand(ymm15, ymm15, ymm12);
+                    vpmaddubsw(ymm14, ymm15, ptr[rbx + s * 32]); vpmaddwd(Ymm(0 + r), ymm14, ymm13);
+                    vpmaddubsw(ymm14, ymm15, ptr[rsi + s * 32]); vpmaddwd(Ymm(4 + r), ymm14, ymm13);
+                    vpmaddubsw(ymm14, ymm15, ptr[rdi + s * 32]); vpmaddwd(Ymm(8 + r), ymm14, ymm13);
+                }
+            }
+            emit_reduce_4x3_half(*this, 0, r10, r12, 240, 7, false, s * 4);
+            emit_reduce_4x3_half(*this, 4, r11, r13, 256, 7, false, s * 4);
+            emit_reduce_4x3_half(*this, 8, r15, r14, 272, 7, false, s * 4);
+        }
+
+        vmovq(xmm15, ptr[rcx + r9]);
+        vcvtph2ps(xmm15, xmm15);
+        for (int t = 0; t < 3; ++t) {
+            vmovaps(xmm12, ptr[rsp + 240 + t * 16]);
+            vfmadd213ps(xmm12, xmm15, ptr[rsp + 160 + t * 16]);
+            vmovaps(ptr[rsp + 160 + t * 16], xmm12);
+        }
+
+        add(rcx, 272);
+        add(rbx, 128); add(rsi, 128); add(rdi, 128);
+        add(r12, 16);  add(r13, 16);  add(r14, 16);
+        add(r10, 16);  add(r11, 16);  add(r15, 16);
+        dec(rax);
+        jnz("kb_loop", T_NEAR);
+
+        mov(rax, ptr[rsp + 208]);
+        mov(rdx, ptr[rbp + 80]);
+        vmovaps(xmm0, ptr[rsp + 160]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        vmovaps(xmm0, ptr[rsp + 176]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        vmovaps(xmm0, ptr[rsp + 192]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        mov(ptr[rsp + 208], rax);
+
+        mov(rbx, rdi); mov(r12, r14); mov(r10, r15);
+        mov(rdx, ptr[rsp + 216]);
+        dec(rdx);
+        mov(ptr[rsp + 216], rdx);
+        jnz("triplet_loop", T_NEAR);
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 296);
+        pop(r15); pop(r14); pop(r13); pop(r12);
+        pop(rbp); pop(rdi); pop(rsi); pop(rbx);
+        ret();
+    }
+};
+
+struct GenUnpackPq2KBlk : Xbyak::CodeGenerator {
+    explicit GenUnpackPq2KBlk() : Xbyak::CodeGenerator(8192) {
+        using namespace Xbyak;
+        setDefaultEncoding(VexEncoding);
+
+        // rcx = w_panel, rdx = out_u8_h0, r8 = out_u8_h1, r9 = cnt_kb
+        test(r9, r9);
+        jz("done_all", T_NEAR);
+        mov(rax, reinterpret_cast<uintptr_t>(kPq2Consts));
+        vmovdqu(ymm4, ptr[rax + 64]); // uint64 shifts [0, 2, 4, 6]
+        vmovdqu(ymm5, ptr[rax + 96]); // mask 0x03 x 32
+
+        L("kb_loop");
+        prefetcht0(ptr[rcx + 544]);
+        for (int s = 0; s < 4; ++s) {
+            for (int l = 0; l < 4; ++l) vpbroadcastq(Ymm(l), ptr[rcx + 16 + s * 64 + l * 8]);
+            for (int l = 0; l < 4; ++l) vpsrlvq(Ymm(l), Ymm(l), ymm4);
+            for (int l = 0; l < 4; ++l) vpand(Ymm(l), Ymm(l), ymm5);
+            for (int l = 0; l < 4; ++l) vmovdqu(ptr[rdx + s * 128 + l * 32], Ymm(l));
+
+            for (int l = 0; l < 4; ++l) vpbroadcastq(Ymm(l), ptr[rcx + 48 + s * 64 + l * 8]);
+            for (int l = 0; l < 4; ++l) vpsrlvq(Ymm(l), Ymm(l), ymm4);
+            for (int l = 0; l < 4; ++l) vpand(Ymm(l), Ymm(l), ymm5);
+            for (int l = 0; l < 4; ++l) vmovdqu(ptr[r8 + s * 128 + l * 32], Ymm(l));
+        }
+        add(rcx, 272);
+        add(rdx, 512);
+        add(r8,  512);
+        dec(r9);
+        jnz("kb_loop", T_NEAR);
+
+        L("done_all");
+        vzeroupper();
+        ret();
+    }
+};
+
+struct GenGemmU8Tile4x3Gen : Xbyak::CodeGenerator {
+    explicit GenGemmU8Tile4x3Gen(bool use_vnni) : Xbyak::CodeGenerator(32768) {
+        using namespace Xbyak;
+        if (use_vnni) setDefaultEncoding(VexEncoding);
+
+        push(rbx); push(rsi); push(rdi); push(rbp);
+        push(r12); push(r13); push(r14); push(r15);
+        sub(rsp, 328);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        mov(rbp, rcx);
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, cnt_kb)]);
+        test(rax, rax); jz("done_all", T_NEAR);
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, n_triplets)]);
+        test(rax, rax); jz("done_all", T_NEAR);
+        mov(ptr[rsp + 216], rax);
+
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, out)]);
+        mov(ptr[rsp + 208], rax);
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, load_acc)]);
+        mov(ptr[rsp + 224], rax);
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, x_qs)]);
+        mov(ptr[rsp + 288], rax);
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, x_dx)]);
+        mov(ptr[rsp + 296], rax);
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, x_sum128)]);
+        mov(ptr[rsp + 304], rax);
+
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, half_idx)]);
+        test(rax, rax);
+        jz("half0");
+        mov(r9, 8); jmp("half_ready");
+        L("half0");
+        xor_(r9, r9);
+        L("half_ready");
+
+        L("triplet_loop");
+        mov(rcx, ptr[rbp + offsetof(GemmU8BatchArgs, w_panel)]);
+        mov(r8,  ptr[rbp + offsetof(GemmU8BatchArgs, w_u8)]);
+
+        mov(rax, ptr[rsp + 288]);
+        mov(rdx, ptr[rbp + offsetof(GemmU8BatchArgs, qs_tok_bytes)]);
+        mov(rbx, rax);
+        lea(rsi, ptr[rbx + rdx]);
+        lea(rdi, ptr[rsi + rdx]);
+        lea(rax, ptr[rdi + rdx]);
+        mov(ptr[rsp + 288], rax);
+
+        mov(rdx, ptr[rbp + offsetof(GemmU8BatchArgs, dx_tok_bytes)]);
+        mov(rax, ptr[rsp + 296]);
+        mov(r12, rax);
+        lea(r13, ptr[r12 + rdx]);
+        lea(r14, ptr[r13 + rdx]);
+        lea(rax, ptr[r14 + rdx]);
+        mov(ptr[rsp + 296], rax);
+
+        mov(rax, ptr[rsp + 304]);
+        mov(r10, rax);
+        lea(r11, ptr[r10 + rdx]);
+        lea(r15, ptr[r11 + rdx]);
+        lea(rax, ptr[r15 + rdx]);
+        mov(ptr[rsp + 304], rax);
+
+        mov(rax, ptr[rsp + 224]);
+        test(rax, rax);
+        jz("zero_acc");
+        mov(rax, ptr[rsp + 208]);
+        mov(rdx, ptr[rbp + offsetof(GemmU8BatchArgs, out_tok_bytes)]);
+        vmovups(xmm0, ptr[rax]);            vmovaps(ptr[rsp + 160], xmm0);
+        vmovups(xmm0, ptr[rax + rdx]);      vmovaps(ptr[rsp + 176], xmm0);
+        vmovups(xmm0, ptr[rax + rdx * 2]);  vmovaps(ptr[rsp + 192], xmm0);
+        jmp("acc_ready");
+        L("zero_acc");
+        vxorps(xmm0, xmm0, xmm0);
+        vmovaps(ptr[rsp + 160], xmm0);
+        vmovaps(ptr[rsp + 176], xmm0);
+        vmovaps(ptr[rsp + 192], xmm0);
+        L("acc_ready");
+        if (!use_vnni) {
+            mov(rdx, reinterpret_cast<uintptr_t>(kPq2Consts));
+        }
+        mov(rax, ptr[rbp + offsetof(GemmU8BatchArgs, cnt_kb)]);
+
+        L("kb_loop");
+        prefetcht0(ptr[r8 + 1024]);
+        for (int s = 0; s < 4; ++s) {
+            if (use_vnni) {
+                vmovdqu(ymm12, ptr[rbx + s * 32]);
+                vmovdqu(ymm13, ptr[rsi + s * 32]);
+                vmovdqu(ymm14, ptr[rdi + s * 32]);
+                for (int i = 0; i < 12; ++i) vxorps(Ymm(i), Ymm(i), Ymm(i));
+                for (int r = 0; r < 4; ++r) {
+                    vmovdqu(ymm15, ptr[r8 + s * 128 + r * 32]);
+                    vpdpbusd(Ymm(0 + r), ymm15, ymm12);
+                    vpdpbusd(Ymm(4 + r), ymm15, ymm13);
+                    vpdpbusd(Ymm(8 + r), ymm15, ymm14);
+                }
+            } else {
+                vmovdqu(ymm13, ptr[rdx + 128]);
+                for (int r = 0; r < 4; ++r) {
+                    vmovdqu(ymm15, ptr[r8 + s * 128 + r * 32]);
+                    vpmaddubsw(ymm14, ymm15, ptr[rbx + s * 32]); vpmaddwd(Ymm(0 + r), ymm14, ymm13);
+                    vpmaddubsw(ymm14, ymm15, ptr[rsi + s * 32]); vpmaddwd(Ymm(4 + r), ymm14, ymm13);
+                    vpmaddubsw(ymm14, ymm15, ptr[rdi + s * 32]); vpmaddwd(Ymm(8 + r), ymm14, ymm13);
+                }
+            }
+            if (s == 3) {
+                vmovq(xmm15, ptr[rcx + r9]);
+                vcvtph2ps(xmm15, xmm15);
+            }
+            const Reduce4x3Mode rmode = (s == 0) ? Reduce4x3Mode::FirstS
+                                      : (s == 3 ? Reduce4x3Mode::LastS : Reduce4x3Mode::MidS);
+            emit_reduce_4x3_half(*this, 0, r10, r12, 240, 7, false, s * 4, rmode, 160);
+            emit_reduce_4x3_half(*this, 4, r11, r13, 256, 7, false, s * 4, rmode, 176);
+            emit_reduce_4x3_half(*this, 8, r15, r14, 272, 7, false, s * 4, rmode, 192);
+        }
+
+        add(rcx, 272);
+        add(r8,  512);
+        add(rbx, 128); add(rsi, 128); add(rdi, 128);
+        add(r12, 16);  add(r13, 16);  add(r14, 16);
+        add(r10, 16);  add(r11, 16);  add(r15, 16);
+        dec(rax);
+        jnz("kb_loop", T_NEAR);
+
+        mov(rax, ptr[rsp + 208]);
+        mov(rdx, ptr[rbp + offsetof(GemmU8BatchArgs, out_tok_bytes)]);
+        vmovaps(xmm0, ptr[rsp + 160]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        vmovaps(xmm0, ptr[rsp + 176]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        vmovaps(xmm0, ptr[rsp + 192]); vmovups(ptr[rax], xmm0); add(rax, rdx);
+        mov(ptr[rsp + 208], rax);
+
+        mov(rdx, ptr[rsp + 216]);
+        dec(rdx);
+        mov(ptr[rsp + 216], rdx);
+        jnz("triplet_loop", T_NEAR);
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 328);
+        pop(r15); pop(r14); pop(r13); pop(r12);
+        pop(rbp); pop(rdi); pop(rsi); pop(rbx);
+        ret();
+    }
+};
+
+struct GenGemvPq2Panel8PairGen : Xbyak::CodeGenerator {
+    explicit GenGemvPq2Panel8PairGen(bool use_vnni) : Xbyak::CodeGenerator(24576) {
+        using namespace Xbyak;
+        if (use_vnni) setDefaultEncoding(VexEncoding);
+
+        push(rbx); push(rsi); push(rdi); push(rbp);
+        push(r12); push(r13); push(r14); push(r15);
+        sub(rsp, 216);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        mov(rbp, rcx);
+        mov(rax, ptr[rbp + offsetof(GemvPairArgs, n_kb)]);
+        test(rax, rax);
+        jz("done_all", T_NEAR);
+
+        mov(rcx, ptr[rbp + offsetof(GemvPairArgs, w_panel)]);
+        mov(r8,  ptr[rbp + offsetof(GemvPairArgs, x0_qs)]);
+        mov(r9,  ptr[rbp + offsetof(GemvPairArgs, x1_qs)]);
+        mov(r10, ptr[rbp + offsetof(GemvPairArgs, x0_dx)]);
+        mov(r11, ptr[rbp + offsetof(GemvPairArgs, x1_dx)]);
+        mov(r12, ptr[rbp + offsetof(GemvPairArgs, x0_sum128)]);
+        mov(r13, ptr[rbp + offsetof(GemvPairArgs, x1_sum128)]);
+        mov(rdx, reinterpret_cast<uintptr_t>(kPq2Consts));
+
+        vxorps(ymm14, ymm14, ymm14);
+        vxorps(ymm15, ymm15, ymm15);
+
+        L("kb_loop");
+        prefetcht0(ptr[rcx + 1088]);
+        for (int s = 0; s < 4; ++s) {
+            vmovdqu(ymm10, ptr[r8 + s * 32]);
+            vmovdqu(ymm11, ptr[r9 + s * 32]);
+            for (int half = 0; half < 2; ++half) {
+                const int h_off = 16 + half * 32 + s * 64;
+                if (use_vnni) {
+                    vmovdqu(ymm9, ptr[rdx + 64]);
+                    for (int i = 0; i < 8; ++i) vxorps(Ymm(i), Ymm(i), Ymm(i));
+                    for (int l = 0; l < 4; ++l) {
+                        vpbroadcastq(ymm8, ptr[rcx + h_off + l * 8]);
+                        vpsrlvq(ymm8, ymm8, ymm9);
+                        vpand(ymm8, ymm8, ptr[rdx + 96]);
+                        vpdpbusd(Ymm(0 + l), ymm8, ymm10);
+                        vpdpbusd(Ymm(4 + l), ymm8, ymm11);
+                    }
+                } else {
+                    for (int l = 0; l < 4; ++l) {
+                        vpbroadcastq(ymm8, ptr[rcx + h_off + l * 8]);
+                        vpsrlvq(ymm8, ymm8, ptr[rdx + 64]);
+                        vpand(ymm8, ymm8, ptr[rdx + 96]);
+                        vpmaddubsw(ymm9, ymm8, ymm10); vpmaddwd(Ymm(0 + l), ymm9, ptr[rdx + 128]);
+                        vpmaddubsw(ymm9, ymm8, ymm11); vpmaddwd(Ymm(4 + l), ymm9, ptr[rdx + 128]);
+                    }
+                }
+                emit_hreduce_4_to_xmm(*this, 0, ymm8, ymm9);
+                emit_hreduce_4_to_xmm(*this, 4, ymm8, ymm9);
+                if (half == 0) {
+                    vmovaps(ptr[rsp + 160], xmm0);
+                    vmovaps(ptr[rsp + 176], xmm4);
+                } else {
+                    vmovaps(xmm8, ptr[rsp + 160]);
+                    vinserti128(ymm0, ymm8, xmm0, 1);
+                    vmovaps(xmm9, ptr[rsp + 176]);
+                    vinserti128(ymm4, ymm9, xmm4, 1);
+
+                    vpbroadcastd(ymm8, ptr[r12 + s * 4]);
+                    vpsrad(ymm8, ymm8, 7);
+                    vpsubd(ymm0, ymm0, ymm8);
+                    vcvtdq2ps(ymm0, ymm0);
+                    vbroadcastss(ymm8, ptr[r10 + s * 4]);
+
+                    vpbroadcastd(ymm9, ptr[r13 + s * 4]);
+                    vpsrad(ymm9, ymm9, 7);
+                    vpsubd(ymm4, ymm4, ymm9);
+                    vcvtdq2ps(ymm4, ymm4);
+                    vbroadcastss(ymm9, ptr[r11 + s * 4]);
+
+                    if (s == 0) {
+                        vmulps(ymm12, ymm0, ymm8);
+                        vmulps(ymm13, ymm4, ymm9);
+                    } else {
+                        vfmadd231ps(ymm12, ymm0, ymm8);
+                        vfmadd231ps(ymm13, ymm4, ymm9);
+                    }
+                }
+            }
+        }
+        vcvtph2ps(ymm0, ptr[rcx]);
+        vfmadd231ps(ymm14, ymm12, ymm0);
+        vfmadd231ps(ymm15, ymm13, ymm0);
+
+        add(rcx, 272);
+        add(r8,  128); add(r9,  128);
+        add(r10, 16);  add(r11, 16);
+        add(r12, 16);  add(r13, 16);
+        dec(rax);
+        jnz("kb_loop", T_NEAR);
+
+        mov(r8, ptr[rbp + offsetof(GemvPairArgs, out0)]);
+        mov(r9, ptr[rbp + offsetof(GemvPairArgs, out1)]);
+        vmovups(ptr[r8], ymm14);
+        vmovups(ptr[r9], ymm15);
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 216);
+        pop(r15); pop(r14); pop(r13); pop(r12);
+        pop(rbp); pop(rdi); pop(rsi); pop(rbx);
+        ret();
+    }
+};
+
 inline float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -704,6 +1544,18 @@ void add_rmsnorm_quantize_token_q8(float* dst, const float* add_src, const float
 
 } // namespace
 
+namespace {
+
+template <typename GenFn, typename FnPtr>
+Result<void> emit_jit_fn(JitCodeArena& arena, GenFn&& gen, FnPtr& out_ptr) {
+    auto r = arena.finalize_code(gen.getCode(), gen.getSize());
+    if (!r) return r.error();
+    out_ptr = reinterpret_cast<FnPtr>(*r);
+    return {};
+}
+
+} // namespace
+
 Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTier max_tier) {
     const int cap = (std::min)(static_cast<int>(cpu.best_tier), static_cast<int>(max_tier));
     const bool use_vnni = (cap >= static_cast<int>(IsaTier::AVX_VNNI)) &&
@@ -714,35 +1566,32 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
     if (use_vnni || use_avx2) {
         tier = use_vnni ? static_cast<IsaTier>(cap) : IsaTier::AVX2_FMA_F16C;
 
-        GenGemvPanel8Gen g1(use_vnni, false);
-        auto r1 = arena.finalize_code(g1.getCode(), g1.getSize());
-        if (!r1) return r1.error();
-        gemv_panel8 = reinterpret_cast<GemvPanel8Fn>(*r1);
-
-        GenGemvPanel8Gen gm(use_vnni, true);
-        auto rm = arena.finalize_code(gm.getCode(), gm.getSize());
-        if (!rm) return rm.error();
-        gemv_panel8_multi = reinterpret_cast<GemvPanel8MultiFn>(*rm);
-
+        if (auto r = emit_jit_fn(arena, GenGemvPanel8Gen(use_vnni, false), gemv_panel8); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemvPanel8Gen(use_vnni, true),  gemv_panel8_multi); !r) return r.error();
         if (use_vnni) {
-            GenGemmPanel4x3Vnni g3;
-            auto r3 = arena.finalize_code(g3.getCode(), g3.getSize());
-            if (!r3) return r3.error();
-            gemm_panel4x3 = reinterpret_cast<GemmPanel4x3Fn>(*r3);
+            if (auto r = emit_jit_fn(arena, GenGemmPanel4x3Vnni(), gemm_panel4x3); !r) return r.error();
         } else {
             gemm_panel4x3 = nullptr;
         }
+        if (auto r = emit_jit_fn(arena, GenGemmTile4x3Gen(use_vnni), gemm_tile4x3); !r) return r.error();
 
-        GenGemmTile4x3Gen gt(use_vnni);
-        auto rt = arena.finalize_code(gt.getCode(), gt.getSize());
-        if (!rt) return rt.error();
-        gemm_tile4x3 = reinterpret_cast<GemmTile4x3Fn>(*rt);
+        if (auto r = emit_jit_fn(arena, GenGemvQ4Panel8Gen(use_vnni, false), gemv_q4_panel8); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemvQ4Panel8Gen(use_vnni, true),  gemv_q4_panel8_multi); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemmQ4Tile4x3Gen(use_vnni),      gemm_q4_tile4x3); !r) return r.error();
+
+        if (auto r = emit_jit_fn(arena, GenGemvPq2Panel8Gen(use_vnni, false), gemv_pq2_panel8); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemvPq2Panel8Gen(use_vnni, true),  gemv_pq2_panel8_multi); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemmPq2Tile4x3Gen(use_vnni),      gemm_pq2_tile4x3); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenUnpackPq2KBlk(),                   unpack_pq2_kblk); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemmU8Tile4x3Gen(use_vnni),       gemm_u8_tile4x3); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemvPq2Panel8PairGen(use_vnni),   gemv_pq2_panel8_pair); !r) return r.error();
     } else {
         tier = IsaTier::Scalar;
-        gemv_panel8 = nullptr;
-        gemv_panel8_multi = nullptr;
-        gemm_panel4x3 = nullptr;
-        gemm_tile4x3 = nullptr;
+        gemv_panel8 = nullptr; gemv_panel8_multi = nullptr;
+        gemm_panel4x3 = nullptr; gemm_tile4x3 = nullptr;
+        gemv_q4_panel8 = nullptr; gemv_q4_panel8_multi = nullptr; gemm_q4_tile4x3 = nullptr;
+        gemv_pq2_panel8 = nullptr; gemv_pq2_panel8_multi = nullptr; gemm_pq2_tile4x3 = nullptr;
+        unpack_pq2_kblk = nullptr; gemm_u8_tile4x3 = nullptr; gemv_pq2_panel8_pair = nullptr;
     }
     return {};
 }
@@ -772,74 +1621,194 @@ void prepare_q8_activations(const float* x, size_t n_tokens, size_t k, Q8ActBatc
 
 namespace {
 
-void eval_panel_range_batched(const JitKernels& jk, const uint8_t* packed_w,
+using TailLanesFn = void(*)(const uint8_t* kp_base, size_t lanes, size_t n_kb,
+                            const int8_t* x_qs, const float* x_dx, const int32_t* x_sum128,
+                            float* out);
+
+struct RowPanel8Ops {
+    size_t elem_per_kb;
+    size_t kb_bytes_8;
+    GemvPanel8Fn      gemv_panel8 = nullptr;
+    GemvPanel8MultiFn gemv_panel8_multi = nullptr;
+    GemmPanel4x3Fn    gemm_panel4x3 = nullptr;
+    GemmTile4x3Fn     gemm_tile4x3 = nullptr;
+    TailLanesFn       tail_fn = nullptr;
+    UnpackPq2KBlkFn   unpack_pq2_kblk = nullptr;
+    GemmU8Tile4x3Fn   gemm_u8_tile4x3 = nullptr;
+    GemvPairPanel8Fn  gemv_panel8_pair = nullptr;
+};
+
+inline RowPanel8Ops ops_q8_0(const JitKernels& jk) {
+    return {32, 8 * 34, jk.gemv_panel8, jk.gemv_panel8_multi, jk.gemm_panel4x3, jk.gemm_tile4x3, gemv_q8_0_tail_lanes};
+}
+inline RowPanel8Ops ops_q4_0(const JitKernels& jk) {
+    return {32, 8 * 18, jk.gemv_q4_panel8, jk.gemv_q4_panel8_multi, nullptr, jk.gemm_q4_tile4x3, gemv_q4_0_tail_lanes};
+}
+inline RowPanel8Ops ops_pq2_0(const JitKernels& jk) {
+    return {128, 8 * 34, jk.gemv_pq2_panel8, jk.gemv_pq2_panel8_multi, nullptr, jk.gemm_pq2_tile4x3,
+            gemv_pq2_0_tail_lanes, jk.unpack_pq2_kblk, jk.gemm_u8_tile4x3, jk.gemv_pq2_panel8_pair};
+}
+
+inline void eval_panel_rem_tokens(const RowPanel8Ops& ops, const uint8_t* wp,
+                                  const Q8ActBatch& act, const int8_t* fast_qs,
+                                  size_t w_n_kb, size_t cols, size_t t_start, size_t t_end,
+                                  float* out_base, size_t out_elem_stride) {
+    const size_t x_n_kb = act.n_kb;
+    size_t t = t_start;
+    if (ops.gemv_panel8_pair && (t_end - t) >= 2) {
+        GemvPairArgs pa{
+            wp,
+            fast_qs + (t + 0) * cols, act.dx.data() + (t + 0) * x_n_kb, act.xsum128.data() + (t + 0) * x_n_kb,
+            fast_qs + (t + 1) * cols, act.dx.data() + (t + 1) * x_n_kb, act.xsum128.data() + (t + 1) * x_n_kb,
+            out_base + 0 * out_elem_stride, out_base + 1 * out_elem_stride, w_n_kb
+        };
+        ops.gemv_panel8_pair(&pa);
+        t += 2;
+    }
+    for (; t < t_end; ++t) {
+        ops.gemv_panel8(wp, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                        act.xsum128.data() + t * x_n_kb,
+                        out_base + (t - t_start) * out_elem_stride, w_n_kb);
+    }
+}
+
+constexpr size_t kPq2U8KBlk = 16;
+constexpr size_t kPq2U8TBlk = 66;
+
+inline void eval_pq2_u8_pair(const RowPanel8Ops& ops, const uint8_t* w_sub,
+                             const uint8_t* u8_h0, const uint8_t* u8_h1,
+                             const Q8ActBatch& act, const int8_t* fast_qs,
+                             size_t tb, size_t kb0, size_t cnt_kb,
+                             size_t n_tri, size_t cols, float* tile_out) {
+    const size_t x_n_kb = act.n_kb;
+    GemmU8BatchArgs u0{
+        w_sub, u8_h0,
+        fast_qs + tb * cols + kb0 * 128,
+        act.dx.data() + tb * x_n_kb + kb0 * 4,
+        act.xsum128.data() + tb * x_n_kb + kb0 * 4,
+        tile_out, cnt_kb, 0, n_tri, cols, x_n_kb * sizeof(float),
+        8 * sizeof(float), (kb0 > 0) ? 1u : 0u
+    };
+    ops.gemm_u8_tile4x3(&u0);
+    GemmU8BatchArgs u1 = u0;
+    u1.w_u8 = u8_h1;
+    u1.out += 4;
+    u1.half_idx = 1;
+    ops.gemm_u8_tile4x3(&u1);
+}
+
+void ensure_pq2_perm(ComputePool& pool, const Q8ActBatch& act) {
+    if (act.pq2_valid) return;
+    const size_t total_bytes = act.n_tokens * act.k;
+    act.qs_pq2.resize(total_bytes);
+    const size_t n_blk = total_bytes / 32;
+    const __m256i shuf = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kPq2Consts + 0));
+    const __m256i perm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kPq2Consts + 32));
+    auto work = [&](uint64_t b, uint64_t e, uint32_t) {
+        const int8_t* src = act.qs.data();
+        int8_t* dst = act.qs_pq2.data();
+        for (uint64_t i = b; i < e; ++i) {
+            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 32));
+            v = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v, shuf), perm);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i * 32), v);
+        }
+    };
+    if (n_blk >= 1024 && pool.num_threads() > 1) {
+        pool.parallel_for_range(n_blk, 8, work);
+    } else {
+        work(0, n_blk, 0);
+    }
+    act.pq2_valid = true;
+}
+
+void eval_panel_range_batched(const RowPanel8Ops& ops, const uint8_t* packed_w,
                               const Q8ActBatch& act, float* out,
                               size_t cols, size_t rows,
                               uint64_t gb, uint64_t ge) {
-    const size_t n_kb = cols / 32;
-    const size_t panel_bytes = n_kb * 8 * 34;
+    const size_t w_n_kb = cols / ops.elem_per_kb;
+    const size_t x_n_kb = act.n_kb;
+    const size_t panel_bytes = w_n_kb * ops.kb_bytes_8;
     const size_t full_panels = rows / 8;
     const size_t tail_rows = rows % 8;
     const size_t M = act.n_tokens;
-    const size_t t_blk = (std::min)(size_t(24), (std::max)(size_t(3), ((36 * 1024) / cols / 3) * 3));
+    const bool use_u8_ktile = (ops.unpack_pq2_kblk != nullptr && ops.gemm_u8_tile4x3 != nullptr && M >= 6);
+    static constexpr size_t kMaxTBlk = kPq2U8TBlk;
+    const size_t t_blk = use_u8_ktile
+        ? (std::min)(kMaxTBlk, M)
+        : (std::min)(size_t(63), (std::max)(size_t(3), ((640 * 1024) / cols / 3) * 3));
     const size_t qs_stride = cols;
-    const size_t dx_stride = n_kb * sizeof(float);
+    const size_t dx_stride = x_n_kb * sizeof(float);
     const size_t out_stride = rows * sizeof(float);
-    constexpr uint64_t kPanelBlk = 16;
+    const int8_t* fast_qs = (ops.elem_per_kb == 128) ? act.qs_pq2.data() : act.qs.data();
+    alignas(32) uint8_t w_u8[kPq2U8KBlk * 1024];
+    alignas(32) float panel_out[kMaxTBlk * 8];
 
-    for (uint64_t g0 = gb; g0 < ge; g0 += kPanelBlk) {
-        const uint64_t g1 = (std::min)(ge, g0 + kPanelBlk);
+    for (uint64_t g = gb; g < ge; ++g) {
+        const uint8_t* wp = packed_w + g * panel_bytes;
+        const size_t lanes = (g < full_panels) ? 8 : tail_rows;
         for (size_t tb = 0; tb < M; tb += t_blk) {
             const size_t te = (std::min)(M, tb + t_blk);
             const size_t tn = te - tb;
             const size_t n_tri = tn / 3;
             const size_t t_rem_start = tb + n_tri * 3;
-            for (uint64_t g = g0; g < g1; ++g) {
-                const uint8_t* wp = packed_w + g * panel_bytes;
-                if (g < full_panels && jk.gemm_tile4x3 && n_tri > 0) {
-                    GemmBatchArgs args0{
-                        wp,
-                        act.qs.data() + tb * cols,
-                        act.dx.data() + tb * n_kb,
-                        act.xsum128.data() + tb * n_kb,
-                        out + tb * rows + g * 8,
-                        n_kb, 0, n_tri, qs_stride, dx_stride, out_stride
-                    };
-                    jk.gemm_tile4x3(&args0);
-                    GemmBatchArgs args1 = args0;
-                    args1.out += 4;
-                    args1.half_idx = 1;
-                    jk.gemm_tile4x3(&args1);
-                    for (size_t t = t_rem_start; t < te; ++t) {
-                        jk.gemv_panel8(wp, act.qs.data() + t * cols, act.dx.data() + t * n_kb,
-                                       act.xsum128.data() + t * n_kb, out + t * rows + g * 8, n_kb);
-                    }
-                } else if (g < full_panels && jk.gemm_panel4x3) {
-                    size_t t = tb;
-                    for (; t + 3 <= te; t += 3) {
-                        const int8_t*  q3[3]{act.qs.data() + (t + 0) * cols, act.qs.data() + (t + 1) * cols, act.qs.data() + (t + 2) * cols};
-                        const float*   d3[3]{act.dx.data() + (t + 0) * n_kb, act.dx.data() + (t + 1) * n_kb, act.dx.data() + (t + 2) * n_kb};
-                        const int32_t* s3[3]{act.xsum128.data() + (t + 0) * n_kb, act.xsum128.data() + (t + 1) * n_kb, act.xsum128.data() + (t + 2) * n_kb};
-                        float* o0_3[3]{out + (t + 0) * rows + g * 8, out + (t + 1) * rows + g * 8, out + (t + 2) * rows + g * 8};
-                        float* o4_3[3]{o0_3[0] + 4, o0_3[1] + 4, o0_3[2] + 4};
-                        jk.gemm_panel4x3(wp, q3, d3, s3, o0_3, n_kb, 0);
-                        jk.gemm_panel4x3(wp, q3, d3, s3, o4_3, n_kb, 1);
-                    }
-                    for (; t < te; ++t) {
-                        jk.gemv_panel8(wp, act.qs.data() + t * cols, act.dx.data() + t * n_kb,
-                                       act.xsum128.data() + t * n_kb, out + t * rows + g * 8, n_kb);
-                    }
-                } else {
-                    const size_t lanes = (g < full_panels) ? 8 : tail_rows;
-                    for (size_t t = tb; t < te; ++t) {
-                        if (g < full_panels && jk.gemv_panel8) {
-                            jk.gemv_panel8(wp, act.qs.data() + t * cols, act.dx.data() + t * n_kb,
-                                           act.xsum128.data() + t * n_kb, out + t * rows + g * 8, n_kb);
-                        } else {
-                            gemv_q8_0_tail_lanes(wp, lanes, n_kb, act.qs.data() + t * cols,
-                                                 act.dx.data() + t * n_kb, act.xsum128.data() + t * n_kb,
-                                                 out + t * rows + g * 8);
-                        }
+            if (g < full_panels && use_u8_ktile && n_tri >= 2) {
+                for (size_t kb0 = 0; kb0 < w_n_kb; kb0 += kPq2U8KBlk) {
+                    const size_t cnt_kb = (std::min)(kPq2U8KBlk, w_n_kb - kb0);
+                    uint8_t* u8_h0 = w_u8;
+                    uint8_t* u8_h1 = w_u8 + cnt_kb * 512;
+                    const uint8_t* w_sub = wp + kb0 * ops.kb_bytes_8;
+                    ops.unpack_pq2_kblk(w_sub, u8_h0, u8_h1, cnt_kb);
+                    eval_pq2_u8_pair(ops, w_sub, u8_h0, u8_h1, act, fast_qs, tb, kb0, cnt_kb, n_tri, cols, panel_out);
+                }
+                for (size_t ti = 0; ti < n_tri * 3; ++ti) {
+                    _mm256_storeu_ps(out + (tb + ti) * rows + g * 8, _mm256_load_ps(panel_out + ti * 8));
+                }
+                for (size_t t = t_rem_start; t < te; ++t) {
+                    ops.gemv_panel8(wp, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                    act.xsum128.data() + t * x_n_kb, out + t * rows + g * 8, w_n_kb);
+                }
+            } else if (g < full_panels && ops.gemm_tile4x3 && n_tri > 0) {
+                GemmBatchArgs args0{
+                    wp,
+                    fast_qs + tb * cols,
+                    act.dx.data() + tb * x_n_kb,
+                    act.xsum128.data() + tb * x_n_kb,
+                    out + tb * rows + g * 8,
+                    w_n_kb, 0, n_tri, qs_stride, dx_stride, out_stride
+                };
+                ops.gemm_tile4x3(&args0);
+                GemmBatchArgs args1 = args0;
+                args1.out += 4;
+                args1.half_idx = 1;
+                ops.gemm_tile4x3(&args1);
+                for (size_t t = t_rem_start; t < te; ++t) {
+                    ops.gemv_panel8(wp, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                    act.xsum128.data() + t * x_n_kb, out + t * rows + g * 8, w_n_kb);
+                }
+            } else if (g < full_panels && ops.gemm_panel4x3) {
+                size_t t = tb;
+                for (; t + 3 <= te; t += 3) {
+                    const int8_t*  q3[3]{act.qs.data() + (t + 0) * cols, act.qs.data() + (t + 1) * cols, act.qs.data() + (t + 2) * cols};
+                    const float*   d3[3]{act.dx.data() + (t + 0) * x_n_kb, act.dx.data() + (t + 1) * x_n_kb, act.dx.data() + (t + 2) * x_n_kb};
+                    const int32_t* s3[3]{act.xsum128.data() + (t + 0) * x_n_kb, act.xsum128.data() + (t + 1) * x_n_kb, act.xsum128.data() + (t + 2) * x_n_kb};
+                    float* o0_3[3]{out + (t + 0) * rows + g * 8, out + (t + 1) * rows + g * 8, out + (t + 2) * rows + g * 8};
+                    float* o4_3[3]{o0_3[0] + 4, o0_3[1] + 4, o0_3[2] + 4};
+                    ops.gemm_panel4x3(wp, q3, d3, s3, o0_3, w_n_kb, 0);
+                    ops.gemm_panel4x3(wp, q3, d3, s3, o4_3, w_n_kb, 1);
+                }
+                for (; t < te; ++t) {
+                    ops.gemv_panel8(wp, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                    act.xsum128.data() + t * x_n_kb, out + t * rows + g * 8, w_n_kb);
+                }
+            } else {
+                for (size_t t = tb; t < te; ++t) {
+                    if (g < full_panels && ops.gemv_panel8) {
+                        ops.gemv_panel8(wp, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                        act.xsum128.data() + t * x_n_kb, out + t * rows + g * 8, w_n_kb);
+                    } else {
+                        ops.tail_fn(wp, lanes, w_n_kb, act.qs.data() + t * cols,
+                                    act.dx.data() + t * x_n_kb, act.xsum128.data() + t * x_n_kb,
+                                    out + t * rows + g * 8);
                     }
                 }
             }
@@ -847,40 +1816,48 @@ void eval_panel_range_batched(const JitKernels& jk, const uint8_t* packed_w,
     }
 }
 
-} // namespace
+void eval_panel_range_m1(const RowPanel8Ops& ops, const uint8_t* packed_w,
+                         const Q8ActBatch& act, float* out,
+                         size_t cols, size_t rows, uint64_t gb, uint64_t ge) {
+    const size_t w_n_kb = cols / ops.elem_per_kb;
+    const size_t panel_bytes = w_n_kb * ops.kb_bytes_8;
+    const size_t full_panels = rows / 8;
+    const size_t tail_rows = rows % 8;
+    const int8_t*  fast_qs = (ops.elem_per_kb == 128) ? act.qs_pq2.data() : act.qs.data();
+    const float*   x_dx = act.dx.data();
+    const int32_t* x_s  = act.xsum128.data();
+    const uint64_t full_end = (std::min)(ge, static_cast<uint64_t>(full_panels));
+    if (gb < full_end && ops.gemv_panel8_multi) {
+        ops.gemv_panel8_multi(packed_w + gb * panel_bytes, fast_qs, x_dx, x_s,
+                              out + gb * 8, w_n_kb, static_cast<size_t>(full_end - gb));
+    } else if (gb < full_end && ops.gemv_panel8) {
+        for (uint64_t g = gb; g < full_end; ++g) {
+            ops.gemv_panel8(packed_w + g * panel_bytes, fast_qs, x_dx, x_s, out + g * 8, w_n_kb);
+        }
+    } else {
+        for (uint64_t g = gb; g < full_end; ++g) {
+            ops.tail_fn(packed_w + g * panel_bytes, 8, w_n_kb, act.qs.data(), x_dx, x_s, out + g * 8);
+        }
+    }
+    if (full_end < ge) {
+        ops.tail_fn(packed_w + full_end * panel_bytes, tail_rows, w_n_kb,
+                    act.qs.data(), x_dx, x_s, out + full_end * 8);
+    }
+}
 
-void matmul_q8_0_packed(const JitKernels& jk, ComputePool& pool,
-                        const uint8_t* packed_w, const Q8ActBatch& act,
-                        float* out, size_t cols, size_t rows) {
-    const size_t n_kb = cols / 32;
-    const size_t panel_bytes = n_kb * 8 * 34;
+void dispatch_rowpanel8_matmul(const RowPanel8Ops& ops, ComputePool& pool,
+                              const uint8_t* packed_w, const Q8ActBatch& act,
+                              float* out, size_t cols, size_t rows) {
     const size_t full_panels = rows / 8;
     const size_t tail_rows = rows % 8;
     const size_t total_groups = full_panels + (tail_rows > 0 ? 1 : 0);
     const size_t M = act.n_tokens;
+    if (M == 0 || total_groups == 0) return;
+    if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
 
     if (M == 1) {
         auto gemv_work = [&](uint64_t gb, uint64_t ge, uint32_t) {
-            const int8_t*  x_qs = act.qs.data();
-            const float*   x_dx = act.dx.data();
-            const int32_t* x_s  = act.xsum128.data();
-            const uint64_t full_end = (std::min)(ge, static_cast<uint64_t>(full_panels));
-            if (gb < full_end && jk.gemv_panel8_multi) {
-                jk.gemv_panel8_multi(packed_w + gb * panel_bytes, x_qs, x_dx, x_s,
-                                     out + gb * 8, n_kb, static_cast<size_t>(full_end - gb));
-            } else if (gb < full_end && jk.gemv_panel8) {
-                for (uint64_t g = gb; g < full_end; ++g) {
-                    jk.gemv_panel8(packed_w + g * panel_bytes, x_qs, x_dx, x_s, out + g * 8, n_kb);
-                }
-            } else {
-                for (uint64_t g = gb; g < full_end; ++g) {
-                    gemv_q8_0_tail_lanes(packed_w + g * panel_bytes, 8, n_kb, x_qs, x_dx, x_s, out + g * 8);
-                }
-            }
-            if (full_end < ge) {
-                gemv_q8_0_tail_lanes(packed_w + full_end * panel_bytes, tail_rows, n_kb,
-                                     x_qs, x_dx, x_s, out + full_end * 8);
-            }
+            eval_panel_range_m1(ops, packed_w, act, out, cols, rows, gb, ge);
         };
         if (total_groups >= 256) {
             const uint64_t p_ch = (total_groups >= 4096) ? 32 : 16;
@@ -895,23 +1872,24 @@ void matmul_q8_0_packed(const JitKernels& jk, ComputePool& pool,
 
     if (M >= 16) {
         pool.parallel_for_dynamic(total_groups, 8, [&](uint64_t gb, uint64_t ge, uint32_t) {
-            eval_panel_range_batched(jk, packed_w, act, out, cols, rows, gb, ge);
-        }, true);
+            eval_panel_range_batched(ops, packed_w, act, out, cols, rows, gb, ge);
+        }, true, 2, 48);
     } else {
         pool.parallel_for_range(total_groups, 1, [&](uint64_t gb, uint64_t ge, uint32_t) {
-            eval_panel_range_batched(jk, packed_w, act, out, cols, rows, gb, ge);
+            eval_panel_range_batched(ops, packed_w, act, out, cols, rows, gb, ge);
         });
     }
 }
 
-void matmul_q8_0_multi_packed(const JitKernels& jk, ComputePool& pool,
-                              const Q8MatmulTarget* targets, size_t n_targets,
-                              const Q8ActBatch& act, size_t cols) {
+void dispatch_rowpanel8_multi(const RowPanel8Ops& ops, ComputePool& pool,
+                             const Q8MatmulTarget* targets, size_t n_targets,
+                             const Q8ActBatch& act, size_t cols) {
     if (n_targets == 0 || act.n_tokens == 0) return;
     if (n_targets == 1) {
-        matmul_q8_0_packed(jk, pool, targets[0].packed_w, act, targets[0].out, cols, targets[0].rows);
+        dispatch_rowpanel8_matmul(ops, pool, targets[0].packed_w, act, targets[0].out, cols, targets[0].rows);
         return;
     }
+    if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
     uint64_t prefix[16]{};
     uint64_t total_groups = 0;
     for (size_t i = 0; i < n_targets && i < 16; ++i) {
@@ -927,42 +1905,229 @@ void matmul_q8_0_multi_packed(const JitKernels& jk, ComputePool& pool,
             const uint64_t cb = (std::max)(gb, lo);
             const uint64_t ce = (std::min)(ge, hi);
             if (cb < ce) {
-                if (act.n_tokens == 1 && (jk.gemv_panel8_multi || jk.gemv_panel8)) {
-                    const size_t n_kb = cols / 32;
-                    const size_t panel_bytes = n_kb * 8 * 34;
-                    const size_t full = targets[i].rows / 8;
-                    const uint64_t sb = cb - lo;
-                    const uint64_t se = ce - lo;
-                    const uint64_t full_end = (std::min)(se, static_cast<uint64_t>(full));
-                    if (sb < full_end && jk.gemv_panel8_multi) {
-                        jk.gemv_panel8_multi(targets[i].packed_w + sb * panel_bytes,
-                                             act.qs.data(), act.dx.data(), act.xsum128.data(),
-                                             targets[i].out + sb * 8, n_kb, static_cast<size_t>(full_end - sb));
-                    } else {
-                        for (uint64_t g = sb; g < full_end; ++g) {
-                            jk.gemv_panel8(targets[i].packed_w + g * panel_bytes, act.qs.data(), act.dx.data(),
-                                           act.xsum128.data(), targets[i].out + g * 8, n_kb);
-                        }
-                    }
-                    if (full_end < se) {
-                        gemv_q8_0_tail_lanes(targets[i].packed_w + full_end * panel_bytes, targets[i].rows % 8,
-                                             n_kb, act.qs.data(), act.dx.data(), act.xsum128.data(),
-                                             targets[i].out + full_end * 8);
-                    }
+                if (act.n_tokens == 1 && (ops.gemv_panel8_multi || ops.gemv_panel8)) {
+                    eval_panel_range_m1(ops, targets[i].packed_w, act, targets[i].out, cols, targets[i].rows, cb - lo, ce - lo);
                 } else {
-                    eval_panel_range_batched(jk, targets[i].packed_w, act, targets[i].out, cols, targets[i].rows, cb - lo, ce - lo);
+                    eval_panel_range_batched(ops, targets[i].packed_w, act, targets[i].out, cols, targets[i].rows, cb - lo, ce - lo);
                 }
             }
         }
     };
 
     if (act.n_tokens >= 16) {
-        pool.parallel_for_dynamic(total_groups, 8, dispatch, true);
+        pool.parallel_for_dynamic(total_groups, 8, dispatch, true, 2, 48);
     } else if (act.n_tokens == 1 && total_groups >= 64) {
         pool.parallel_for_dynamic(total_groups, 16, dispatch, true, 4, 32);
     } else {
         pool.parallel_for_range(total_groups, 1, dispatch);
     }
+}
+
+void dispatch_ffn_swiglu(const RowPanel8Ops& ops, ComputePool& pool,
+                         const uint8_t* packed_gate, const uint8_t* packed_up,
+                         const Q8ActBatch& act, float* out, size_t cols, size_t rows) {
+    const size_t w_n_kb = cols / ops.elem_per_kb;
+    const size_t x_n_kb = act.n_kb;
+    const size_t panel_bytes = w_n_kb * ops.kb_bytes_8;
+    const size_t full_panels = rows / 8;
+    const size_t tail_rows = rows % 8;
+    const size_t total_groups = full_panels + (tail_rows > 0 ? 1 : 0);
+    const size_t M = act.n_tokens;
+    if (M == 0 || total_groups == 0) return;
+    if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
+    const int8_t* fast_qs = (ops.elem_per_kb == 128) ? act.qs_pq2.data() : act.qs.data();
+
+    if (M == 1) {
+        const __m256 v_zero = _mm256_setzero_ps();
+        const __m256 v_one  = _mm256_set1_ps(1.0f);
+        auto work = [&](uint64_t gb, uint64_t ge, uint32_t) {
+            const float*   x_dx = act.dx.data();
+            const int32_t* x_s  = act.xsum128.data();
+            const uint64_t full_end = (std::min)(ge, static_cast<uint64_t>(full_panels));
+            constexpr uint64_t kStrip = 16;
+            alignas(32) float gbuf[kStrip * 8]{};
+            alignas(32) float ubuf[kStrip * 8]{};
+            for (uint64_t g0 = gb; g0 < full_end; g0 += kStrip) {
+                const uint64_t cnt = (std::min)(full_end - g0, kStrip);
+                if (ops.gemv_panel8_multi) {
+                    ops.gemv_panel8_multi(packed_gate + g0 * panel_bytes, fast_qs, x_dx, x_s,
+                                          gbuf, w_n_kb, static_cast<size_t>(cnt));
+                    ops.gemv_panel8_multi(packed_up   + g0 * panel_bytes, fast_qs, x_dx, x_s,
+                                          ubuf, w_n_kb, static_cast<size_t>(cnt));
+                } else if (ops.gemv_panel8) {
+                    for (uint64_t i = 0; i < cnt; ++i) {
+                        ops.gemv_panel8(packed_gate + (g0 + i) * panel_bytes, fast_qs, x_dx, x_s, gbuf + i * 8, w_n_kb);
+                        ops.gemv_panel8(packed_up   + (g0 + i) * panel_bytes, fast_qs, x_dx, x_s, ubuf + i * 8, w_n_kb);
+                    }
+                } else {
+                    for (uint64_t i = 0; i < cnt; ++i) {
+                        ops.tail_fn(packed_gate + (g0 + i) * panel_bytes, 8, w_n_kb, act.qs.data(), x_dx, x_s, gbuf + i * 8);
+                        ops.tail_fn(packed_up   + (g0 + i) * panel_bytes, 8, w_n_kb, act.qs.data(), x_dx, x_s, ubuf + i * 8);
+                    }
+                }
+                for (uint64_t i = 0; i < cnt; ++i) {
+                    __m256 vg = _mm256_load_ps(gbuf + i * 8);
+                    __m256 vu = _mm256_load_ps(ubuf + i * 8);
+                    __m256 denom = _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vg)));
+                    _mm256_storeu_ps(out + (g0 + i) * 8, _mm256_mul_ps(_mm256_div_ps(vg, denom), vu));
+                }
+            }
+            if (full_end < ge) {
+                ops.tail_fn(packed_gate + full_end * panel_bytes, tail_rows, w_n_kb, act.qs.data(), x_dx, x_s, gbuf);
+                ops.tail_fn(packed_up   + full_end * panel_bytes, tail_rows, w_n_kb, act.qs.data(), x_dx, x_s, ubuf);
+                for (size_t i = 0; i < tail_rows; ++i) {
+                    float gv = gbuf[i];
+                    out[full_end * 8 + i] = (gv / (1.0f + std::exp(-gv))) * ubuf[i];
+                }
+            }
+        };
+        if (total_groups >= 256) {
+            pool.parallel_for_dynamic(total_groups, 16, work, true, 4, 32);
+        } else {
+            pool.parallel_for_range(total_groups, 1, work);
+        }
+        return;
+    }
+
+    const bool use_u8_ktile = (ops.unpack_pq2_kblk != nullptr && ops.gemm_u8_tile4x3 != nullptr && M >= 6);
+    static constexpr size_t kMaxTBlk = kPq2U8TBlk;
+    const size_t t_blk = use_u8_ktile
+        ? (std::min)(kMaxTBlk, M)
+        : (std::min)(size_t(63), (std::max)(size_t(3), ((640 * 1024) / cols / 3) * 3));
+    const size_t qs_stride = cols;
+    const size_t dx_stride = x_n_kb * sizeof(float);
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_one  = _mm256_set1_ps(1.0f);
+    auto ffn_dispatch = [&](uint64_t gb, uint64_t ge, uint32_t) {
+        alignas(32) uint8_t w_u8[kPq2U8KBlk * 1024];
+        alignas(32) float g_tile[kMaxTBlk * 8]{};
+        alignas(32) float u_tile[kMaxTBlk * 8]{};
+        for (uint64_t g = gb; g < ge; ++g) {
+            const uint8_t* wgp = packed_gate + g * panel_bytes;
+            const uint8_t* wup = packed_up   + g * panel_bytes;
+            const size_t lanes = (g < full_panels) ? 8 : tail_rows;
+            for (size_t tb = 0; tb < M; tb += t_blk) {
+                const size_t te = (std::min)(M, tb + t_blk);
+                const size_t tn = te - tb;
+                const size_t n_tri = tn / 3;
+                const size_t t_rem_start = n_tri * 3;
+                if (g < full_panels && use_u8_ktile && n_tri >= 2) {
+                    for (size_t kb0 = 0; kb0 < w_n_kb; kb0 += kPq2U8KBlk) {
+                        const size_t cnt_kb = (std::min)(kPq2U8KBlk, w_n_kb - kb0);
+                        uint8_t* u8_h0 = w_u8;
+                        uint8_t* u8_h1 = w_u8 + cnt_kb * 512;
+
+                        const uint8_t* wg_sub = wgp + kb0 * ops.kb_bytes_8;
+                        ops.unpack_pq2_kblk(wg_sub, u8_h0, u8_h1, cnt_kb);
+                        eval_pq2_u8_pair(ops, wg_sub, u8_h0, u8_h1, act, fast_qs, tb, kb0, cnt_kb, n_tri, cols, g_tile);
+
+                        const uint8_t* wu_sub = wup + kb0 * ops.kb_bytes_8;
+                        ops.unpack_pq2_kblk(wu_sub, u8_h0, u8_h1, cnt_kb);
+                        eval_pq2_u8_pair(ops, wu_sub, u8_h0, u8_h1, act, fast_qs, tb, kb0, cnt_kb, n_tri, cols, u_tile);
+                    }
+                    for (size_t ti = t_rem_start; ti < tn; ++ti) {
+                        const size_t t = tb + ti;
+                        ops.gemv_panel8(wgp, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                        act.xsum128.data() + t * x_n_kb, g_tile + ti * 8, w_n_kb);
+                        ops.gemv_panel8(wup, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                        act.xsum128.data() + t * x_n_kb, u_tile + ti * 8, w_n_kb);
+                    }
+                    for (size_t i = 0; i < tn; ++i) {
+                        __m256 vg = _mm256_load_ps(g_tile + i * 8);
+                        __m256 vu = _mm256_load_ps(u_tile + i * 8);
+                        __m256 denom = _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vg)));
+                        _mm256_storeu_ps(out + (tb + i) * rows + g * 8, _mm256_mul_ps(_mm256_div_ps(vg, denom), vu));
+                    }
+                } else if (g < full_panels && ops.gemm_tile4x3) {
+                    if (n_tri > 0) {
+                        GemmBatchArgs ga0{wgp, fast_qs + tb * cols, act.dx.data() + tb * x_n_kb,
+                                          act.xsum128.data() + tb * x_n_kb, g_tile,
+                                          w_n_kb, 0, n_tri, qs_stride, dx_stride, 8 * sizeof(float)};
+                        ops.gemm_tile4x3(&ga0);
+                        GemmBatchArgs ga1 = ga0; ga1.out += 4; ga1.half_idx = 1; ops.gemm_tile4x3(&ga1);
+
+                        GemmBatchArgs ua0 = ga0; ua0.w_panel = wup; ua0.out = u_tile; ops.gemm_tile4x3(&ua0);
+                        GemmBatchArgs ua1 = ua0; ua1.out += 4; ua1.half_idx = 1; ops.gemm_tile4x3(&ua1);
+                    }
+                    for (size_t ti = t_rem_start; ti < tn; ++ti) {
+                        const size_t t = tb + ti;
+                        ops.gemv_panel8(wgp, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                        act.xsum128.data() + t * x_n_kb, g_tile + ti * 8, w_n_kb);
+                        ops.gemv_panel8(wup, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                        act.xsum128.data() + t * x_n_kb, u_tile + ti * 8, w_n_kb);
+                    }
+                    for (size_t i = 0; i < tn; ++i) {
+                        __m256 vg = _mm256_load_ps(g_tile + i * 8);
+                        __m256 vu = _mm256_load_ps(u_tile + i * 8);
+                        __m256 denom = _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vg)));
+                        _mm256_storeu_ps(out + (tb + i) * rows + g * 8, _mm256_mul_ps(_mm256_div_ps(vg, denom), vu));
+                    }
+                } else {
+                    for (size_t i = 0; i < tn; ++i) {
+                        const size_t t = tb + i;
+                        if (g < full_panels && ops.gemv_panel8) {
+                            ops.gemv_panel8(wgp, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                            act.xsum128.data() + t * x_n_kb, g_tile + i * 8, w_n_kb);
+                            ops.gemv_panel8(wup, fast_qs + t * cols, act.dx.data() + t * x_n_kb,
+                                            act.xsum128.data() + t * x_n_kb, u_tile + i * 8, w_n_kb);
+                        } else {
+                            ops.tail_fn(wgp, lanes, w_n_kb, act.qs.data() + t * cols,
+                                        act.dx.data() + t * x_n_kb, act.xsum128.data() + t * x_n_kb, g_tile + i * 8);
+                            ops.tail_fn(wup, lanes, w_n_kb, act.qs.data() + t * cols,
+                                        act.dx.data() + t * x_n_kb, act.xsum128.data() + t * x_n_kb, u_tile + i * 8);
+                        }
+                        for (size_t l = 0; l < lanes; ++l) {
+                            float gv = g_tile[i * 8 + l];
+                            out[t * rows + g * 8 + l] = (gv / (1.0f + std::exp(-gv))) * u_tile[i * 8 + l];
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if (M >= 16) {
+        pool.parallel_for_dynamic(total_groups, 4, ffn_dispatch, true, 2, 48);
+    } else {
+        pool.parallel_for_range(total_groups, 1, ffn_dispatch);
+    }
+}
+
+} // namespace
+
+void matmul_q8_0_packed(const JitKernels& jk, ComputePool& pool,
+                        const uint8_t* packed_w, const Q8ActBatch& act,
+                        float* out, size_t cols, size_t rows) {
+    dispatch_rowpanel8_matmul(ops_q8_0(jk), pool, packed_w, act, out, cols, rows);
+}
+
+void matmul_q8_0_multi_packed(const JitKernels& jk, ComputePool& pool,
+                              const Q8MatmulTarget* targets, size_t n_targets,
+                              const Q8ActBatch& act, size_t cols) {
+    dispatch_rowpanel8_multi(ops_q8_0(jk), pool, targets, n_targets, act, cols);
+}
+
+void matmul_q4_0_packed(const JitKernels& jk, ComputePool& pool,
+                        const uint8_t* packed_w, const Q8ActBatch& act,
+                        float* out, size_t cols, size_t rows) {
+    dispatch_rowpanel8_matmul(ops_q4_0(jk), pool, packed_w, act, out, cols, rows);
+}
+
+void matmul_q4_0_multi_packed(const JitKernels& jk, ComputePool& pool,
+                              const Q8MatmulTarget* targets, size_t n_targets,
+                              const Q8ActBatch& act, size_t cols) {
+    dispatch_rowpanel8_multi(ops_q4_0(jk), pool, targets, n_targets, act, cols);
+}
+
+void matmul_pq2_0_packed(const JitKernels& jk, ComputePool& pool,
+                         const uint8_t* packed_w, const Q8ActBatch& act,
+                         float* out, size_t cols, size_t rows) {
+    dispatch_rowpanel8_matmul(ops_pq2_0(jk), pool, packed_w, act, out, cols, rows);
+}
+
+void matmul_pq2_0_multi_packed(const JitKernels& jk, ComputePool& pool,
+                               const Q8MatmulTarget* targets, size_t n_targets,
+                               const Q8ActBatch& act, size_t cols) {
+    dispatch_rowpanel8_multi(ops_pq2_0(jk), pool, targets, n_targets, act, cols);
 }
 
 void rmsnorm_quantize_q8_f32_avx2(ComputePool& pool, const float* x, const float* w, Q8ActBatch& out,
@@ -1077,120 +2242,19 @@ void ffn_swiglu_q8_0_packed(const JitKernels& jk, ComputePool& pool,
                             const uint8_t* packed_gate, const uint8_t* packed_up,
                             const Q8ActBatch& act, float* out, size_t cols, size_t rows,
                             float* /*scratch_gate_up*/) {
-    const size_t n_kb = cols / 32;
-    const size_t panel_bytes = n_kb * 8 * 34;
-    const size_t full_panels = rows / 8;
-    const size_t tail_rows = rows % 8;
-    const size_t total_groups = full_panels + (tail_rows > 0 ? 1 : 0);
-    const size_t M = act.n_tokens;
+    dispatch_ffn_swiglu(ops_q8_0(jk), pool, packed_gate, packed_up, act, out, cols, rows);
+}
 
-    if (M == 1) {
-        const __m256 v_zero = _mm256_setzero_ps();
-        const __m256 v_one  = _mm256_set1_ps(1.0f);
-        pool.parallel_for_range(total_groups, 1, [&](uint64_t gb, uint64_t ge, uint32_t) {
-            const int8_t*  x_qs = act.qs.data();
-            const float*   x_dx = act.dx.data();
-            const int32_t* x_s  = act.xsum128.data();
-            alignas(32) float gbuf[8]{};
-            alignas(32) float ubuf[8]{};
-            for (uint64_t g = gb; g < ge; ++g) {
-                const uint8_t* wgp = packed_gate + g * panel_bytes;
-                const uint8_t* wup = packed_up   + g * panel_bytes;
-                if (g < full_panels && jk.gemv_panel8) {
-                    jk.gemv_panel8(wgp, x_qs, x_dx, x_s, gbuf, n_kb);
-                    jk.gemv_panel8(wup, x_qs, x_dx, x_s, ubuf, n_kb);
-                    __m256 vg = _mm256_load_ps(gbuf);
-                    __m256 vu = _mm256_load_ps(ubuf);
-                    __m256 denom = _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vg)));
-                    __m256 silu = _mm256_div_ps(vg, denom);
-                    _mm256_storeu_ps(out + g * 8, _mm256_mul_ps(silu, vu));
-                } else {
-                    const size_t lanes = (g < full_panels) ? 8 : tail_rows;
-                    gemv_q8_0_tail_lanes(wgp, lanes, n_kb, x_qs, x_dx, x_s, gbuf);
-                    gemv_q8_0_tail_lanes(wup, lanes, n_kb, x_qs, x_dx, x_s, ubuf);
-                    for (size_t i = 0; i < lanes; ++i) {
-                        float gv = gbuf[i];
-                        out[g * 8 + i] = (gv / (1.0f + std::exp(-gv))) * ubuf[i];
-                    }
-                }
-            }
-        });
-        return;
-    }
+void ffn_swiglu_q4_0_packed(const JitKernels& jk, ComputePool& pool,
+                            const uint8_t* packed_gate, const uint8_t* packed_up,
+                            const Q8ActBatch& act, float* out, size_t cols, size_t rows) {
+    dispatch_ffn_swiglu(ops_q4_0(jk), pool, packed_gate, packed_up, act, out, cols, rows);
+}
 
-    const size_t t_blk = (std::min)(size_t(24), (std::max)(size_t(3), ((36 * 1024) / cols / 3) * 3));
-    const size_t qs_stride = cols;
-    const size_t dx_stride = n_kb * sizeof(float);
-    constexpr uint64_t kPanelBlk = 8;
-    const __m256 v_zero = _mm256_setzero_ps();
-    const __m256 v_one  = _mm256_set1_ps(1.0f);
-    auto ffn_dispatch = [&](uint64_t gb, uint64_t ge, uint32_t) {
-        alignas(32) float g_tile[24 * 8]{};
-        alignas(32) float u_tile[24 * 8]{};
-        for (uint64_t g0 = gb; g0 < ge; g0 += kPanelBlk) {
-            const uint64_t g1 = (std::min)(ge, g0 + kPanelBlk);
-            for (size_t tb = 0; tb < M; tb += t_blk) {
-                const size_t te = (std::min)(M, tb + t_blk);
-                const size_t tn = te - tb;
-                const size_t n_tri = tn / 3;
-                const size_t t_rem_start = n_tri * 3;
-                for (uint64_t g = g0; g < g1; ++g) {
-                    const uint8_t* wgp = packed_gate + g * panel_bytes;
-                    const uint8_t* wup = packed_up   + g * panel_bytes;
-                    if (g < full_panels && jk.gemm_tile4x3) {
-                        if (n_tri > 0) {
-                            GemmBatchArgs ga0{wgp, act.qs.data() + tb * cols, act.dx.data() + tb * n_kb,
-                                              act.xsum128.data() + tb * n_kb, g_tile,
-                                              n_kb, 0, n_tri, qs_stride, dx_stride, 8 * sizeof(float)};
-                            jk.gemm_tile4x3(&ga0);
-                            GemmBatchArgs ga1 = ga0; ga1.out += 4; ga1.half_idx = 1; jk.gemm_tile4x3(&ga1);
-
-                            GemmBatchArgs ua0 = ga0; ua0.w_panel = wup; ua0.out = u_tile; jk.gemm_tile4x3(&ua0);
-                            GemmBatchArgs ua1 = ua0; ua1.out += 4; ua1.half_idx = 1; jk.gemm_tile4x3(&ua1);
-                        }
-                        for (size_t ti = t_rem_start; ti < tn; ++ti) {
-                            const size_t t = tb + ti;
-                            jk.gemv_panel8(wgp, act.qs.data() + t * cols, act.dx.data() + t * n_kb,
-                                           act.xsum128.data() + t * n_kb, g_tile + ti * 8, n_kb);
-                            jk.gemv_panel8(wup, act.qs.data() + t * cols, act.dx.data() + t * n_kb,
-                                           act.xsum128.data() + t * n_kb, u_tile + ti * 8, n_kb);
-                        }
-                        for (size_t i = 0; i < tn; ++i) {
-                            __m256 vg = _mm256_load_ps(g_tile + i * 8);
-                            __m256 vu = _mm256_load_ps(u_tile + i * 8);
-                            __m256 denom = _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vg)));
-                            _mm256_storeu_ps(out + (tb + i) * rows + g * 8, _mm256_mul_ps(_mm256_div_ps(vg, denom), vu));
-                        }
-                    } else {
-                        const size_t lanes = (g < full_panels) ? 8 : tail_rows;
-                        for (size_t i = 0; i < tn; ++i) {
-                            const size_t t = tb + i;
-                            if (g < full_panels && jk.gemv_panel8) {
-                                jk.gemv_panel8(wgp, act.qs.data() + t * cols, act.dx.data() + t * n_kb,
-                                               act.xsum128.data() + t * n_kb, g_tile + i * 8, n_kb);
-                                jk.gemv_panel8(wup, act.qs.data() + t * cols, act.dx.data() + t * n_kb,
-                                               act.xsum128.data() + t * n_kb, u_tile + i * 8, n_kb);
-                            } else {
-                                gemv_q8_0_tail_lanes(wgp, lanes, n_kb, act.qs.data() + t * cols,
-                                                     act.dx.data() + t * n_kb, act.xsum128.data() + t * n_kb, g_tile + i * 8);
-                                gemv_q8_0_tail_lanes(wup, lanes, n_kb, act.qs.data() + t * cols,
-                                                     act.dx.data() + t * n_kb, act.xsum128.data() + t * n_kb, u_tile + i * 8);
-                            }
-                            for (size_t l = 0; l < lanes; ++l) {
-                                float gv = g_tile[i * 8 + l];
-                                out[t * rows + g * 8 + l] = (gv / (1.0f + std::exp(-gv))) * u_tile[i * 8 + l];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-    if (M >= 16) {
-        pool.parallel_for_dynamic(total_groups, 4, ffn_dispatch, true);
-    } else {
-        pool.parallel_for_range(total_groups, 1, ffn_dispatch);
-    }
+void ffn_swiglu_pq2_0_packed(const JitKernels& jk, ComputePool& pool,
+                             const uint8_t* packed_gate, const uint8_t* packed_up,
+                             const Q8ActBatch& act, float* out, size_t cols, size_t rows) {
+    dispatch_ffn_swiglu(ops_pq2_0(jk), pool, packed_gate, packed_up, act, out, cols, rows);
 }
 
 void rmsnorm_f32_avx2(const float* x, const float* w, float* y, size_t n, float eps) {
@@ -1261,6 +2325,9 @@ void attn_decode_gqa2_fast(ComputePool& pool, const float* q,
     constexpr size_t kChunk = 256;
     const size_t n_chunks = (seq_len + kChunk - 1) / kChunk;
     const bool direct_q8 = (q8_out != nullptr && (head_dim % 32) == 0);
+    if (direct_q8) {
+        q8_out->pq2_valid = false;
+    }
 
     pool.parallel_for_range(n_kv_heads, 1, [&](uint64_t kb_h, uint64_t ke_h, uint32_t) {
         alignas(32) float scores[2 * kChunk];
@@ -1547,6 +2614,9 @@ void attn_decode_chunked_avx2(ComputePool& pool, const float* q,
     if (gqa == 2 && head_dim <= 256) {
         attn_decode_gqa2_fast(pool, q, k_cache_bf16, v_cache_bf16, out, n_kv_heads, head_dim, max_seq, seq_len, scale, q8_out);
         return;
+    }
+    if (q8_out) {
+        q8_out->pq2_valid = false;
     }
 
     pool.parallel_for_range(n_kv_heads, 1, [&](uint64_t kb_h, uint64_t ke_h, uint32_t) {
@@ -1968,6 +3038,229 @@ void attn_prefill_avx2(ComputePool& pool, const float* q_all,
             }
         }
     }, (n_tokens >= 16));
+}
+
+namespace {
+
+inline void fwht_bf_pair(__m256& a, __m256& b) {
+    const __m256 s = _mm256_add_ps(a, b);
+    b = _mm256_sub_ps(a, b);
+    a = s;
+}
+
+template <typename Store64Fn>
+void fwht_1024_core_avx2(const float* in, const float* pre_signs, const float* post_signs,
+                         Store64Fn&& store_64) {
+    alignas(32) float buf[1024];
+
+    // Pass 1: stages 512 & 256 fused (radix-4), optionally folding pre_signs on load.
+    for (size_t i = 0; i < 256; i += 8) {
+        __m256 x0 = _mm256_loadu_ps(in + i + 0);
+        __m256 x1 = _mm256_loadu_ps(in + i + 256);
+        __m256 x2 = _mm256_loadu_ps(in + i + 512);
+        __m256 x3 = _mm256_loadu_ps(in + i + 768);
+        if (pre_signs) {
+            x0 = _mm256_mul_ps(x0, _mm256_loadu_ps(pre_signs + i + 0));
+            x1 = _mm256_mul_ps(x1, _mm256_loadu_ps(pre_signs + i + 256));
+            x2 = _mm256_mul_ps(x2, _mm256_loadu_ps(pre_signs + i + 512));
+            x3 = _mm256_mul_ps(x3, _mm256_loadu_ps(pre_signs + i + 768));
+        }
+        const __m256 a0 = _mm256_add_ps(x0, x2);
+        const __m256 b0 = _mm256_sub_ps(x0, x2);
+        const __m256 a1 = _mm256_add_ps(x1, x3);
+        const __m256 b1 = _mm256_sub_ps(x1, x3);
+        _mm256_store_ps(buf + i +   0, _mm256_add_ps(a0, a1));
+        _mm256_store_ps(buf + i + 256, _mm256_sub_ps(a0, a1));
+        _mm256_store_ps(buf + i + 512, _mm256_add_ps(b0, b1));
+        _mm256_store_ps(buf + i + 768, _mm256_sub_ps(b0, b1));
+    }
+
+    // Pass 2: stages 128 & 64 fused (radix-4 inside L1)
+    for (size_t q = 0; q < 1024; q += 256) {
+        for (size_t i = 0; i < 64; i += 8) {
+            float* p = buf + q + i;
+            const __m256 x0 = _mm256_load_ps(p +   0);
+            const __m256 x1 = _mm256_load_ps(p +  64);
+            const __m256 x2 = _mm256_load_ps(p + 128);
+            const __m256 x3 = _mm256_load_ps(p + 192);
+            const __m256 a0 = _mm256_add_ps(x0, x2);
+            const __m256 b0 = _mm256_sub_ps(x0, x2);
+            const __m256 a1 = _mm256_add_ps(x1, x3);
+            const __m256 b1 = _mm256_sub_ps(x1, x3);
+            _mm256_store_ps(p +   0, _mm256_add_ps(a0, a1));
+            _mm256_store_ps(p +  64, _mm256_sub_ps(a0, a1));
+            _mm256_store_ps(p + 128, _mm256_add_ps(b0, b1));
+            _mm256_store_ps(p + 192, _mm256_sub_ps(b0, b1));
+        }
+    }
+
+    // Pass 3: stages 32, 16, 8, 4, 2, 1 in-register per 64-float slice + scale (+ optional post_signs)
+    constexpr int kSgn = static_cast<int>(0x80000000u);
+    const __m256 s4 = _mm256_castsi256_ps(_mm256_setr_epi32(0, 0, 0, 0, kSgn, kSgn, kSgn, kSgn));
+    const __m256 s2 = _mm256_castsi256_ps(_mm256_setr_epi32(0, 0, kSgn, kSgn, 0, 0, kSgn, kSgn));
+    const __m256 s1 = _mm256_castsi256_ps(_mm256_setr_epi32(0, kSgn, 0, kSgn, 0, kSgn, 0, kSgn));
+    const __m256 vinv = _mm256_set1_ps(1.0f / 32.0f);
+
+    for (size_t blk = 0; blk < 1024; blk += 64) {
+        __m256 r[8];
+        for (int k = 0; k < 8; ++k) r[k] = _mm256_load_ps(buf + blk + k * 8);
+        fwht_bf_pair(r[0], r[4]); fwht_bf_pair(r[1], r[5]); fwht_bf_pair(r[2], r[6]); fwht_bf_pair(r[3], r[7]);
+        fwht_bf_pair(r[0], r[2]); fwht_bf_pair(r[1], r[3]); fwht_bf_pair(r[4], r[6]); fwht_bf_pair(r[5], r[7]);
+        fwht_bf_pair(r[0], r[1]); fwht_bf_pair(r[2], r[3]); fwht_bf_pair(r[4], r[5]); fwht_bf_pair(r[6], r[7]);
+        for (int k = 0; k < 8; ++k) {
+            r[k] = _mm256_add_ps(_mm256_xor_ps(r[k], s4), _mm256_permute2f128_ps(r[k], r[k], 0x01));
+            r[k] = _mm256_add_ps(_mm256_xor_ps(r[k], s2), _mm256_permute_ps(r[k], 0x4E));
+            r[k] = _mm256_add_ps(_mm256_xor_ps(r[k], s1), _mm256_permute_ps(r[k], 0xB1));
+            r[k] = _mm256_mul_ps(r[k], vinv);
+            if (post_signs) r[k] = _mm256_mul_ps(r[k], _mm256_loadu_ps(post_signs + blk + k * 8));
+        }
+        store_64(blk, r);
+    }
+}
+
+void gdn_v_perm_avx2(const float* in, float* out, size_t hd, size_t nk, size_t rep) {
+    for (size_t k = 0; k < nk; ++k) {
+        for (size_t r = 0; r < rep; ++r) {
+            const float* src = in + (r * nk + k) * hd;
+            float* dst = out + (k * rep + r) * hd;
+            std::memcpy(dst, src, hd * sizeof(float));
+        }
+    }
+}
+
+} // namespace
+
+void hadamard_forward_f32_avx2(const float* in, float* out, size_t n, size_t block_size,
+                               const float* signs, size_t perm_hd,
+                               size_t perm_nk, size_t perm_rep) {
+    const float* src = in;
+    thread_local std::vector<float> tl_perm;
+    if (perm_rep > 1 && perm_hd > 0 && perm_nk > 0) {
+        tl_perm.resize(n);
+        gdn_v_perm_avx2(in, tl_perm.data(), perm_hd, perm_nk, perm_rep);
+        src = tl_perm.data();
+    }
+    if (block_size == 1024 && (n % 1024 == 0)) {
+        for (size_t off = 0; off < n; off += 1024) {
+            const float* ps = signs ? (signs + off) : nullptr;
+            fwht_1024_core_avx2(src + off, ps, nullptr, [&](size_t blk, const __m256 r[8]) {
+                float* dst = out + off + blk;
+                for (int k = 0; k < 8; ++k) _mm256_storeu_ps(dst + k * 8, r[k]);
+            });
+        }
+        return;
+    }
+    hadamard_forward_ref(in, out, n, block_size, signs, perm_hd, perm_nk, perm_rep);
+}
+
+void hadamard_prepare_q8_avx2(ComputePool& pool, const float* in, Q8ActBatch& out,
+                              size_t n_tokens, size_t n, size_t block_size,
+                              const float* signs, size_t perm_hd,
+                              size_t perm_nk, size_t perm_rep) {
+    out.resize(n_tokens, n);
+    if (n_tokens == 0) return;
+
+    auto do_token = [&](size_t t) {
+        const float* tok_in = in + t * n;
+        int8_t*  out_qs  = out.qs.data() + t * n;
+        float*   out_dx  = out.dx.data() + t * out.n_kb;
+        int32_t* out_sum = out.xsum128.data() + t * out.n_kb;
+
+        thread_local std::vector<float> tl_perm;
+        thread_local std::vector<float> tl_tmp;
+        const float* src = tok_in;
+        if (perm_rep > 1 && perm_hd > 0 && perm_nk > 0) {
+            tl_perm.resize(n);
+            gdn_v_perm_avx2(tok_in, tl_perm.data(), perm_hd, perm_nk, perm_rep);
+            src = tl_perm.data();
+        }
+        if (block_size == 1024 && (n % 1024 == 0)) {
+            for (size_t off = 0; off < n; off += 1024) {
+                const float* ps = signs ? (signs + off) : nullptr;
+                fwht_1024_core_avx2(src + off, ps, nullptr, [&](size_t blk, const __m256 r[8]) {
+                    const size_t elem = off + blk;
+                    const size_t kb = elem / 32;
+                    quantize_block32_regs(r[0], r[1], r[2], r[3], out_qs + elem,      out_dx + kb,     out_sum + kb);
+                    quantize_block32_regs(r[4], r[5], r[6], r[7], out_qs + elem + 32, out_dx + kb + 1, out_sum + kb + 1);
+                });
+            }
+            return;
+        }
+        tl_tmp.resize(n);
+        hadamard_forward_ref(src, tl_tmp.data(), n, block_size, signs, 0, 0, 0);
+        quantize_token_q8(tl_tmp.data(), n, out_qs, out_dx, out_sum);
+    };
+
+    if (n_tokens == 1 || pool.num_threads() <= 1) {
+        for (size_t t = 0; t < n_tokens; ++t) do_token(t);
+    } else {
+        auto work = [&](uint64_t b, uint64_t e, uint32_t) {
+            for (uint64_t t = b; t < e; ++t) do_token(static_cast<size_t>(t));
+        };
+        if (n_tokens >= 16) pool.parallel_for_dynamic(n_tokens, 4, work, true);
+        else                pool.parallel_for_range(n_tokens, 1, work);
+    }
+}
+
+void hadamard_inverse_f32_avx2(const float* in, float* out, size_t n, size_t block_size,
+                               const float* signs) {
+    if (block_size == 1024 && (n % 1024 == 0)) {
+        for (size_t off = 0; off < n; off += 1024) {
+            const float* ps = signs ? (signs + off) : nullptr;
+            fwht_1024_core_avx2(in + off, nullptr, ps, [&](size_t blk, const __m256 r[8]) {
+                float* dst = out + off + blk;
+                for (int k = 0; k < 8; ++k) _mm256_storeu_ps(dst + k * 8, r[k]);
+            });
+        }
+        return;
+    }
+    hadamard_inverse_ref(in, out, n, block_size, signs);
+}
+
+void vec_silu_f32_avx2(const float* in, float* out, size_t n) {
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_one  = _mm256_set1_ps(1.0f);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 vx = _mm256_loadu_ps(in + i);
+        const __m256 denom = _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vx)));
+        _mm256_storeu_ps(out + i, _mm256_div_ps(vx, denom));
+    }
+    for (; i < n; ++i) {
+        const float x = in[i];
+        out[i] = x / (1.0f + std::exp(-x));
+    }
+}
+
+void vec_mul_silu_f32_avx2(float* dst, const float* z, size_t n) {
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_one  = _mm256_set1_ps(1.0f);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 vz = _mm256_loadu_ps(z + i);
+        const __m256 vd = _mm256_loadu_ps(dst + i);
+        const __m256 denom = _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vz)));
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(vd, _mm256_div_ps(vz, denom)));
+    }
+    for (; i < n; ++i) {
+        const float zv = z[i];
+        dst[i] *= zv / (1.0f + std::exp(-zv));
+    }
+}
+
+void vec_mul_sigmoid_f32_avx2(float* dst, const float* gate, size_t n) {
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_one  = _mm256_set1_ps(1.0f);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 vg = _mm256_loadu_ps(gate + i);
+        const __m256 vd = _mm256_loadu_ps(dst + i);
+        const __m256 denom = _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vg)));
+        _mm256_storeu_ps(dst + i, _mm256_div_ps(vd, denom));
+    }
+    for (; i < n; ++i) {
+        dst[i] /= (1.0f + std::exp(-gate[i]));
+    }
 }
 
 } // namespace winfer

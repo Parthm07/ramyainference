@@ -1,0 +1,441 @@
+#include "core/gguf.hpp"
+#include "core/packed_format.hpp"
+#include "core/thread_pool.hpp"
+#include "core/types.hpp"
+#include "jit_x86/cpu_probe.hpp"
+#include "jit_x86/jit_arena.hpp"
+#include "jit_x86/jit_kernels.hpp"
+#include "kernels/ref_kernels.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <vector>
+
+using namespace winfer;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        return false; \
+    } \
+} while (0)
+
+namespace {
+
+constexpr const wchar_t* kBonsai27BPath =
+    L"C:\\Users\\suyash\\.cache\\huggingface\\hub\\models--prism-ml--Ternary-Bonsai-2.5-27B-GGUF"
+    L"\\snapshots\\28a7093cc25bc151cc2b284c5570f12ce343fdcf\\Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf";
+
+std::vector<uint8_t> make_random_pq2_raw(size_t cols, size_t rows, uint32_t seed, bool ternary_only = false) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> code_dist(0, ternary_only ? 2 : 3);
+    std::uniform_int_distribution<int> scale_dist(0x2800, 0x4200);
+    const size_t n_kb = cols / 128;
+    std::vector<uint8_t> raw(rows * n_kb * 34, 0);
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            auto* blk = reinterpret_cast<BlockPQ2_0*>(raw.data() + (r * n_kb + kb) * 34);
+            blk->d = static_cast<uint16_t>(scale_dist(rng));
+            for (size_t b = 0; b < 32; ++b) {
+                uint8_t v = 0;
+                for (int s = 0; s < 4; ++s) v |= static_cast<uint8_t>((code_dist(rng) & 3) << (2 * s));
+                blk->qs[b] = v;
+            }
+        }
+    }
+    return raw;
+}
+
+std::vector<uint8_t> make_random_q4_raw(size_t cols, size_t rows, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> scale_dist(0x2800, 0x4200);
+    const size_t n_kb = cols / 32;
+    std::vector<uint8_t> raw(rows * n_kb * 18, 0);
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            auto* blk = reinterpret_cast<BlockQ4_0*>(raw.data() + (r * n_kb + kb) * 18);
+            blk->d = static_cast<uint16_t>(scale_dist(rng));
+            for (size_t j = 0; j < 16; ++j) blk->qs[j] = static_cast<uint8_t>(byte_dist(rng));
+        }
+    }
+    return raw;
+}
+
+std::vector<float> make_random_f32(size_t n, uint32_t seed, float scale = 1.5f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = dist(rng);
+    return v;
+}
+
+bool test_packing_roundtrip_and_real_gguf() {
+    std::printf("Test 1: PQ2_0 / Q4_0 P_ROWPANEL8 bijection & Bonsai 27B tensor layout check...\n");
+
+    struct Shape { size_t cols; size_t rows; };
+    for (const Shape sh : {Shape{128, 8}, Shape{256, 19}, Shape{5120, 29}, Shape{6144, 64}}) {
+        auto raw = make_random_pq2_raw(sh.cols, sh.rows, static_cast<uint32_t>(sh.cols + sh.rows));
+        std::vector<uint8_t> packed(raw.size()), unpacked(raw.size());
+        pack_rowpanel8(raw.data(), packed.data(), sh.cols, sh.rows, GGMLType::PQ2_0);
+        unpack_rowpanel8(packed.data(), unpacked.data(), sh.cols, sh.rows, GGMLType::PQ2_0);
+        CHECK(std::memcmp(raw.data(), unpacked.data(), raw.size()) == 0, "PQ2_0 pack/unpack bijection mismatch");
+
+        // Verify per-row dequant parity between raw BlockPQ2_0 and packed P_ROWPANEL8
+        const size_t n_kb = sh.cols / 128;
+        const size_t full = sh.rows / 8;
+        std::vector<float> ref_row(sh.cols), pack_row(sh.cols);
+        for (size_t r = 0; r < sh.rows; ++r) {
+            const auto* rptr = reinterpret_cast<const BlockPQ2_0*>(raw.data() + r * n_kb * 34);
+            dequantize_row_pq2_0_ref(rptr, ref_row.data(), sh.cols);
+            const size_t panel = r / 8;
+            const size_t lanes = (panel < full) ? 8 : (sh.rows % 8);
+            const uint8_t* p_ptr = packed.data() + panel * 8 * n_kb * 34;
+            dequantize_row_pq2_0_panel_lane(p_ptr, lanes, r % 8, n_kb, pack_row.data());
+            CHECK(std::memcmp(ref_row.data(), pack_row.data(), sh.cols * sizeof(float)) == 0,
+                  "PQ2_0 packed lane dequant differs from raw row");
+        }
+    }
+
+    for (const Shape sh : {Shape{32, 8}, Shape{128, 19}, Shape{5120, 29}}) {
+        auto raw = make_random_q4_raw(sh.cols, sh.rows, static_cast<uint32_t>(sh.cols * 7 + sh.rows));
+        std::vector<uint8_t> packed(raw.size()), unpacked(raw.size());
+        pack_rowpanel8(raw.data(), packed.data(), sh.cols, sh.rows, GGMLType::Q4_0);
+        unpack_rowpanel8(packed.data(), unpacked.data(), sh.cols, sh.rows, GGMLType::Q4_0);
+        CHECK(std::memcmp(raw.data(), unpacked.data(), raw.size()) == 0, "Q4_0 pack/unpack bijection mismatch");
+
+        const size_t n_kb = sh.cols / 32;
+        const size_t full = sh.rows / 8;
+        std::vector<float> ref_row(sh.cols), pack_row(sh.cols);
+        for (size_t r = 0; r < sh.rows; ++r) {
+            const auto* rptr = reinterpret_cast<const BlockQ4_0*>(raw.data() + r * n_kb * 18);
+            dequantize_row_q4_0_ref(rptr, ref_row.data(), sh.cols);
+            const size_t panel = r / 8;
+            const size_t lanes = (panel < full) ? 8 : (sh.rows % 8);
+            const uint8_t* p_ptr = packed.data() + panel * 8 * n_kb * 18;
+            dequantize_row_q4_0_panel_lane(p_ptr, lanes, r % 8, n_kb, pack_row.data());
+            CHECK(std::memcmp(ref_row.data(), pack_row.data(), sh.cols * sizeof(float)) == 0,
+                  "Q4_0 packed lane dequant differs from raw row");
+        }
+    }
+
+    if (std::filesystem::exists(kBonsai27BPath)) {
+        auto gf_r = GGUFFile::open(kBonsai27BPath);
+        CHECK(static_cast<bool>(gf_r), "Failed opening cached Bonsai 27B GGUF");
+        const auto& gf = *gf_r;
+        const auto* t_pq2 = gf.find_tensor("blk.0.attn_qkv.weight");
+        const auto* t_q4  = gf.find_tensor("blk.64.attn_q.weight");
+        const auto* kv_sw = gf.find_kv("prism.hadamard.sign_widths");
+        const auto* kv_sv = gf.find_kv("prism.hadamard.sign_values");
+        CHECK(t_pq2 && t_pq2->type == GGMLType::PQ2_0, "blk.0.attn_qkv.weight missing or not PQ2_0");
+        CHECK(t_q4 && t_q4->type == GGMLType::Q4_0, "blk.64.attn_q.weight missing or not Q4_0");
+        CHECK(kv_sw && kv_sv, "prism.hadamard.sign_widths/values missing");
+
+        std::printf("  Bonsai 27B sign_widths(%zu):", kv_sw->arr.size());
+        for (const auto& wv : kv_sw->arr) std::printf(" %lld", static_cast<long long>(wv.as_i64().value_or(0)));
+        std::printf(", sign_values=%zu\n", kv_sv->arr.size());
+        size_t sum_w = 0;
+        for (const auto& wv : kv_sw->arr) sum_w += static_cast<size_t>(wv.as_i64().value_or(0));
+        CHECK(sum_w == kv_sv->arr.size(), "Hadamard sign_widths sum != sign_values length");
+        for (const auto& sv : kv_sv->arr) {
+            const int64_t v = sv.as_i64().value_or(0);
+            CHECK(v == -1 || v == 1, "Hadamard sign value not +/-1");
+        }
+
+        std::ifstream ifs(kBonsai27BPath, std::ios::binary);
+        CHECK(static_cast<bool>(ifs), "Cannot open Bonsai GGUF stream");
+
+        // Inspect first 64 rows of blk.0.attn_qkv.weight (PQ2_0)
+        const size_t pq2_sample_rows = 64;
+        const size_t pq2_row_bytes = (t_pq2->dims[0] / 128) * sizeof(BlockPQ2_0);
+        std::vector<uint8_t> real_pq2(pq2_sample_rows * pq2_row_bytes);
+        ifs.seekg(static_cast<std::streamoff>(t_pq2->file_offset));
+        ifs.read(reinterpret_cast<char*>(real_pq2.data()), static_cast<std::streamsize>(real_pq2.size()));
+        CHECK(static_cast<bool>(ifs), "Failed reading real PQ2_0 slice");
+
+        size_t counts[4]{};
+        for (size_t i = 0; i < pq2_sample_rows * (t_pq2->dims[0] / 128); ++i) {
+            const auto* b = reinterpret_cast<const BlockPQ2_0*>(real_pq2.data() + i * 34);
+            const float df = fp16_to_fp32(b->d);
+            CHECK(std::isfinite(df) && df > 0.0f && df < 10.0f, "Unexpected PQ2_0 scale in real tensor");
+            for (size_t byte_i = 0; byte_i < 32; ++byte_i) {
+                for (int s = 0; s < 4; ++s) counts[(b->qs[byte_i] >> (2 * s)) & 3u]++;
+            }
+        }
+        std::printf("  Real Bonsai blk.0.attn_qkv PQ2_0 codes (64 rows): [-d]=%zu, [0]=%zu, [+d]=%zu, [3]=%zu\n",
+                    counts[0], counts[1], counts[2], counts[3]);
+        CHECK(counts[3] == 0, "Ternary Bonsai tensor should not use code 3");
+
+        std::vector<uint8_t> pq2_p(real_pq2.size()), pq2_u(real_pq2.size());
+        pack_rowpanel8(real_pq2.data(), pq2_p.data(), t_pq2->dims[0], pq2_sample_rows, GGMLType::PQ2_0);
+        unpack_rowpanel8(pq2_p.data(), pq2_u.data(), t_pq2->dims[0], pq2_sample_rows, GGMLType::PQ2_0);
+        CHECK(std::memcmp(real_pq2.data(), pq2_u.data(), real_pq2.size()) == 0, "Real PQ2_0 pack/unpack mismatch");
+
+        // Inspect first 64 rows of blk.64.attn_q.weight (Q4_0)
+        const size_t q4_sample_rows = 64;
+        const size_t q4_row_bytes = (t_q4->dims[0] / 32) * sizeof(BlockQ4_0);
+        std::vector<uint8_t> real_q4(q4_sample_rows * q4_row_bytes);
+        ifs.seekg(static_cast<std::streamoff>(t_q4->file_offset));
+        ifs.read(reinterpret_cast<char*>(real_q4.data()), static_cast<std::streamsize>(real_q4.size()));
+        CHECK(static_cast<bool>(ifs), "Failed reading real Q4_0 slice");
+
+        std::vector<uint8_t> q4_p(real_q4.size()), q4_u(real_q4.size());
+        pack_rowpanel8(real_q4.data(), q4_p.data(), t_q4->dims[0], q4_sample_rows, GGMLType::Q4_0);
+        unpack_rowpanel8(q4_p.data(), q4_u.data(), t_q4->dims[0], q4_sample_rows, GGMLType::Q4_0);
+        CHECK(std::memcmp(real_q4.data(), q4_u.data(), real_q4.size()) == 0, "Real Q4_0 pack/unpack mismatch");
+    }
+
+    std::printf("  PASS\n");
+    return true;
+}
+
+template <bool IsPq2>
+bool run_matmul_parity_suite(const char* label, IsaTier tier) {
+    std::printf("Test %s [%s]: bit-exact JIT parity (M=1,2,3,4,7,17 x threads={1,4})...\n",
+                label, tier == IsaTier::AVX_VNNI ? "AVX-VNNI" : "AVX2");
+
+    CpuFeatures cpu = probe_cpu_features();
+    JitCodeArena arena;
+    CHECK(static_cast<bool>(arena.init()), "JIT arena init failed");
+    JitKernels jk;
+    CHECK(static_cast<bool>(jk.init(arena, cpu, tier)), "JitKernels::init failed");
+
+    struct Shape { size_t cols; size_t rows; };
+    const Shape shapes[] = {
+        {IsPq2 ? size_t(128) : size_t(32), 8},
+        {IsPq2 ? size_t(256) : size_t(128), 19},
+        {1024, 67},
+        {5120, 128},
+    };
+    const size_t batches[] = {1, 2, 3, 4, 7, 17};
+    const GGMLType type = IsPq2 ? GGMLType::PQ2_0 : GGMLType::Q4_0;
+
+    for (const Shape sh : shapes) {
+        auto raw_w = IsPq2
+            ? make_random_pq2_raw(sh.cols, sh.rows, static_cast<uint32_t>(sh.cols + sh.rows * 11), false)
+            : make_random_q4_raw(sh.cols, sh.rows, static_cast<uint32_t>(sh.cols + sh.rows * 11));
+        std::vector<uint8_t> packed_w(raw_w.size());
+        pack_rowpanel8(raw_w.data(), packed_w.data(), sh.cols, sh.rows, type);
+
+        // Also build a gate/up pair for FFN SwiGLU test on full panel shape
+        std::vector<uint8_t> raw_up = IsPq2
+            ? make_random_pq2_raw(sh.cols, sh.rows, static_cast<uint32_t>(sh.cols * 3 + sh.rows + 7), false)
+            : make_random_q4_raw(sh.cols, sh.rows, static_cast<uint32_t>(sh.cols * 3 + sh.rows + 7));
+        std::vector<uint8_t> packed_up(raw_up.size());
+        pack_rowpanel8(raw_up.data(), packed_up.data(), sh.cols, sh.rows, type);
+
+        for (size_t M : batches) {
+            auto x_f32 = make_random_f32(M * sh.cols, static_cast<uint32_t>(M * 97 + sh.cols));
+            std::vector<BlockQ8_0> x_ref_q8(M * (sh.cols / 32));
+            for (size_t t = 0; t < M; ++t) {
+                quantize_row_q8_0_ref(x_f32.data() + t * sh.cols, x_ref_q8.data() + t * (sh.cols / 32), sh.cols);
+            }
+            Q8ActBatch act;
+            prepare_q8_activations(x_f32.data(), M, sh.cols, act, nullptr);
+
+            // Reference output
+            std::vector<float> y_ref(M * sh.rows, 0.0f);
+            for (size_t t = 0; t < M; ++t) {
+                if constexpr (IsPq2) {
+                    gemv_pq2_0_rowpanel8_ref(packed_w.data(), x_ref_q8.data() + t * (sh.cols / 32),
+                                             y_ref.data() + t * sh.rows, sh.cols, sh.rows);
+                } else {
+                    gemv_q4_0_rowpanel8_ref(packed_w.data(), x_ref_q8.data() + t * (sh.cols / 32),
+                                            y_ref.data() + t * sh.rows, sh.cols, sh.rows);
+                }
+            }
+
+            // Reference FFN SwiGLU output
+            std::vector<float> y_up_ref(M * sh.rows, 0.0f);
+            for (size_t t = 0; t < M; ++t) {
+                if constexpr (IsPq2) {
+                    gemv_pq2_0_rowpanel8_ref(packed_up.data(), x_ref_q8.data() + t * (sh.cols / 32),
+                                             y_up_ref.data() + t * sh.rows, sh.cols, sh.rows);
+                } else {
+                    gemv_q4_0_rowpanel8_ref(packed_up.data(), x_ref_q8.data() + t * (sh.cols / 32),
+                                            y_up_ref.data() + t * sh.rows, sh.cols, sh.rows);
+                }
+            }
+            std::vector<float> swiglu_ref(M * sh.rows);
+            swiglu_f32_ref(y_ref.data(), y_up_ref.data(), swiglu_ref.data(), M * sh.rows);
+
+            for (int nth : {1, 4}) {
+                ComputePool pool;
+                CHECK(static_cast<bool>(pool.init(nth)), "ComputePool init failed");
+
+                std::vector<float> y_jit(M * sh.rows, -123.45f);
+                if constexpr (IsPq2) matmul_pq2_0_packed(jk, pool, packed_w.data(), act, y_jit.data(), sh.cols, sh.rows);
+                else                 matmul_q4_0_packed(jk, pool, packed_w.data(), act, y_jit.data(), sh.cols, sh.rows);
+
+                if (std::memcmp(y_jit.data(), y_ref.data(), y_ref.size() * sizeof(float)) != 0) {
+                    for (size_t i = 0; i < y_ref.size(); ++i) {
+                        if (y_jit[i] != y_ref[i]) {
+                            std::fprintf(stderr, "Mismatch %s col=%zu row=%zu M=%zu nth=%d idx=%zu jit=%.9g ref=%.9g\n",
+                                         label, sh.cols, sh.rows, M, nth, i, y_jit[i], y_ref[i]);
+                            break;
+                        }
+                    }
+                    return false;
+                }
+
+                // Multi-target dispatch test (packed_w + packed_up together)
+                std::vector<float> ym0(M * sh.rows, 0.0f), ym1(M * sh.rows, 0.0f);
+                Q8MatmulTarget targets[2]{
+                    {packed_w.data(), ym0.data(), sh.rows},
+                    {packed_up.data(), ym1.data(), sh.rows},
+                };
+                if constexpr (IsPq2) matmul_pq2_0_multi_packed(jk, pool, targets, 2, act, sh.cols);
+                else                 matmul_q4_0_multi_packed(jk, pool, targets, 2, act, sh.cols);
+                CHECK(std::memcmp(ym0.data(), y_ref.data(), y_ref.size() * sizeof(float)) == 0,
+                      "multi_packed target 0 mismatch");
+                CHECK(std::memcmp(ym1.data(), y_up_ref.data(), y_up_ref.size() * sizeof(float)) == 0,
+                      "multi_packed target 1 mismatch");
+
+                // FFN SwiGLU test
+                std::vector<float> ffn_jit(M * sh.rows, 0.0f);
+                if constexpr (IsPq2) ffn_swiglu_pq2_0_packed(jk, pool, packed_w.data(), packed_up.data(), act, ffn_jit.data(), sh.cols, sh.rows);
+                else                 ffn_swiglu_q4_0_packed(jk, pool, packed_w.data(), packed_up.data(), act, ffn_jit.data(), sh.cols, sh.rows);
+                float max_err = 0.0f;
+                float max_rel = 0.0f;
+                size_t worst_i = 0;
+                for (size_t i = 0; i < swiglu_ref.size(); ++i) {
+                    const float ae = std::fabs(ffn_jit[i] - swiglu_ref[i]);
+                    const float re = ae / (std::fabs(swiglu_ref[i]) + 1.0f);
+                    if (ae > max_err) { max_err = ae; worst_i = i; }
+                    if (re > max_rel) max_rel = re;
+                }
+                if (max_rel >= 1e-5f) {
+                    std::fprintf(stderr, "SwiGLU err: col=%zu row=%zu M=%zu nth=%d i=%zu jit=%.9g ref=%.9g ae=%.3e rel=%.3e\n",
+                                 sh.cols, sh.rows, M, nth, worst_i, ffn_jit[worst_i], swiglu_ref[worst_i], max_err, max_rel);
+                }
+                CHECK(max_rel < 1e-5f, "FFN SwiGLU relative accuracy error exceeded 1e-5");
+                pool.shutdown();
+            }
+        }
+    }
+    std::printf("  PASS (memcmp == 0 bit-exact across all shapes/batches/threads)\n");
+    return true;
+}
+
+bool test_hadamard_and_gdn_perm() {
+    std::printf("Test: FWHT-1024, gdn_v_perm, inverse lookup, & fused prepare_q8 parity...\n");
+
+    // 1. Naive O(N^2) Sylvester-Walsh-Hadamard 1024x1024 exact match
+    constexpr size_t B = 1024;
+    std::vector<float> hmat(B * B);
+    const float inv32 = 1.0f / std::sqrt(static_cast<float>(B));
+    for (uint32_t r = 0; r < B; ++r) {
+        for (uint32_t c = 0; c < B; ++c) {
+            uint32_t p = r & c;
+            p ^= p >> 16; p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
+            hmat[size_t(r) * B + c] = (p & 1u) ? -inv32 : inv32;
+        }
+    }
+
+    auto x1 = make_random_f32(B, 1337, 2.0f);
+    std::vector<float> y_mat(B, 0.0f), y_ref(B, 0.0f), y_avx(B, 0.0f), roundtrip(B, 0.0f);
+    for (size_t r = 0; r < B; ++r) {
+        double acc = 0.0;
+        for (size_t c = 0; c < B; ++c) acc += static_cast<double>(hmat[r * B + c]) * static_cast<double>(x1[c]);
+        y_mat[r] = static_cast<float>(acc);
+    }
+    fwht_block_ref(x1.data(), y_ref.data(), B, B);
+    hadamard_forward_f32_avx2(x1.data(), y_avx.data(), B, B);
+
+    float max_mat_err = 0.0f, max_ref_avx_err = 0.0f;
+    for (size_t i = 0; i < B; ++i) {
+        max_mat_err = (std::max)(max_mat_err, std::fabs(y_avx[i] - y_mat[i]));
+        max_ref_avx_err = (std::max)(max_ref_avx_err, std::fabs(y_avx[i] - y_ref[i]));
+    }
+    CHECK(max_mat_err < 1e-5f, "FWHT-1024 vs dense matrix error too high");
+    CHECK(max_ref_avx_err < 1e-6f, "FWHT-1024 AVX2 vs ref error too high");
+
+    // In-place & involutivity check
+    std::vector<float> inplace = x1;
+    hadamard_forward_f32_avx2(inplace.data(), inplace.data(), B, B);
+    CHECK(std::memcmp(inplace.data(), y_avx.data(), B * sizeof(float)) == 0, "In-place forward mismatch");
+    hadamard_inverse_f32_avx2(inplace.data(), roundtrip.data(), B, B);
+    float max_inv_err = 0.0f;
+    for (size_t i = 0; i < B; ++i) max_inv_err = (std::max)(max_inv_err, std::fabs(roundtrip[i] - x1[i]));
+    CHECK(max_inv_err < 1e-5f, "FWHT involutivity error exceeded 1e-5");
+
+    // 2. Bonsai real dims: 6144 = [128, 16, 3] with gdn_v_perm + signs + fused Q8
+    constexpr size_t N6 = 6144;
+    auto x6 = make_random_f32(N6 * 5, 4242, 1.5f); // 5 tokens
+    std::vector<float> signs6(N6);
+    {
+        std::mt19937 rng(99);
+        for (size_t i = 0; i < N6; ++i) signs6[i] = (rng() & 1u) ? 1.0f : -1.0f;
+    }
+
+    // Explicit 3D check for gdn_v_perm [128, 16, 3] -> [128, 3, 16]
+    std::vector<float> perm_ref(N6), perm_exp(N6);
+    gdn_v_perm_ref(x6.data(), perm_ref.data(), 128, 16, 3);
+    for (size_t k = 0; k < 16; ++k) {
+        for (size_t r = 0; r < 3; ++r) {
+            for (size_t h = 0; h < 128; ++h) {
+                perm_exp[(k * 3 + r) * 128 + h] = x6[(r * 16 + k) * 128 + h];
+            }
+        }
+    }
+    CHECK(std::memcmp(perm_ref.data(), perm_exp.data(), N6 * sizeof(float)) == 0, "gdn_v_perm 3D mismatch");
+
+    // Fused forward + Q8 vs separate reference
+    ComputePool pool;
+    CHECK(static_cast<bool>(pool.init(4)), "ComputePool init failed");
+    std::vector<float> fwd_avx_tok(N6), fwd_ref_tok(N6);
+    hadamard_forward_f32_avx2(x6.data(), fwd_avx_tok.data(), N6, 1024, signs6.data(), 128, 16, 3);
+    hadamard_forward_ref(x6.data(), fwd_ref_tok.data(), N6, 1024, signs6.data(), 128, 16, 3);
+    float max_fwd6_err = 0.0f;
+    for (size_t i = 0; i < N6; ++i) max_fwd6_err = (std::max)(max_fwd6_err, std::fabs(fwd_avx_tok[i] - fwd_ref_tok[i]));
+    CHECK(max_fwd6_err < 1e-5f, "6144 forward Hadamard+perm+signs error exceeded 1e-5");
+
+    // Inverse signs * H(x) roundtrip
+    auto inv_s = make_random_f32(5120, 777, 1.0f);
+    std::vector<float> signs5(5120, 1.0f);
+    for (size_t i = 0; i < 5120; ++i) if (i % 3 == 0) signs5[i] = -1.0f;
+    std::vector<float> z_fwd(5120), h_rec(5120);
+    hadamard_forward_f32_avx2(inv_s.data(), z_fwd.data(), 5120, 1024, signs5.data());
+    hadamard_inverse_f32_avx2(z_fwd.data(), h_rec.data(), 5120, 1024, signs5.data());
+    float max_rt5 = 0.0f;
+    for (size_t i = 0; i < 5120; ++i) max_rt5 = (std::max)(max_rt5, std::fabs(h_rec[i] - inv_s[i]));
+    CHECK(max_rt5 < 1e-5f, "D*H*D*H roundtrip identity failed");
+
+    // Fused hadamard_prepare_q8_avx2 exact match vs AVX2 float + prepare_q8_activations
+    std::vector<float> f32_5tok(5 * N6);
+    for (size_t t = 0; t < 5; ++t) {
+        hadamard_forward_f32_avx2(x6.data() + t * N6, f32_5tok.data() + t * N6, N6, 1024, signs6.data(), 128, 16, 3);
+    }
+    Q8ActBatch act_sep, act_fused;
+    prepare_q8_activations(f32_5tok.data(), 5, N6, act_sep, &pool);
+    hadamard_prepare_q8_avx2(pool, x6.data(), act_fused, 5, N6, 1024, signs6.data(), 128, 16, 3);
+    CHECK(std::memcmp(act_sep.qs.data(), act_fused.qs.data(), act_sep.qs.size()) == 0,
+          "hadamard_prepare_q8_avx2 qs mismatch vs separate");
+    CHECK(std::memcmp(act_sep.dx.data(), act_fused.dx.data(), act_sep.dx.size() * sizeof(float)) == 0,
+          "hadamard_prepare_q8_avx2 dx mismatch vs separate");
+    CHECK(std::memcmp(act_sep.xsum128.data(), act_fused.xsum128.data(), act_sep.xsum128.size() * sizeof(int32_t)) == 0,
+          "hadamard_prepare_q8_avx2 xsum128 mismatch vs separate");
+
+    pool.shutdown();
+    std::printf("  PASS (max mat err=%.2e, roundtrip err=%.2e, fused Q8 memcmp==0)\n",
+                max_mat_err, max_rt5);
+    return true;
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== Slice 3A Kernel Verification Suite (PQ2_0 + Q4_0 + Hadamard FWHT-1024) ===\n");
+    if (!test_packing_roundtrip_and_real_gguf()) return 1;
+    if (!run_matmul_parity_suite<true>("PQ2_0", IsaTier::AVX_VNNI)) return 1;
+    if (!run_matmul_parity_suite<true>("PQ2_0", IsaTier::AVX2_FMA_F16C)) return 1;
+    if (!run_matmul_parity_suite<false>("Q4_0", IsaTier::AVX_VNNI)) return 1;
+    if (!run_matmul_parity_suite<false>("Q4_0", IsaTier::AVX2_FMA_F16C)) return 1;
+    if (!test_hadamard_and_gdn_perm()) return 1;
+    std::printf("ALL SLICE 3A KERNEL TESTS PASSED (6/6).\n");
+    return 0;
+}

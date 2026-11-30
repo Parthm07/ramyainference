@@ -18,6 +18,8 @@ struct Q8ActBatch {
     std::vector<int8_t>  qs;       // [n_tokens, k], 32-byte contiguous blocks
     std::vector<float>   dx;       // [n_tokens, n_kb]
     std::vector<int32_t> xsum128;  // [n_tokens, n_kb]
+    mutable std::vector<int8_t> qs_pq2; // [n_tokens, k], lazily [8j+b]-permuted for PQ2_0 kernels
+    mutable bool pq2_valid = false;
 
     void resize(size_t tokens, size_t cols);
 };
@@ -52,12 +54,56 @@ struct GemmBatchArgs {
 };
 using GemmTile4x3Fn = void(*)(const GemmBatchArgs* args);
 
+struct GemmU8BatchArgs {
+    const uint8_t* w_panel;       // +0
+    const uint8_t* w_u8;          // +8
+    const int8_t*  x_qs;          // +16
+    const float*   x_dx;          // +24
+    const int32_t* x_sum128;      // +32
+    float*         out;           // +40
+    size_t         cnt_kb;        // +48
+    size_t         half_idx;      // +56
+    size_t         n_triplets;    // +64
+    size_t         qs_tok_bytes;  // +72
+    size_t         dx_tok_bytes;  // +80
+    size_t         out_tok_bytes; // +88
+    size_t         load_acc;      // +96
+};
+using UnpackPq2KBlkFn = void(*)(const uint8_t* w_panel, uint8_t* out_u8_half0, uint8_t* out_u8_half1, size_t cnt_kb);
+using GemmU8Tile4x3Fn = void(*)(const GemmU8BatchArgs* args);
+
+struct GemvPairArgs {
+    const uint8_t* w_panel;   // +0
+    const int8_t*  x0_qs;     // +8
+    const float*   x0_dx;     // +16
+    const int32_t* x0_sum128; // +24
+    const int8_t*  x1_qs;     // +32
+    const float*   x1_dx;     // +40
+    const int32_t* x1_sum128; // +48
+    float*         out0;      // +56
+    float*         out1;      // +64
+    size_t         n_kb;      // +72
+};
+using GemvPairPanel8Fn = void(*)(const GemvPairArgs* args);
+
 struct JitKernels {
     IsaTier tier = IsaTier::Scalar;
     GemvPanel8Fn gemv_panel8 = nullptr;
     GemvPanel8MultiFn gemv_panel8_multi = nullptr;
     GemmPanel4x3Fn gemm_panel4x3 = nullptr;
     GemmTile4x3Fn gemm_tile4x3 = nullptr;
+
+    // Q4_0 and PQ2_0 JIT kernels (bit-identical to scalar reference, AVX-VNNI + AVX2 fallback)
+    GemvPanel8Fn      gemv_q4_panel8 = nullptr;
+    GemvPanel8MultiFn gemv_q4_panel8_multi = nullptr;
+    GemmTile4x3Fn     gemm_q4_tile4x3 = nullptr;
+
+    GemvPanel8Fn      gemv_pq2_panel8 = nullptr;
+    GemvPanel8MultiFn gemv_pq2_panel8_multi = nullptr;
+    GemmTile4x3Fn     gemm_pq2_tile4x3 = nullptr;
+    UnpackPq2KBlkFn   unpack_pq2_kblk = nullptr;
+    GemmU8Tile4x3Fn   gemm_u8_tile4x3 = nullptr;
+    GemvPairPanel8Fn  gemv_pq2_panel8_pair = nullptr;
 
     Result<void> init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTier max_tier = IsaTier::AVX10_2);
 };
@@ -101,7 +147,47 @@ void ffn_swiglu_q8_0_packed(const JitKernels& jk, ComputePool& pool,
                             const Q8ActBatch& act, float* out, size_t cols, size_t rows,
                             float* scratch_gate_up);
 
+// Q4_0 and PQ2_0 packed RowPanel8 GEMV/GEMM dispatch + multi-target + FFN SwiGLU.
+void matmul_q4_0_packed(const JitKernels& jk, ComputePool& pool,
+                        const uint8_t* packed_w, const Q8ActBatch& act,
+                        float* out, size_t cols, size_t rows);
+void matmul_q4_0_multi_packed(const JitKernels& jk, ComputePool& pool,
+                              const Q8MatmulTarget* targets, size_t n_targets,
+                              const Q8ActBatch& act, size_t cols);
+void ffn_swiglu_q4_0_packed(const JitKernels& jk, ComputePool& pool,
+                            const uint8_t* packed_gate, const uint8_t* packed_up,
+                            const Q8ActBatch& act, float* out, size_t cols, size_t rows);
+
+void matmul_pq2_0_packed(const JitKernels& jk, ComputePool& pool,
+                         const uint8_t* packed_w, const Q8ActBatch& act,
+                         float* out, size_t cols, size_t rows);
+void matmul_pq2_0_multi_packed(const JitKernels& jk, ComputePool& pool,
+                               const Q8MatmulTarget* targets, size_t n_targets,
+                               const Q8ActBatch& act, size_t cols);
+void ffn_swiglu_pq2_0_packed(const JitKernels& jk, ComputePool& pool,
+                             const uint8_t* packed_gate, const uint8_t* packed_up,
+                             const Q8ActBatch& act, float* out, size_t cols, size_t rows);
+
+// Fast AVX2+FMA Prism Hadamard transform (block_size power-of-two, typically 1024).
+// Forward: out = FWHT((signs ? signs * : 1) * (perm_rep > 1 ? gdn_v_perm(in) : in))
+void hadamard_forward_f32_avx2(const float* in, float* out, size_t n, size_t block_size,
+                               const float* signs = nullptr, size_t perm_hd = 0,
+                               size_t perm_nk = 0, size_t perm_rep = 0);
+
+// Fused Hadamard forward transform + direct Q8 activation quantization across [n_tokens, n].
+void hadamard_prepare_q8_avx2(ComputePool& pool, const float* in, Q8ActBatch& out,
+                              size_t n_tokens, size_t n, size_t block_size,
+                              const float* signs = nullptr, size_t perm_hd = 0,
+                              size_t perm_nk = 0, size_t perm_rep = 0);
+
+// Inverse: out = (signs ? signs * : 1) * FWHT(in)
+void hadamard_inverse_f32_avx2(const float* in, float* out, size_t n, size_t block_size,
+                               const float* signs = nullptr);
+
 // Fast AVX2 elementwise / attention kernels (strict batch/thread-invariant decode!)
+void vec_silu_f32_avx2(const float* in, float* out, size_t n);
+void vec_mul_silu_f32_avx2(float* dst, const float* z, size_t n);
+void vec_mul_sigmoid_f32_avx2(float* dst, const float* gate, size_t n);
 void rmsnorm_f32_avx2(const float* x, const float* w, float* y, size_t n, float eps);
 void rmsnorm_batch_f32(ComputePool& pool, const float* x, const float* w, float* y,
                        size_t n_tokens, size_t n, float eps);

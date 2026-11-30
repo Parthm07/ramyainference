@@ -31,3 +31,10 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# Local reference engines (PrismML llama.cpp fork binaries) — downloaded, not committed
+/tools/
+.ignore

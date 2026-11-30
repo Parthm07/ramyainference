@@ -235,9 +235,14 @@ GovState MemoryGovernor::evaluate_transition(const MemorySnapshot& snap, uint64_
 }
 
 bool MemoryGovernor::check_commit_safe(const MemorySnapshot& snap, uint64_t planned_bytes) const {
-    const uint64_t margin = 1024ull * 1024 * 1024;
-    if (snap.commit_limit <= margin) return false;
-    return snap.commit_total + planned_bytes <= snap.commit_limit - margin;
+    if (snap.commit_limit == 0) return true;
+    const uint64_t margin = 128ull * 1024 * 1024;
+    if (snap.commit_limit > margin && snap.commit_total + planned_bytes <= snap.commit_limit - margin) {
+        return true;
+    }
+    // On Windows with a system-managed pagefile, CommitLimit only reflects the current pagefile size before
+    // on-demand expansion. If enough free physical RAM exists above H_ram, allow VirtualAlloc to try committing.
+    return snap.avail_phys >= planned_bytes + snap.headroom_ram;
 }
 
 Result<Arena> MemoryGovernor::alloc_hot_arena(size_t bytes, bool try_large_pages) {
