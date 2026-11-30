@@ -2,13 +2,32 @@
 
 A Windows-first, C++20 LLM inference engine designed from bare-metal physics to run dense, hybrid Gated DeltaNet, ternary (`PQ2_0` / `PTQ1_0`), and MoE models up to ~40B parameters with **zero silent quality loss** and **maximum hardware bandwidth utilization**.
 
-> Built on custom **Xbyak runtime x86-64 JIT kernels** (AVX-VNNI + non-VNNI AVX2), **Windows 11 `IoRing` async unbuffered I/O**, **zero-idle hybrid P/E scheduling**, **crash-safe SoA `.packed` containers**, and **lossless speculative decoding** (`SuffixDecoding` + upcoming `MTP`).
+> Built on custom **Xbyak runtime x86-64 JIT kernels** (AVX-VNNI + non-VNNI AVX2), **Windows 11 `IoRing` async unbuffered I/O**, **zero-idle hybrid P/E scheduling**, **crash-safe SoA `.packed` containers**, and **lossless speculative decoding** (`SuffixDecoding` + `MTP`, also lossless under sampling).
 
 ---
 
-## Verified Status & Benchmarks (vs `llama.cpp b12669`)
+## Slice 3 Status: Qwen3.5 hybrid family, ternary Bonsai 27B, K-quants
 
-Currently **Slice 1 (Core Foundations)** and **Slice 2 (`Qwen3-0.6B-Q8_0` Engine + Cross-Machine `AVX2` Hardening)** are implemented and verified end-to-end on Windows 11 x64 (`13th Gen Intel Core i5-13420H`, `4P+4E`, `16 GiB DDR5-4800`, NVMe SSD). Every metric below is directly measured back-to-back in [progress.md](progress.md).
+All numbers are measured back-to-back on the machine below (CPU only, 4 threads for the reference engines); details and history in [progress.md](progress.md).
+
+| Model | Format | Test | ramyainfer | Reference engine | Delta |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Ternary-Bonsai-2.5-27B | PQ2_0 | pp64 | **23.44 t/s** | 10.45 (PrismML llama.cpp) | **2.2×** |
+| Ternary-Bonsai-2.5-27B | PQ2_0 | generation (96 tok, MTP) | **8.45 t/s** | 3.82 tg32 (PrismML) | **2.2×** |
+| Ternary-Bonsai-2.5-27B | PTQ1_0 | pp64 / tg32 | **17.54 / 5.09 t/s** | 2.32 / 1.68 (PrismML) | **7.6× / 3.0×** |
+| Qwen3.5-4B | Q4_K_M | pp512 / tg128 | **84.24 / 14.13 t/s** | 56.18 / 12.04 (llama.cpp b12669) | **+50% / +17%** |
+| Qwen3.5-0.8B | Q4_K_M | pp512 / tg128 | **514.87 / 67.47 t/s** | 350.06 / 57.45 | **+47% / +17%** |
+| Qwen3.5-0.8B | Q8_0 | pp512 / tg128 | **394.09 / 51.70 t/s** | 238.80 / 41.69 | **+65% / +24%** |
+
+**Quality gates:** Bonsai 27B (PQ2_0 and PTQ1_0) greedy output is byte-identical to the PrismML llama.cpp CPU build, and Qwen3.5-0.8B Q8_0 to upstream llama.cpp, with speculation off and on. K-quant kernels are bit-exact against their scalar reference on every ISA, tile size and thread count (K-quants are not bit-identical to llama.cpp by design; see progress.md).
+
+**Formats:** Q8_0, Q4_0, PQ2_0, PTQ1_0 (lossless 2-bit repack), Q4_K, Q5_K, Q6_K. **Architectures:** `qwen3` (dense, Q8_0), `qwen35` (Gated DeltaNet hybrid, MTP, Prism Hadamard, tied/untied heads).
+
+---
+
+## Slice 1–2 Status & Benchmarks (vs `llama.cpp b12669`)
+
+**Slice 1 (Core Foundations)** and **Slice 2 (`Qwen3-0.6B-Q8_0` Engine + Cross-Machine `AVX2` Hardening)** are implemented and verified end-to-end on Windows 11 x64 (`13th Gen Intel Core i5-13420H`, `4P+4E`, `16 GiB DDR5-4800`, NVMe SSD). Every metric below is directly measured back-to-back in [progress.md](progress.md).
 
 ### Verified Correctness Gates
 - **`test_slice1` (6/6 passed):** Xbyak W^X JIT (`VirtualAlloc RW -> VirtualProtect RX`), **`0.000%` idle CPU** over 500 ms, unbuffered `IoRing` P0–P3 (`ver=400`), `MemoryGovernor` arenas & state machine, byte-identical `.packed` SHA-256 roundtrip, and **1,000 / 1,000 crash-safety fault-injection trials (`0` corruptions)**.
