@@ -528,15 +528,19 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     const GGUFFile& gf = *gf_r;
 
     const std::string arch = gf.get_str("general.architecture").value_or("");
-    if (arch != "qwen35" && arch != "qwen3") {
+    if (arch != "qwen35" && arch != "qwen3" && arch != "qwen3moe") {
         return fail("Expected general.architecture=qwen35, got '" + arch + "'");
     }
 
     if (auto r = tokenizer_.load_from_gguf(gf); !r) return r.error();
 
     cfg_.vocab_size         = static_cast<uint32_t>(tokenizer_.vocab_size());
-    const bool dense = (arch == "qwen3");
+    const bool dense = (arch == "qwen3" || arch == "qwen3moe");
     auto ak = [&](const char* key) { return arch + "." + key; };
+    cfg_.moe           = (arch == "qwen3moe");
+    cfg_.n_expert      = static_cast<uint32_t>(gf.get_u64(ak("expert_count")).value_or(0));
+    cfg_.n_expert_used = static_cast<uint32_t>(gf.get_u64(ak("expert_used_count")).value_or(0));
+    cfg_.n_ff_exp      = static_cast<uint32_t>(gf.get_u64(ak("expert_feed_forward_length")).value_or(0));
     cfg_.n_layer_all        = static_cast<uint32_t>(gf.get_u64(ak("block_count")).value_or(65));
     const uint32_t n_nextn  = static_cast<uint32_t>(gf.get_u64(ak("nextn_predict_layers")).value_or(0));
     cfg_.has_mtp            = (n_nextn > 0 && cfg_.n_layer_all > n_nextn);
@@ -620,6 +624,10 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         r.rows = wt->ndim >= 2 ? wt->shape[1] : 1;
         r.packed_off = wt->off;
         r.bytes = wt->bytes;
+        if (wt->ndim == 3) {
+            r.n_expert = static_cast<uint32_t>(wt->shape[2]);
+            r.expert_stride = wt->bytes / wt->shape[2];
+        }
         r.layer = wt->layer;
         r.hadamard = (hdmd_weights.count(name) > 0);
         r.gdn_v_perm = (cfg_.hdmd_gdn_v_grouped && std::string_view(name).find(".ssm_out.") != std::string_view::npos);
@@ -951,9 +959,21 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         if (lw.post_attention_norm.bytes == 0) {
             if (auto r = load_t(lw.post_attention_norm, "ffn_norm.weight"); !r) return r.error();
         }
-        if (auto r = load_t(lw.ffn_gate, "ffn_gate.weight"); !r) return r.error();
-        if (auto r = load_t(lw.ffn_up, "ffn_up.weight"); !r) return r.error();
-        if (auto r = load_t(lw.ffn_down, "ffn_down.weight"); !r) return r.error();
+        lw.is_moe = cfg_.moe && !is_mtp;
+        if (lw.is_moe) {
+            if (auto r = load_t(lw.ffn_gate_inp, "ffn_gate_inp.weight"); !r) return r.error();
+            if (auto r = load_t(lw.ffn_gate_exps, "ffn_gate_exps.weight"); !r) return r.error();
+            if (auto r = load_t(lw.ffn_up_exps, "ffn_up_exps.weight"); !r) return r.error();
+            if (auto r = load_t(lw.ffn_down_exps, "ffn_down_exps.weight"); !r) return r.error();
+            if (lw.ffn_gate_inp.type != GGMLType::F32 || lw.ffn_gate_exps.n_expert != cfg_.n_expert ||
+                lw.ffn_gate_exps.expert_stride == 0) {
+                return fail("Unsupported MoE layout (expect F32 router and RowPanel8-packed 3-D experts)");
+            }
+        } else {
+            if (auto r = load_t(lw.ffn_gate, "ffn_gate.weight"); !r) return r.error();
+            if (auto r = load_t(lw.ffn_up, "ffn_up.weight"); !r) return r.error();
+            if (auto r = load_t(lw.ffn_down, "ffn_down.weight"); !r) return r.error();
+        }
 
         if (lw.is_recr) {
             if (auto r = load_t(lw.attn_qkv, "attn_qkv.weight"); !r) return r.error();
@@ -1001,7 +1021,8 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         for (const auto& lw : layers_) {
             for (const Qwen35TensorRef* r : {&lw.ffn_gate, &lw.ffn_up, &lw.ffn_down, &lw.attn_qkv, &lw.attn_gate,
                                              &lw.ssm_alpha, &lw.ssm_beta, &lw.ssm_out, &lw.attn_q, &lw.attn_k,
-                                             &lw.attn_v, &lw.attn_output, &lw.nextn_eh_proj, &lw.nextn_shared_head}) {
+                                             &lw.attn_v, &lw.attn_output, &lw.nextn_eh_proj, &lw.nextn_shared_head,
+                                             &lw.ffn_gate_exps, &lw.ffn_up_exps, &lw.ffn_down_exps}) {
                 chk(*r);
             }
         }
@@ -1047,6 +1068,7 @@ void Qwen35Model::rebind_layer_pointers(uint32_t il, const uint8_t* group_base, 
     };
     bind(lw.attn_norm); bind(lw.post_attention_norm);
     bind(lw.ffn_gate);  bind(lw.ffn_up); bind(lw.ffn_down);
+    bind(lw.ffn_gate_inp); bind(lw.ffn_gate_exps); bind(lw.ffn_up_exps); bind(lw.ffn_down_exps);
     if (lw.is_recr) {
         bind(lw.attn_qkv); bind(lw.attn_gate); bind(lw.ssm_a); bind(lw.ssm_dt_bias);
         bind(lw.ssm_alpha); bind(lw.ssm_beta); bind(lw.ssm_conv1d);
@@ -1393,7 +1415,85 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
 }
 
+// Mixture-of-experts FFN (qwen3moe): softmax router -> top-k -> renormalised weights; tokens are grouped
+// per expert so each expert's matmuls run once per batch. Each token sums its experts in ascending expert
+// order, so the result per token does not depend on the batch (decode == batched verify, bit for bit).
+void Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
+    const auto& L = layers_[il];
+    const size_t E = cfg_.n_embd;
+    const size_t NE = cfg_.n_expert;
+    const size_t K = cfg_.n_expert_used;
+    const size_t F = cfg_.n_ff_exp;
+
+    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(L.post_attention_norm.ptr),
+                      norm_buf_.data(), M, E, cfg_.rms_eps);
+    moe_logits_.resize(M * NE);
+    matmul_f32_weight(pool_, L.ffn_gate_inp, norm_buf_.data(), moe_logits_.data(), M);
+
+    moe_sel_.resize(M * K);
+    moe_w_.resize(M * K);
+    std::vector<std::pair<float, int32_t>> pr(NE);
+    for (size_t t = 0; t < M; ++t) {
+        const float* lg = moe_logits_.data() + t * NE;
+        float mx = lg[0];
+        for (size_t e = 1; e < NE; ++e) mx = (std::max)(mx, lg[e]);
+        float sum = 0.0f;
+        for (size_t e = 0; e < NE; ++e) { pr[e] = {std::exp(lg[e] - mx), static_cast<int32_t>(e)}; sum += pr[e].first; }
+        for (size_t e = 0; e < NE; ++e) pr[e].first /= sum;
+        std::partial_sort(pr.begin(), pr.begin() + static_cast<ptrdiff_t>(K), pr.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        float wsum = 0.0f;
+        for (size_t k = 0; k < K; ++k) wsum += pr[k].first;
+        for (size_t k = 0; k < K; ++k) {
+            moe_sel_[t * K + k] = pr[k].second;
+            moe_w_[t * K + k] = pr[k].first / wsum;
+        }
+    }
+
+    residual_.assign(M * E, 0.0f);
+    for (size_t e = 0; e < NE; ++e) {
+        moe_tok_.clear();
+        std::vector<float> wts;
+        for (size_t t = 0; t < M; ++t) {
+            for (size_t k = 0; k < K; ++k) {
+                if (moe_sel_[t * K + k] == static_cast<int32_t>(e)) { moe_tok_.push_back(static_cast<int32_t>(t)); wts.push_back(moe_w_[t * K + k]); }
+            }
+        }
+        const size_t m = moe_tok_.size();
+        if (m == 0) continue;
+        moe_x_.resize(m * E);
+        for (size_t j = 0; j < m; ++j) std::memcpy(moe_x_.data() + j * E, norm_buf_.data() + moe_tok_[j] * E, E * sizeof(float));
+        prepare_act_kq(uses_kq_, pool_, moe_x_.data(), moe_act_, m, E, false, cfg_.hdmd_block_size, nullptr);
+
+        auto view = [&](const Qwen35TensorRef& w) {
+            Qwen35TensorRef v = w;
+            v.ptr = w.ptr + e * w.expert_stride;
+            return v;
+        };
+        moe_g_.resize(m * F);
+        moe_u_.resize(m * F);
+        matmul_qweight(jit_, pool_, view(L.ffn_gate_exps), moe_act_, moe_g_.data());
+        matmul_qweight(jit_, pool_, view(L.ffn_up_exps), moe_act_, moe_u_.data());
+        for (size_t i = 0; i < m * F; ++i) moe_g_[i] = (moe_g_[i] / (1.0f + std::exp(-moe_g_[i]))) * moe_u_[i];
+
+        prepare_act_kq(uses_kq_, pool_, moe_g_.data(), moe_act_, m, F, false, cfg_.hdmd_block_size, nullptr);
+        moe_y_.resize(m * E);
+        matmul_qweight(jit_, pool_, view(L.ffn_down_exps), moe_act_, moe_y_.data());
+        for (size_t j = 0; j < m; ++j) {
+            float* dst = residual_.data() + moe_tok_[j] * E;
+            const float* src = moe_y_.data() + j * E;
+            const float w = wts[j];
+            for (size_t c = 0; c < E; ++c) dst[c] += w * src[c];
+        }
+    }
+    add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
+}
+
 void Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
+    if (layers_[il].is_moe) {
+        run_moe_ffn(il, M);
+        return;
+    }
     const auto& L = layers_[il];
     const size_t E = cfg_.n_embd;
     const size_t F = cfg_.n_ff;

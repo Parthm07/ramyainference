@@ -510,6 +510,108 @@ bool test_dense_qwen3_generic() {
     return true;
 }
 
+
+std::vector<uint8_t> gen_q8(size_t cols, size_t rows, std::mt19937& rng) {
+    std::uniform_int_distribution<int> q_dist(-127, 127);
+    std::uniform_int_distribution<int> s_dist(0x1C00, 0x2400);
+    const size_t n_kb = cols / 32;
+    std::vector<uint8_t> buf(rows * n_kb * 34);
+    for (size_t i = 0; i < rows * n_kb; ++i) {
+        auto* b = reinterpret_cast<BlockQ8_0*>(buf.data() + i * 34);
+        b->d = static_cast<uint16_t>(s_dist(rng));
+        for (auto& q : b->qs) q = static_cast<int8_t>(q_dist(rng));
+    }
+    return buf;
+}
+
+// Synthetic qwen3moe: 3-D Q8_0 expert tensors packed per expert, F32 router, top-2 of 8 experts.
+// Batched prefill / speculative verify must reproduce strict token-by-token decoding exactly.
+bool test_synthetic_moe() {
+    std::printf("Test 1d: Synthetic qwen3moe (3-D experts, router top-k, grouped batches)...\n");
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "winfer_slice3_moe";
+    std::filesystem::create_directories(tmp_dir);
+    const std::wstring gguf_path = (tmp_dir / "synth_moe.gguf").wstring();
+    std::filesystem::remove(gguf_path);
+    std::filesystem::remove((tmp_dir / "synth_moe.packed").wstring());
+
+    constexpr uint32_t V = 64, E = 256, H = 4, Hkv = 2, D = 64, NE = 8, KU = 2, FF = 128;
+    SynthGgufWriter w;
+    w.add_str("general.architecture", "qwen3moe");
+    w.add_u32("qwen3moe.block_count", 2);
+    w.add_u32("qwen3moe.embedding_length", E);
+    w.add_u32("qwen3moe.feed_forward_length", 512);
+    w.add_u32("qwen3moe.attention.head_count", H);
+    w.add_u32("qwen3moe.attention.head_count_kv", Hkv);
+    w.add_u32("qwen3moe.attention.key_length", D);
+    w.add_u32("qwen3moe.attention.value_length", D);
+    w.add_u32("qwen3moe.context_length", 512);
+    w.add_f32("qwen3moe.rope.freq_base", 1000000.0f);
+    w.add_f32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.add_u32("qwen3moe.expert_count", NE);
+    w.add_u32("qwen3moe.expert_used_count", KU);
+    w.add_u32("qwen3moe.expert_feed_forward_length", FF);
+    w.add_str("tokenizer.ggml.model", "gpt2");
+    std::vector<std::string> vocab;
+    for (uint32_t i = 0; i < V; ++i) vocab.push_back("tok" + std::to_string(i));
+    vocab[60] = "<|endoftext|>"; vocab[61] = "<|im_start|>"; vocab[62] = "<|im_end|>";
+    w.add_str_arr("tokenizer.ggml.tokens", vocab);
+    w.add_u32("tokenizer.ggml.eos_token_id", 62);
+    w.add_u32("tokenizer.ggml.bos_token_id", 60);
+
+    std::mt19937 rng(77);
+    w.add_tensor("token_embd.weight", {E, V}, GGMLType::Q8_0, gen_q8(E, V, rng));
+    w.add_tensor("output.weight", {E, V}, GGMLType::Q8_0, gen_q8(E, V, rng));
+    w.add_tensor("output_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+    for (uint32_t l = 0; l < 2; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        w.add_tensor(p + "attn_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+        w.add_tensor(p + "ffn_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+        w.add_tensor(p + "attn_q.weight", {E, H * D}, GGMLType::Q8_0, gen_q8(E, H * D, rng));
+        w.add_tensor(p + "attn_k.weight", {E, Hkv * D}, GGMLType::Q8_0, gen_q8(E, Hkv * D, rng));
+        w.add_tensor(p + "attn_v.weight", {E, Hkv * D}, GGMLType::Q8_0, gen_q8(E, Hkv * D, rng));
+        w.add_tensor(p + "attn_output.weight", {H * D, E}, GGMLType::Q8_0, gen_q8(H * D, E, rng));
+        w.add_tensor(p + "attn_q_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng, 0.8f, 1.2f));
+        w.add_tensor(p + "attn_k_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng, 0.8f, 1.2f));
+        w.add_tensor(p + "ffn_gate_inp.weight", {E, NE}, GGMLType::F32, gen_f32(E * NE, rng, -0.2f, 0.2f));
+        w.add_tensor(p + "ffn_gate_exps.weight", {E, FF, NE}, GGMLType::Q8_0, gen_q8(E, FF * NE, rng));
+        w.add_tensor(p + "ffn_up_exps.weight", {E, FF, NE}, GGMLType::Q8_0, gen_q8(E, FF * NE, rng));
+        w.add_tensor(p + "ffn_down_exps.weight", {FF, E, NE}, GGMLType::Q8_0, gen_q8(FF, E * NE, rng));
+    }
+    CHECK(w.write(gguf_path), "Failed writing synthetic MoE GGUF");
+
+    Qwen35RunConfig cfg;
+    cfg.max_context = 128;
+    Qwen35Model m;
+    auto lr = m.load(gguf_path, cfg);
+    CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
+    CHECK(m.config().moe && m.config().n_expert == NE, "MoE config not detected");
+    const std::vector<int32_t> prompt{1, 5, 9, 13, 17, 21, 25};
+
+    std::vector<int32_t> seq_ref;
+    m.reset_state();
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        CHECK(static_cast<bool>(m.eval_tokens(&prompt[i], 1, static_cast<uint32_t>(i), i + 1 == prompt.size())), "eval 1-by-1");
+    }
+    int32_t cur = static_cast<int32_t>(m.sample_greedy());
+    seq_ref.push_back(cur);
+    for (int step = 0; step < 15; ++step) {
+        CHECK(static_cast<bool>(m.eval_tokens(&cur, 1, static_cast<uint32_t>(prompt.size() + step), true)), "decode");
+        cur = static_cast<int32_t>(m.sample_greedy());
+        seq_ref.push_back(cur);
+    }
+    for (bool spec : {false, true}) {
+        std::vector<int32_t> toks;
+        CHECK(static_cast<bool>(m.generate_greedy(prompt, 16, spec, [&](int32_t t) { toks.push_back(t); })), "generate");
+        CHECK(!toks.empty() && toks.size() <= seq_ref.size() && std::equal(toks.begin(), toks.end(), seq_ref.begin()),
+              "MoE batched prefill / speculation diverged from 1-by-1 decoding");
+    }
+    m.shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("  PASS (prefill + spec ON/OFF == 1-by-1, %zu tokens)\n", seq_ref.size());
+    return true;
+}
+
 bool test_real_bonsai_27b() {
     const wchar_t* target = std::filesystem::exists(kBonsaiPackedPath) ? kBonsaiPackedPath : kBonsai27BPath;
     if (!std::filesystem::exists(target)) {
@@ -586,6 +688,7 @@ int main(int argc, char** argv) {
     if (!test_synthetic_qwen35_end_to_end()) return 1;
     if (!test_qwen35_small_golden()) return 1;
     if (!test_dense_qwen3_generic()) return 1;
+    if (!test_synthetic_moe()) return 1;
     if (run_real) {
         if (!test_real_bonsai_27b()) return 1;
         if (!test_real_bonsai_ptq1()) return 1;

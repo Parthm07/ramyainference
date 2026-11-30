@@ -57,6 +57,12 @@ struct Qwen35Config {
     bool     hdmd_gdn_v_grouped = false;
     bool     hdmd_tied_output = false;
     bool     hdmd_inv_tok_embd = false;
+
+    // Mixture of experts (qwen3moe)
+    bool     moe = false;
+    uint32_t n_expert = 0;
+    uint32_t n_expert_used = 0;
+    uint32_t n_ff_exp = 0;
 };
 
 struct Qwen35RunConfig {
@@ -82,6 +88,8 @@ struct Qwen35TensorRef {
     uint32_t       layer = 0xFFFFFFFFu;
     bool           hadamard = false;
     bool           gdn_v_perm = false;
+    uint32_t       n_expert = 0;      // 3-D expert tensors: rows are per expert
+    uint64_t       expert_stride = 0; // packed bytes per expert
 };
 
 struct Qwen35LayerWeights {
@@ -119,6 +127,13 @@ struct Qwen35LayerWeights {
     Qwen35TensorRef nextn_eh_proj;
     Qwen35TensorRef nextn_shared_head_norm;
     Qwen35TensorRef nextn_shared_head;
+
+    // MoE FFN
+    bool is_moe = false;
+    Qwen35TensorRef ffn_gate_inp;   // F32 router [n_embd, n_expert]
+    Qwen35TensorRef ffn_gate_exps;  // [n_embd, n_ff_exp, n_expert]
+    Qwen35TensorRef ffn_up_exps;
+    Qwen35TensorRef ffn_down_exps;  // [n_ff_exp, n_embd, n_expert]
 };
 
 struct Qwen35GenStats {
@@ -319,6 +334,13 @@ private:
     std::vector<float> gdn_gate_;
     std::vector<float> gdn_conv_out_;
     std::vector<float> gdn_out_;
+    // MoE scratch
+    std::vector<float>   moe_logits_;
+    std::vector<int32_t> moe_sel_;
+    std::vector<float>   moe_w_;
+    std::vector<float>   moe_x_, moe_g_, moe_u_, moe_y_;
+    std::vector<int32_t> moe_tok_;
+    Q8ActBatch           moe_act_;
     // Replay buffers during deferred-commit verification
     std::vector<float> replay_conv_backup_;
     std::vector<float> replay_qkv_;
@@ -341,6 +363,7 @@ private:
                        float* out_replay_qkv, float* out_replay_g, float* out_replay_beta);
     void run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool kv_only = false);
     void run_ffn_layer(uint32_t il, size_t M);
+    void run_moe_ffn(uint32_t il, size_t M);
     void run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits);
 
     // MTP NextN runners (blk.64)

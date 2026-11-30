@@ -168,3 +168,10 @@
 
 - `Qwen35Model` also loads `general.architecture = qwen3`: arch-prefixed metadata, every layer full attention, ungated `attn_q` (detected from its row count), RoPE over the full head, `ffn_norm` naming, no DeltaNet state. The CLI uses it for qwen3 whenever the weights are not Q8_0 (e.g. Q4_K_M), or with `--generic`.
 - New `test_slice3` Test 1c: Qwen3-0.6B-Q8_0 on `Qwen35Model` is token-identical to the dedicated `Qwen3Model` (48 tokens, spec OFF and ON).
+
+### 2026-12-01 — Slice 5 start: qwen3moe mixture-of-experts on the general engine
+
+- 3-D expert tensors `[cols, rows, n_expert]` are packed (sidecar) as `n_expert` stacked RowPanel8/KQ matrices (rows % 8 == 0 → no panel straddles experts; expert `e` at `e × stride`), verified by the pack sha256 round trip.
+- `qwen3moe`: dense Qwen3 attention + MoE FFN — F32 router, softmax, top-k, renormalised weights; tokens grouped per expert so each expert's gate/up/down run once per batch; each token accumulates its experts in ascending expert order, so decode and batched verify are bit-identical.
+- New `test_slice3` Test 1d (synthetic qwen3moe, 8 experts top-2, Q8_0 experts): batched prefill and speculation ON/OFF == strict 1-by-1 decoding.
+- **Pending:** real Qwen3-30B-A3B-Q4_K_M (18.56 GB, larger than RAM) parity vs llama.cpp and benchmarks — downloading.

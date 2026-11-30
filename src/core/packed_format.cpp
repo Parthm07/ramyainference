@@ -11,13 +11,23 @@ namespace winfer {
 
 namespace {
 
-bool is_rowpanel8_candidate(const GGUFTensorInfo& t) {
-    if (t.ndims != 2 || t.dims[1] < 8) return false;
+// 3-D expert tensors [cols, rows, n_expert] (sidecar only) pack as n_expert stacked matrices: with
+// rows % 8 == 0 no panel straddles two experts, so expert e's panels start at e * packed_bytes(cols, rows).
+bool is_rowpanel8_candidate(const GGUFTensorInfo& t, bool allow_3d = false) {
+    if (t.ndims == 3) {
+        if (!allow_3d || (t.dims[1] % 8) != 0) return false;
+    } else if (t.ndims != 2 || t.dims[1] < 8) {
+        return false;
+    }
     if (t.name == "token_embd.weight") return false;
     const auto tr = ggml_type_traits(t.type);
     if (t.type == GGMLType::PTQ1_0 && (t.dims[1] % 8) != 0) return false; // repack needs whole panels
     if (is_kquant(t.type) && (t.dims[1] % 8) != 0) return false;
     return tr.block_bytes > 0 && (t.dims[0] % tr.block_elems == 0);
+}
+
+uint64_t panel_rows_of(const uint64_t* dims, uint32_t ndims) {
+    return dims[1] * (ndims >= 3 ? dims[2] : 1);
 }
 
 uint32_t parse_block_layer(std::string_view name, uint32_t& group_layer) {
@@ -170,7 +180,7 @@ Result<void> verify_packed_hash(const PackedFile& pf, const Sha256Digest& expect
         }
         if (t->pack_type == P_ROWPANEL8 || t->pack_type == P_ROWPANEL8_PQ2PL || t->pack_type == P_ROWPANEL8_KQ) {
             raw_buf.resize(static_cast<size_t>(t->src_bytes));
-            unpack_rowpanel8(packed_buf.data(), raw_buf.data(), t->shape[0], t->shape[1],
+            unpack_rowpanel8(packed_buf.data(), raw_buf.data(), t->shape[0], panel_rows_of(t->shape, t->ndim),
                              static_cast<GGMLType>(t->src_type),
                              t->pack_type == P_ROWPANEL8);
             if (auto r = hasher.update(raw_buf.data(), raw_buf.size()); !r) {
@@ -637,9 +647,10 @@ Result<PackStats> pack_gguf_sidecar(const std::wstring& src_gguf, const std::wst
             wt.kblock = ggml_type_traits(gt->type).block_elems;
 
             const uint8_t* payload_ptr = raw_buf.data();
-            if (is_rowpanel8_candidate(*gt)) {
-                pack_buf.resize(static_cast<size_t>(rowpanel8_packed_bytes(gt->type, gt->dims[0], gt->dims[1])));
-                pack_rowpanel8(raw_buf.data(), pack_buf.data(), gt->dims[0], gt->dims[1], gt->type);
+            if (is_rowpanel8_candidate(*gt, true)) {
+                const uint64_t prow = panel_rows_of(gt->dims.data(), gt->ndims);
+                pack_buf.resize(static_cast<size_t>(rowpanel8_packed_bytes(gt->type, gt->dims[0], prow)));
+                pack_rowpanel8(raw_buf.data(), pack_buf.data(), gt->dims[0], prow, gt->type);
                 payload_ptr = pack_buf.data();
                 wt.bytes = pack_buf.size();
                 wt.pack_type = rowpanel8_pack_type(gt->type);
@@ -1172,7 +1183,7 @@ Result<PackStats> unpack_to_gguf(const std::wstring& packed_path, const std::wst
         }
         if (t->pack_type == P_ROWPANEL8 || t->pack_type == P_ROWPANEL8_PQ2PL || t->pack_type == P_ROWPANEL8_KQ) {
             ubuf.resize(static_cast<size_t>(t->src_bytes));
-            unpack_rowpanel8(pbuf.data(), ubuf.data(), t->shape[0], t->shape[1],
+            unpack_rowpanel8(pbuf.data(), ubuf.data(), t->shape[0], panel_rows_of(t->shape, t->ndim),
                              static_cast<GGMLType>(t->src_type),
                              t->pack_type == P_ROWPANEL8);
             write_all(ho, ubuf.data(), ubuf.size());

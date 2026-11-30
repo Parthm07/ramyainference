@@ -227,7 +227,7 @@ std::string detect_model_arch(const std::wstring& path) {
 // qwen35 always runs on Qwen35Model. Dense qwen3 uses the Q8_0-specialised Qwen3Model unless its
 // weights are another format (e.g. Q4_K_M) or --generic is given, then the general Qwen35Model.
 bool use_generic_engine(const std::wstring& path, const std::string& arch, bool force_generic) {
-    if (arch == "qwen35") return true;
+    if (arch == "qwen35" || arch == "qwen3moe") return true;
     if (arch != "qwen3") return false;
     if (force_generic) return true;
     uint32_t t = static_cast<uint32_t>(GGMLType::Q8_0);
@@ -309,7 +309,7 @@ int cmd_run(int argc, char** argv) {
         std::fprintf(stderr,
             "[stats] arch=%s mode=%s pin=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, map=%.1f MiB, ioring=%d, mtp=%d) | threads=%u | spec=%s (%llu/%llu acc)\n"
             "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",
-            model.config().full_attn_interval == 1 ? "qwen3" : "qwen35",
+            model.config().moe ? "qwen3moe" : (model.config().full_attn_interval == 1 ? "qwen3" : "qwen35"),
             ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
             ls.load_ms, ls.io_ms, ls.hot_bytes / (1024.0 * 1024.0), ls.mapped_bytes / (1024.0 * 1024.0),
             ls.used_ioring ? 1 : 0, ls.mtp_loaded ? 1 : 0,
@@ -399,7 +399,7 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
     if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
     const auto& ls = model.load_stats();
     std::printf("ramyainfer bench | arch=%s | mode=%s | pin=%u/%u | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms)\n",
-                model.config().full_attn_interval == 1 ? "qwen3" : "qwen35",
+                model.config().moe ? "qwen3moe" : (model.config().full_attn_interval == 1 ? "qwen3" : "qwen35"),
                 ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
                 isa_tier_name(model.jit().tier), model.pool().num_threads(), ls.load_ms, ls.io_ms);
 
