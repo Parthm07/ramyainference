@@ -33,6 +33,14 @@ struct Q8ActBatch {
     std::vector<float>   kd;
     std::vector<int32_t> kbs16;
     size_t k_tokens = 0;
+    // Token-interleaved Q8_K copy for the JIT K-quant tiles: tiles of kq_rl_nt tokens, per tile
+    // [sb][t][256] qs, [sb][t] d, [sb][t][8] bsum32, [sb][t][16] -32*bsum16.
+    mutable std::vector<int8_t>  kqs_rl;
+    mutable std::vector<float>   kd_rl;
+    mutable std::vector<int32_t> kb32_rl;
+    mutable std::vector<int32_t> kn16_rl;
+    mutable size_t kq_rl_nt = 0;
+    mutable bool kq_rl_valid = false;
 
     void resize(size_t tokens, size_t cols);
 };
@@ -111,6 +119,19 @@ struct Pq2RlArgs {
 };
 using Pq2RlTileFn = void(*)(const Pq2RlArgs* args);
 
+// K-quant tile: one P_ROWPANEL8_KQ panel x NT interleaved Q8_K tokens, all superblocks.
+struct KqArgs {
+    const uint8_t* w;          // +0  panel base
+    size_t         n_sb;       // +8  256-col superblocks
+    const int8_t*  xq;         // +16 tile base in kqs_rl
+    const float*   xd;         // +24 tile base in kd_rl
+    const int32_t* xb32;       // +32 tile base in kb32_rl
+    const int32_t* xn16;       // +40 tile base in kn16_rl
+    float*         out;        // +48 token 0 row-lanes
+    size_t         out_stride; // +56 bytes between tokens' outputs
+};
+using KqTileFn = void(*)(const KqArgs* args);
+
 struct JitKernels {
     IsaTier tier = IsaTier::Scalar;
     GemvPanel8Fn gemv_panel8 = nullptr;
@@ -123,6 +144,8 @@ struct JitKernels {
     GemvPanel8MultiFn gemv_q4_panel8_multi = nullptr;
     GemmTile4x3Fn     gemm_q4_tile4x3 = nullptr;
 
+    KqTileFn          kq_tile[3][7] = {};  // [Q4_K, Q5_K, Q6_K][NT], NT = 1..kq_nt_max
+    uint32_t          kq_nt_max = 0;
     Pq2RlTileFn       pq2_rl_tile[7] = {}; // [NT], NT = 1..pq2_rl_nt_max
     uint32_t          pq2_rl_nt_max = 0;
     GemvPanel8Fn      gemv_pq2_panel8 = nullptr;

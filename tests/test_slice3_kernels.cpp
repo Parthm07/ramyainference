@@ -496,7 +496,7 @@ bool test_kquant_kernels() {
         std::vector<float> wf(rows * cols);
         for (size_t r = 0; r < rows; ++r) dequantize_row_kq_ref(raw.data() + r * row_bytes, wf.data() + r * cols, cols, t);
 
-        for (size_t M : {1, 3, 8}) {
+        for (size_t M : {1, 2, 3, 5, 6, 7, 13}) {
             auto x = make_random_f32(M * cols, static_cast<uint32_t>(M * 31 + cols));
             Q8ActBatch act;
             prepare_q8_activations(x.data(), M, cols, act, nullptr);
@@ -519,12 +519,16 @@ bool test_kquant_kernels() {
             if (max_rel > 2e-2) std::fprintf(stderr, "  %s M=%zu max err/|.|=%.3e\n", name, M, max_rel);
             CHECK(max_rel < 2e-2, "K-quant result far from float reference");
             for (IsaTier tier : {IsaTier::AVX_VNNI, IsaTier::AVX2_FMA_F16C, IsaTier::Scalar}) {
-                const int isa = (tier == IsaTier::Scalar) ? 0 : (tier == IsaTier::AVX_VNNI && cpu.avx_vnni ? 2 : 1);
+                JitCodeArena arena;
+                CHECK(static_cast<bool>(arena.init()), "arena");
+                JitKernels jk;
+                CHECK(static_cast<bool>(jk.init(arena, cpu, tier)), "jit init");
+                const int isa = static_cast<int>(jk.tier);
                 for (int nth : {1, 4}) {
                     ComputePool pool;
                     CHECK(static_cast<bool>(pool.init(nth)), "pool init");
                     std::vector<float> y(M * rows, -7.0f);
-                    matmul_kq_packed(pool, isa, packed.data(), act, y.data(), cols, rows, t);
+                    matmul_kq_packed(pool, jk, packed.data(), act, y.data(), cols, rows, t);
                     if (std::memcmp(y.data(), ref.data(), y.size() * sizeof(float)) != 0) {
                         for (size_t i = 0; i < y.size(); ++i) {
                             if (y[i] != ref[i]) {

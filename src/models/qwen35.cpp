@@ -369,11 +369,6 @@ void prepare_act_kq(bool kq, ComputePool& pool, const float* x, Q8ActBatch& act,
     if (kq && (k % 256) == 0) prepare_q8k_activations(x, n_tokens, k, act, &pool);
 }
 
-int kq_isa(const JitKernels& jk) {
-    if (jk.tier == IsaTier::Scalar) return 0;
-    return static_cast<int>(jk.tier) >= static_cast<int>(IsaTier::AVX_VNNI) ? 2 : 1;
-}
-
 void matmul_qweight(const JitKernels& jk, ComputePool& pool,
                     const Qwen35TensorRef& w, const Q8ActBatch& act, float* out) {
     switch (w.type) {
@@ -383,7 +378,7 @@ void matmul_qweight(const JitKernels& jk, ComputePool& pool,
         case GGMLType::Q8_0:  matmul_q8_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows);  break;
         case GGMLType::Q4_K:
         case GGMLType::Q5_K:
-        case GGMLType::Q6_K:  matmul_kq_packed(pool, kq_isa(jk), w.ptr, act, out, w.cols, w.rows, w.type); break;
+        case GGMLType::Q6_K:  matmul_kq_packed(pool, jk, w.ptr, act, out, w.cols, w.rows, w.type); break;
         default: break;
     }
 }

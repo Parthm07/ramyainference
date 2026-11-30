@@ -1655,6 +1655,176 @@ struct GenPq2RlTile : Xbyak::CodeGenerator {
     }
 };
 
+alignas(32) const uint8_t kKqConst[128] = {
+    0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F,
+    0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0};
+
+// K-quant tile (see kernels/kquant.hpp for the panel layout and numerics): one P_ROWPANEL8_KQ panel x
+// NT interleaved Q8_K tokens. Weight tiles are built in registers from nibble (+ high-bit) planes;
+// per-sub-block integer sums are scaled with vpmulld and accumulated in a small stack area (S, M per
+// token); one fp32 FMA (two for Q4_K/Q5_K) per superblock in the reference order.
+struct GenKqTile : Xbyak::CodeGenerator {
+    GenKqTile(int kt, bool use_vnni, int NT) : Xbyak::CodeGenerator(1 << 18) {
+        using namespace Xbyak;
+        setDefaultEncoding(VexEncoding);
+        const bool q6 = (kt == 6), q5 = (kt == 5);
+        const int sb_bytes = q6 ? 1680 : (q5 ? 1440 : 1184);
+        const int OFF_D = 0, OFF_DMIN = 16, OFF_M = 96;
+        const int OFF_SC = q6 ? 16 : 32, OFF_NIB = q6 ? 144 : 160, OFF_HI = q6 ? 1168 : 1184;
+        const int NA = (NT == 1) ? 4 : (NT == 2 ? 2 : 1); // >= 3 accumulators total: epilogue temps
+        auto acc = [&](int t, int a) { return Ymm(t * NA + a); };
+        int nx = NT * NA;
+        const Ymm r_src(nx++), r_w(nx++), r_x(nx++), r_m0f(nx++);
+        Ymm r_hi(0), r_hm(0), r_t(0), r_ones(0), r_tmp(0);
+        if (q5 || q6) { r_hi = Ymm(nx++); r_hm = Ymm(nx++); r_t = Ymm(nx++); }
+        if (!use_vnni) { r_ones = Ymm(nx++); r_tmp = Ymm(nx++); }
+        if (nx > 16) throw Xbyak::Error(Xbyak::ERR_BAD_PARAMETER);
+
+        const int S_OFF = 160, M_OFF = 160 + 32 * NT, FRAME = 160 + 64 * NT + 8;
+        auto S = [&](int t) { return ptr[rsp + S_OFF + 32 * t]; };
+        auto Mm = [&](int t) { return ptr[rsp + M_OFF + 32 * t]; };
+        auto dot = [&](const Ymm& a, const Ymm& w, const Ymm& x) {
+            if (use_vnni) { vpdpbusd(a, w, x); }
+            else { vpmaddubsw(r_tmp, w, x); vpmaddwd(r_tmp, r_tmp, r_ones); vpaddd(a, a, r_tmp); }
+        };
+
+        push(rbx); push(rsi); push(rdi); push(r12); push(r13); push(r14); push(r15);
+        sub(rsp, FRAME);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        mov(r8,  ptr[rcx + 0]);   // w
+        mov(r9,  ptr[rcx + 8]);   // n_sb
+        mov(r10, ptr[rcx + 16]);  // xq
+        mov(r11, ptr[rcx + 24]);  // xd
+        mov(r12, ptr[rcx + 32]);  // xb32
+        mov(r13, ptr[rcx + 40]);  // xn16
+        mov(rax, ptr[rcx + 48]);  // out
+        mov(rbx, ptr[rcx + 56]);  // out_stride
+        mov(r14, reinterpret_cast<uintptr_t>(kKqConst));
+        vmovdqu(r_m0f, ptr[r14]);
+        if (q5) vmovdqu(r_hm, ptr[r14 + 32]);
+        if (q6) vmovdqu(r_hm, ptr[r14 + 64]);
+        if (!use_vnni) vmovdqu(r_ones, ptr[r14 + 96]);
+
+        vxorps(r_x, r_x, r_x);
+        mov(r14, rax);
+        for (int t = 0; t < NT; ++t) { vmovups(ptr[r14], r_x); add(r14, rbx); }
+        test(r9, r9);
+        jz("done", T_NEAR);
+
+        L("sb_loop");
+        vpxor(r_x, r_x, r_x);
+        for (int t = 0; t < NT; ++t) { vmovdqu(S(t), r_x); if (!q6) vmovdqu(Mm(t), r_x); }
+        if (!q6) {
+            for (int j = 0; j < 8; ++j) {
+                for (int t = 0; t < NT; ++t) for (int a = 0; a < NA; ++a) vpxor(acc(t, a), acc(t, a), acc(t, a));
+                if (q5) vmovdqu(r_hi, ptr[r8 + OFF_HI + j * 32]);
+                for (int vv = 0; vv < 4; ++vv) {
+                    vmovdqu(r_src, ptr[r8 + OFF_NIB + (4 * j + vv) * 32]);
+                    for (int half = 0; half < 2; ++half) {
+                        const int i = 2 * vv + half; // group 8j + i
+                        if (half == 0) vpand(r_w, r_src, r_m0f);
+                        else { vpsrlw(r_w, r_src, 4); vpand(r_w, r_w, r_m0f); }
+                        if (q5) {
+                            if (i == 0) vpand(r_t, r_hi, r_hm);
+                            else { vpsrlw(r_t, r_hi, static_cast<uint8_t>(i)); vpand(r_t, r_t, r_hm); }
+                            vpsllw(r_t, r_t, 4);
+                            vpor(r_w, r_w, r_t);
+                        }
+                        const int a = i % NA;
+                        for (int t = 0; t < NT; ++t) {
+                            vpbroadcastd(r_x, ptr[r10 + t * 256 + 32 * j + 4 * i]);
+                            dot(acc(t, a), r_w, r_x);
+                        }
+                    }
+                }
+                vpmovzxbd(r_w, ptr[r8 + OFF_SC + 8 * j]);
+                for (int t = 0; t < NT; ++t) {
+                    for (int a = 1; a < NA; ++a) vpaddd(acc(t, 0), acc(t, 0), acc(t, a));
+                    vpmulld(acc(t, 0), acc(t, 0), r_w);
+                    vpaddd(acc(t, 0), acc(t, 0), S(t));
+                    vmovdqu(S(t), acc(t, 0));
+                }
+                vpmovzxbd(r_w, ptr[r8 + OFF_M + 8 * j]);
+                for (int t = 0; t < NT; ++t) {
+                    vpbroadcastd(r_x, ptr[r12 + t * 32 + 4 * j]);
+                    vpmulld(r_x, r_x, r_w);
+                    vpaddd(r_x, r_x, Mm(t));
+                    vmovdqu(Mm(t), r_x);
+                }
+            }
+        } else {
+            for (int G = 0; G < 16; ++G) {
+                for (int t = 0; t < NT; ++t) {
+                    vpbroadcastd(acc(t, 0), ptr[r13 + t * 64 + 4 * G]); // -32 * bsum16
+                    for (int a = 1; a < NA; ++a) vpxor(acc(t, a), acc(t, a), acc(t, a));
+                }
+                vmovdqu(r_hi, ptr[r8 + OFF_HI + G * 32]);
+                for (int c = 0; c < 4; ++c) {
+                    if ((c & 1) == 0) {
+                        vmovdqu(r_src, ptr[r8 + OFF_NIB + (2 * G + c / 2) * 32]);
+                        vpand(r_w, r_src, r_m0f);
+                    } else {
+                        vpsrlw(r_w, r_src, 4);
+                        vpand(r_w, r_w, r_m0f);
+                    }
+                    if (c == 0) vpand(r_t, r_hi, r_hm);
+                    else { vpsrlw(r_t, r_hi, static_cast<uint8_t>(2 * c)); vpand(r_t, r_t, r_hm); }
+                    vpsllw(r_t, r_t, 4);
+                    vpor(r_w, r_w, r_t);
+                    const int a = c % NA;
+                    for (int t = 0; t < NT; ++t) {
+                        vpbroadcastd(r_x, ptr[r10 + t * 256 + 16 * G + 4 * c]);
+                        dot(acc(t, a), r_w, r_x);
+                    }
+                }
+                vpmovsxbd(r_w, ptr[r8 + OFF_SC + 8 * G]);
+                for (int t = 0; t < NT; ++t) {
+                    for (int a = 1; a < NA; ++a) vpaddd(acc(t, 0), acc(t, 0), acc(t, a));
+                    vpmulld(acc(t, 0), acc(t, 0), r_w);
+                    vpaddd(acc(t, 0), acc(t, 0), S(t));
+                    vmovdqu(S(t), acc(t, 0));
+                }
+            }
+        }
+        // epilogue: sum = fma(d*dK, float(S), sum) [; sum = fma(-(dmin*dK), float(M), sum)]
+        vcvtph2ps(r_w, ptr[r8 + OFF_D]);
+        if (!q6) vcvtph2ps(r_src, ptr[r8 + OFF_DMIN]);
+        mov(r14, rax);
+        for (int t = 0; t < NT; ++t) {
+            vbroadcastss(r_x, ptr[r11 + t * 4]);
+            vmulps(Ymm(0), r_x, r_w);
+            vcvtdq2ps(Ymm(1), S(t));
+            vmovups(Ymm(2), ptr[r14]);
+            vfmadd231ps(Ymm(2), Ymm(0), Ymm(1));
+            if (!q6) {
+                vmulps(Ymm(0), r_x, r_src);
+                vcvtdq2ps(Ymm(1), Mm(t));
+                vfnmadd231ps(Ymm(2), Ymm(0), Ymm(1));
+            }
+            vmovups(ptr[r14], Ymm(2));
+            add(r14, rbx);
+        }
+        add(r8, sb_bytes);
+        add(r10, NT * 256);
+        add(r11, NT * 4);
+        add(r12, NT * 32);
+        add(r13, NT * 64);
+        dec(r9);
+        jnz("sb_loop", T_NEAR);
+
+        L("done");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, FRAME);
+        pop(r15); pop(r14); pop(r13); pop(r12); pop(rdi); pop(rsi); pop(rbx);
+        ret();
+    }
+};
+
 } // namespace
 
 Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTier max_tier) {
@@ -1686,6 +1856,12 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         if (auto r = emit_jit_fn(arena, GenUnpackPq2KBlk(),                   unpack_pq2_kblk); !r) return r.error();
         if (auto r = emit_jit_fn(arena, GenGemmU8Tile4x3Gen(use_vnni),       gemm_u8_tile4x3); !r) return r.error();
         if (auto r = emit_jit_fn(arena, GenGemvPq2Panel8PairGen(use_vnni),   gemv_pq2_panel8_pair); !r) return r.error();
+        kq_nt_max = 6;
+        for (int ti = 0; ti < 3; ++ti) {
+            for (uint32_t nt = 1; nt <= kq_nt_max; ++nt) {
+                if (auto r = emit_jit_fn(arena, GenKqTile(4 + ti, use_vnni, static_cast<int>(nt)), kq_tile[ti][nt]); !r) return r.error();
+            }
+        }
         pq2_rl_nt_max = use_vnni ? 6u : 5u;
         for (uint32_t nt = 1; nt <= pq2_rl_nt_max; ++nt) {
             if (auto r = emit_jit_fn(arena, GenPq2RlTile(use_vnni, static_cast<int>(nt)), pq2_rl_tile[nt]); !r) return r.error();
@@ -1699,6 +1875,8 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         unpack_pq2_kblk = nullptr; gemm_u8_tile4x3 = nullptr; gemv_pq2_panel8_pair = nullptr;
         pq2_rl_nt_max = 0;
         for (auto& f : pq2_rl_tile) f = nullptr;
+        kq_nt_max = 0;
+        for (auto& row : kq_tile) for (auto& f : row) f = nullptr;
     }
     return {};
 }

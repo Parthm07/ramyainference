@@ -149,3 +149,17 @@
 
 - **Next:** Xbyak JIT K-quant tile (pinned registers, NT-token tiles, no tile-buffer round trip) — the intrinsics kernel only streams ~30 GB/s on decode and ~146 GMAC/s on prefill.
 - Note: `test_slice1` gate 4 (MemoryGovernor) failed once while system commit was ~20.1/21.8 GiB; passed on rerun.
+
+### 2026-12-01 — JIT K-quant tiles: Q4_K_M now faster than llama.cpp
+
+- Xbyak `GenKqTile(Q4_K|Q5_K|Q6_K, vnni, NT=1..6)` replaces the intrinsics kernel: weight tiles built in registers from nibble/high-bit planes, `vpdpbusd` with broadcast interleaved Q8_K activations (`kqs_rl` + precomputed `bsum32`, `-32·bsum16`), per-sub-block `vpmulld` scaling, split accumulator chains at small NT. Bit-exact vs the scalar reference on real Q4_K/Q5_K/Q6_K tensors for M = 1,2,3,5,6,7,13 × VNNI/AVX2/scalar × threads 1/4.
+- **Back-to-back vs llama.cpp b12669 (`llama-bench -t 4 -dev none`):**
+
+| Model | Test | ramyainfer | llama.cpp | Delta |
+|---|---|---|---|---|
+| Qwen3.5-0.8B Q4_K_M | pp512 | **514.87 ± 2.45** | 350.06 ± 2.72 | **+47%** |
+| Qwen3.5-0.8B Q4_K_M | tg128 | **67.47 ± 6.00** | 57.45 ± 0.55 | **+17%** |
+| Qwen3.5-4B Q4_K_M | pp512 | **84.24 ± 2.53** | 56.18 ± 0.27 | **+50%** |
+| Qwen3.5-4B Q4_K_M | tg128 | **14.13 ± 0.44** | 12.04 ± 0.06 | **+17%** |
+
+- All suites green (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels` 8/8, `test_slice3 --real`).

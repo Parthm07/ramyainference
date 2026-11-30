@@ -47,8 +47,9 @@ void prepare_q8k_activations(const float* x, size_t n_tokens, size_t k, Q8ActBat
 void gemv_kq_rowpanel8_ref(const uint8_t* packed_w, const Q8ActBatch& act, size_t token,
                            float* out, size_t cols, size_t rows, GGMLType t);
 
-// out[t * rows + r] for all act.n_tokens tokens. rows must be a multiple of 8. isa: 0 scalar, 1 AVX2, 2 VNNI.
-void matmul_kq_packed(ComputePool& pool, int isa, const uint8_t* packed_w, const Q8ActBatch& act,
+// out[t * rows + r] for all Q8_K tokens. rows must be a multiple of 8. Uses jk.kq_tile JIT kernels
+// (VNNI or AVX2 per jk.tier), or the scalar reference when JIT is unavailable.
+void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* packed_w, const Q8ActBatch& act,
                       float* out, size_t cols, size_t rows, GGMLType t);
 
 } // namespace winfer

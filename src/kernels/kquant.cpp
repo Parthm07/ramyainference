@@ -158,118 +158,6 @@ void quantize_token_q8k(const float* x, size_t k, int8_t* qs, float* d, int32_t*
     }
 }
 
-// ---- fast panel kernel --------------------------------------------------------------------------
-
-template <bool kVnni>
-inline __m256i kq_dot(__m256i acc, __m256i w_u8, __m256i x_s8) {
-    if constexpr (kVnni) {
-        return _mm256_dpbusd_avx_epi32(acc, w_u8, x_s8);
-    } else {
-        // |u0*x0 + u1*x1| <= 63*128*2 < 32767: no int16 saturation.
-        return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, x_s8), _mm256_set1_epi16(1)));
-    }
-}
-
-inline __m256i bcast4(const int8_t* p) {
-    int32_t v;
-    std::memcpy(&v, p, 4);
-    return _mm256_set1_epi32(v);
-}
-
-// Expands one packed panel superblock into 64 u8 tiles (tile g = columns 4g..4g+3, 8 rows).
-inline void kq_expand_tiles(const uint8_t* bp, GGMLType t, const KqLayout& L, uint8_t* tiles /*64*32*/) {
-    const __m256i m0f = _mm256_set1_epi8(0x0F);
-    for (int v = 0; v < 32; ++v) {
-        const __m256i nv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + L.nib + v * 32));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(tiles + (2 * v) * 32), _mm256_and_si256(nv, m0f));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(tiles + (2 * v + 1) * 32),
-                           _mm256_and_si256(_mm256_srli_epi16(nv, 4), m0f));
-    }
-    if (t == GGMLType::Q5_K) {
-        const __m256i m01 = _mm256_set1_epi8(0x01);
-        for (int h = 0; h < 8; ++h) {
-            const __m256i hv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + L.hi + h * 32));
-            for (int b = 0; b < 8; ++b) {
-                __m256i* tp = reinterpret_cast<__m256i*>(tiles + (8 * h + b) * 32);
-                const __m256i bit = _mm256_and_si256(_mm256_srl_epi16(hv, _mm_cvtsi32_si128(b)), m01);
-                _mm256_store_si256(tp, _mm256_or_si256(_mm256_load_si256(tp), _mm256_slli_epi16(bit, 4)));
-            }
-        }
-    } else if (t == GGMLType::Q6_K) {
-        const __m256i m03 = _mm256_set1_epi8(0x03);
-        for (int h = 0; h < 16; ++h) {
-            const __m256i hv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + L.hi + h * 32));
-            for (int c = 0; c < 4; ++c) {
-                __m256i* tp = reinterpret_cast<__m256i*>(tiles + (4 * h + c) * 32);
-                const __m256i two = _mm256_and_si256(_mm256_srl_epi16(hv, _mm_cvtsi32_si128(2 * c)), m03);
-                _mm256_store_si256(tp, _mm256_or_si256(_mm256_load_si256(tp), _mm256_slli_epi16(two, 4)));
-            }
-        }
-    }
-}
-
-template <bool kVnni>
-void kq_panel_fast(const uint8_t* wp, size_t n_sb, GGMLType t, const Q8ActBatch& act,
-                   float* out_panel /* + t*rows */, size_t rows) {
-    const KqLayout L = kq_layout(t);
-    const size_t K = act.k;
-    const size_t nsb_tot = K / QK;
-    alignas(32) uint8_t tiles[64 * 32];
-    for (size_t sb = 0; sb < n_sb; ++sb) {
-        const uint8_t* bp = wp + sb * L.bytes;
-        kq_expand_tiles(bp, t, L, tiles);
-        const __m256 dvec = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + L.d)));
-        const __m256 mvec = (t == GGMLType::Q6_K) ? _mm256_setzero_ps()
-                          : _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + L.dmin)));
-        for (size_t tok = 0; tok < act.n_tokens; ++tok) {
-            const int8_t* xq = act.kqs.data() + tok * K + sb * QK;
-            const int32_t* bs = act.kbs16.data() + tok * (K / 16) + sb * 16;
-            const float dK = act.kd[tok * nsb_tot + sb];
-            float* o = out_panel + tok * rows;
-            __m256i S = _mm256_setzero_si256();
-            if (t == GGMLType::Q6_K) {
-                for (int G = 0; G < 16; ++G) {
-                    __m256i a0 = _mm256_set1_epi32(-32 * bs[G]);
-                    __m256i a1 = _mm256_setzero_si256();
-                    const uint8_t* tg = tiles + (4 * G) * 32;
-                    const int8_t* xg = xq + 16 * G;
-                    a0 = kq_dot<kVnni>(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(tg)),      bcast4(xg));
-                    a1 = kq_dot<kVnni>(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(tg + 32)), bcast4(xg + 4));
-                    a0 = kq_dot<kVnni>(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(tg + 64)), bcast4(xg + 8));
-                    a1 = kq_dot<kVnni>(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(tg + 96)), bcast4(xg + 12));
-                    const __m256i scv = _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(bp + L.sc + 8 * G)));
-                    S = _mm256_add_epi32(S, _mm256_mullo_epi32(_mm256_add_epi32(a0, a1), scv));
-                }
-                const __m256 dd = _mm256_mul_ps(dvec, _mm256_set1_ps(dK));
-                const __m256 sum = (sb == 0) ? _mm256_setzero_ps() : _mm256_loadu_ps(o);
-                _mm256_storeu_ps(o, _mm256_fmadd_ps(dd, _mm256_cvtepi32_ps(S), sum));
-            } else {
-                __m256i Mv = _mm256_setzero_si256();
-                for (int j = 0; j < 8; ++j) {
-                    __m256i a0 = _mm256_setzero_si256();
-                    __m256i a1 = _mm256_setzero_si256();
-                    const uint8_t* tg = tiles + (8 * j) * 32;
-                    const int8_t* xg = xq + 32 * j;
-                    for (int g = 0; g < 8; g += 2) {
-                        a0 = kq_dot<kVnni>(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(tg + g * 32)),       bcast4(xg + 4 * g));
-                        a1 = kq_dot<kVnni>(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(tg + (g + 1) * 32)), bcast4(xg + 4 * g + 4));
-                    }
-                    const __m256i scv = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(bp + L.sc + 8 * j)));
-                    const __m256i mv  = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(bp + L.m + 8 * j)));
-                    S  = _mm256_add_epi32(S,  _mm256_mullo_epi32(_mm256_add_epi32(a0, a1), scv));
-                    Mv = _mm256_add_epi32(Mv, _mm256_mullo_epi32(mv, _mm256_set1_epi32(bs[2 * j] + bs[2 * j + 1])));
-                }
-                const __m256 dK8 = _mm256_set1_ps(dK);
-                const __m256 dd = _mm256_mul_ps(dvec, dK8);
-                const __m256 dm = _mm256_mul_ps(mvec, dK8);
-                __m256 sum = (sb == 0) ? _mm256_setzero_ps() : _mm256_loadu_ps(o);
-                sum = _mm256_fmadd_ps(dd, _mm256_cvtepi32_ps(S), sum);
-                _mm256_storeu_ps(o, _mm256_fnmadd_ps(dm, _mm256_cvtepi32_ps(Mv), sum));
-            }
-        }
-    }
-}
-
 // Scalar version of the same per-lane sequence (used for --isa scalar and as the test reference).
 void kq_panel_scalar(const uint8_t* wp, size_t n_sb, GGMLType t, const Q8ActBatch& act, size_t tok,
                      float* o /* 8 lanes */) {
@@ -401,6 +289,7 @@ void dequantize_row_kq_ref(const uint8_t* raw_row, float* y, size_t k, GGMLType 
 
 void prepare_q8k_activations(const float* x, size_t n_tokens, size_t k, Q8ActBatch& act, ComputePool* pool) {
     act.k_tokens = n_tokens;
+    act.kq_rl_valid = false;
     act.kqs.resize(n_tokens * k);
     act.kd.resize(n_tokens * (k / QK));
     act.kbs16.resize(n_tokens * (k / 16));
@@ -421,18 +310,69 @@ void gemv_kq_rowpanel8_ref(const uint8_t* packed_w, const Q8ActBatch& act, size_
     for (size_t p = 0; p < rows / 8; ++p) kq_panel_scalar(packed_w + p * pb, n_sb, t, act, token, out + p * 8);
 }
 
-void matmul_kq_packed(ComputePool& pool, int isa, const uint8_t* packed_w, const Q8ActBatch& act,
+namespace {
+
+// Interleave Q8_K activations into tiles of nt tokens (see Q8ActBatch::kqs_rl).
+void ensure_kq_rl(ComputePool& pool, const Q8ActBatch& act, size_t nt) {
+    if (act.kq_rl_valid && act.kq_rl_nt == nt) return;
+    const size_t M = act.k_tokens, K = act.k, nsb = K / QK;
+    act.kqs_rl.resize(M * K);
+    act.kd_rl.resize(M * nsb);
+    act.kb32_rl.resize(M * nsb * 8);
+    act.kn16_rl.resize(M * nsb * 16);
+    const size_t n_tiles = (M + nt - 1) / nt;
+    auto work = [&](uint64_t b, uint64_t e, uint32_t) {
+        for (uint64_t T = b; T < e; ++T) {
+            const size_t t0 = static_cast<size_t>(T) * nt;
+            const size_t n = (std::min)(nt, M - t0);
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                for (size_t t = 0; t < n; ++t) {
+                    const size_t src_t = t0 + t;
+                    const size_t rec = t0 * nsb + sb * n + t; // record index within this tile's region
+                    std::memcpy(act.kqs_rl.data() + t0 * K + (sb * n + t) * QK, act.kqs.data() + src_t * K + sb * QK, QK);
+                    act.kd_rl[rec] = act.kd[src_t * nsb + sb];
+                    const int32_t* bs = act.kbs16.data() + src_t * (K / 16) + sb * 16;
+                    for (int j = 0; j < 8; ++j) act.kb32_rl[rec * 8 + j] = bs[2 * j] + bs[2 * j + 1];
+                    for (int g = 0; g < 16; ++g) act.kn16_rl[rec * 16 + g] = -32 * bs[g];
+                }
+            }
+        }
+    };
+    if (n_tiles >= 4 && pool.num_threads() > 1) pool.parallel_for_range(n_tiles, 1, work);
+    else work(0, n_tiles, 0);
+    act.kq_rl_nt = nt;
+    act.kq_rl_valid = true;
+}
+
+} // namespace
+
+void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* packed_w, const Q8ActBatch& act,
                       float* out, size_t cols, size_t rows, GGMLType t) {
     const size_t n_sb = cols / QK;
     const size_t panels = rows / 8;
     const size_t pb = n_sb * kq_layout(t).bytes;
+    const size_t M = act.k_tokens;
+    const size_t nt = jk.kq_nt_max;
+    const int ti = (t == GGMLType::Q4_K) ? 0 : (t == GGMLType::Q5_K ? 1 : 2);
+    if (nt > 0) ensure_kq_rl(pool, act, nt);
     auto work = [&](uint64_t gb, uint64_t ge, uint32_t) {
         for (uint64_t p = gb; p < ge; ++p) {
             const uint8_t* wp = packed_w + p * pb;
             float* op = out + p * 8;
-            if (isa == 2)      kq_panel_fast<true>(wp, n_sb, t, act, op, rows);
-            else if (isa == 1) kq_panel_fast<false>(wp, n_sb, t, act, op, rows);
-            else for (size_t tok = 0; tok < act.n_tokens; ++tok) kq_panel_scalar(wp, n_sb, t, act, tok, op + tok * rows);
+            if (nt == 0) {
+                for (size_t tok = 0; tok < M; ++tok) kq_panel_scalar(wp, n_sb, t, act, tok, op + tok * rows);
+                continue;
+            }
+            for (size_t t0 = 0; t0 < M; t0 += nt) {
+                const size_t n = (std::min)(nt, M - t0);
+                KqArgs a{wp, n_sb,
+                         act.kqs_rl.data() + t0 * act.k,
+                         act.kd_rl.data() + t0 * n_sb,
+                         act.kb32_rl.data() + t0 * n_sb * 8,
+                         act.kn16_rl.data() + t0 * n_sb * 16,
+                         op + t0 * rows, rows * sizeof(float)};
+                jk.kq_tile[ti][n](&a);
+            }
         }
     };
     if (panels >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(panels, 8, work, true, 2, 32);
