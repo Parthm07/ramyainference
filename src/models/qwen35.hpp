@@ -221,6 +221,9 @@ public:
                                     const SamplerParams& sampling,
                                     const std::function<void(int32_t)>& on_token = nullptr);
 
+    // Ends the current generate() after the token being reported (call from the on_token callback).
+    void request_stop() { stop_requested_ = true; }
+
     const float* logits() const { return logits_buf_.data(); }
     const std::vector<float>& last_hidden() const { return last_h_; }
     uint32_t sample_greedy() const;
@@ -350,6 +353,7 @@ private:
     bool loaded_ = false;
     bool uses_kq_ = false;              // model has Q4_K/Q5_K/Q6_K weights -> also build Q8_K activations
     Sampler* active_sampler_ = nullptr; // set for the duration of generate(); nullptr = greedy
+    bool stop_requested_ = false;       // set by request_stop() (e.g. from on_token) to end generate() early
     uint32_t pick_token(const float* logits, uint64_t pos);
 
     Result<void> lookup_embeddings(const int32_t* tokens, size_t n_tokens, float* out_embd);

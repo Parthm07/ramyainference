@@ -61,8 +61,8 @@ target_link_libraries(winfer_core PUBLIC
     psapi
 )
 
-add_executable(ramyainfer src/app/main.cpp)
-target_link_libraries(ramyainfer PRIVATE winfer_core)
+add_executable(ramyainfer src/app/main.cpp src/app/server.cpp)
+target_link_libraries(ramyainfer PRIVATE winfer_core ws2_32)
 
 add_executable(test_slice1 tests/test_slice1.cpp)
 target_link_libraries(test_slice1 PRIVATE winfer_core)

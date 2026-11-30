@@ -744,7 +744,13 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         }
     }
     uint32_t pinned_trunk = 0;
-    for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+    // MoE larger than the pin budget: pinning whole layers would lock all experts of the early layers in
+    // RAM although each token uses only a few. Map every layer instead and let the page cache keep the
+    // experts that are actually used (selected experts are prefetched right after routing).
+    uint64_t all_layer_bytes = 0;
+    for (uint32_t il = 0; il < cfg_.n_layer; ++il) all_layer_bytes += layer_groups_[il].aligned_bytes;
+    const bool moe_map_all = cfg_.moe && cfg.mem_mode != Qwen35MemMode::RamOnly && all_layer_bytes > layer_pin_budget;
+    for (uint32_t il = 0; il < cfg_.n_layer && !moe_map_all; ++il) {
         const uint64_t need = layer_groups_[il].aligned_bytes;
         if (cfg.mem_mode == Qwen35MemMode::RamOnly || pinned_layer_bytes + need <= layer_pin_budget) {
             pinned_layer_ids.push_back(il);
@@ -1450,6 +1456,17 @@ void Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
         }
     }
 
+    if (layer_groups_[il].residency == LayerResidency::MappedFile) {
+        std::vector<uint8_t> used(NE, 0);
+        for (size_t i = 0; i < M * K; ++i) used[static_cast<size_t>(moe_sel_[i])] = 1;
+        for (size_t e = 0; e < NE; ++e) {
+            if (!used[e]) continue;
+            for (const Qwen35TensorRef* w : {&L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps}) {
+                prefetch_va_range(w->ptr + e * w->expert_stride, static_cast<size_t>(w->expert_stride));
+            }
+        }
+    }
+
     residual_.assign(M * E, 0.0f);
     for (size_t e = 0; e < NE; ++e) {
         moe_tok_.clear();
@@ -1545,7 +1562,7 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
 
     for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
-        if (il + 2 < cfg_.n_layer) prefetch_mapped_layer(il + 2);
+        if (il + 2 < cfg_.n_layer && !cfg_.moe) prefetch_mapped_layer(il + 2);
         const double tl0 = prof ? qpc_now_ms(qpf) : 0.0;
         const uint8_t* s_base = nullptr;
         if (layer_groups_[il].residency == LayerResidency::StreamedIoRing) {
@@ -1653,7 +1670,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
 
     for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
-        if (il + 2 < cfg_.n_layer) prefetch_mapped_layer(il + 2);
+        if (il + 2 < cfg_.n_layer && !cfg_.moe) prefetch_mapped_layer(il + 2);
         const uint8_t* s_base = nullptr;
         if (layer_groups_[il].residency == LayerResidency::StreamedIoRing) {
             if (auto r = ensure_stream_layer_loaded(il, static_cast<int>(il & 1u), s_base); !r) return r.error();
@@ -1837,6 +1854,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
                                              bool speculate,
                                              const SamplerParams& sampling,
                                              const std::function<void(int32_t)>& on_token) {
+    stop_requested_ = false;
     Sampler sampler(sampling);
     active_sampler_ = sampling.greedy() ? nullptr : &sampler;
     struct ResetSampler { Sampler*& p; ~ResetSampler() { p = nullptr; } } reset_sampler{active_sampler_};
@@ -1897,7 +1915,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     uint32_t pos = static_cast<uint32_t>(prompt_ids.size());
     const double t_dec0 = qpc_now_ms(qpf);
 
-    while (generated.size() < max_new_tokens && pos < run_cfg_.max_context) {
+    while (generated.size() < max_new_tokens && pos < run_cfg_.max_context && !stop_requested_) {
         std::vector<int32_t> draft;
         bool anchored_mtp = false;
         if (speculate) {

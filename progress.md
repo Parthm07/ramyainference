@@ -175,3 +175,9 @@
 - `qwen3moe`: dense Qwen3 attention + MoE FFN — F32 router, softmax, top-k, renormalised weights; tokens grouped per expert so each expert's gate/up/down run once per batch; each token accumulates its experts in ascending expert order, so decode and batched verify are bit-identical.
 - New `test_slice3` Test 1d (synthetic qwen3moe, 8 experts top-2, Q8_0 experts): batched prefill and speculation ON/OFF == strict 1-by-1 decoding.
 - **Pending:** real Qwen3-30B-A3B-Q4_K_M (18.56 GB, larger than RAM) parity vs llama.cpp and benchmarks — downloading.
+
+### 2026-12-01 — Slice 6 start: OpenAI-compatible HTTP server
+
+- `ramyainfer serve`: Winsock HTTP/1.1, `GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (ChatML, `enable_thinking`), sampling fields, `stop` strings (with stream hold-back), SSE streaming, cooperative stop on client disconnect (`Qwen35Model::request_stop`). Serves qwen3 / qwen35 / qwen3moe on the general engine.
+- Verified live with curl on Qwen3.5-0.8B-Q4_K_M (`--speculate`): chat, text completion stopping before `" 9"` (`finish_reason: stop`), streamed chunks + `[DONE]`, 400 on malformed requests. All suites green.
+- **Slice 4 (GPU) deferred:** this machine has only an Intel UHD iGPU sharing the same DDR5 (no extra decode bandwidth, modest prefill gain) and no discrete GPU to validate a Vulkan/CUDA backend against; Slices 5–6 are measurable here.

@@ -9,6 +9,7 @@
 #include "memory_gov/memory_gov.hpp"
 #include "models/qwen3.hpp"
 #include "models/qwen35.hpp"
+#include "app/server.hpp"
 #include "win32_io/io_engine.hpp"
 
 #include <windows.h>
@@ -1002,6 +1003,33 @@ int cmd_bench_hw(int argc, char** argv) {
 
 } // namespace
 
+int cmd_serve(int argc, char** argv) {
+    ServeOptions o;
+    std::string model_path;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--host" && i + 1 < argc) o.host = argv[++i];
+        else if (a == "--port" && i + 1 < argc) o.port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        else if (a == "--ctx" && i + 1 < argc) o.max_context = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if ((a == "-t" || a == "--threads") && i + 1 < argc) o.threads = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--isa" && i + 1 < argc) o.max_isa = parse_isa_flag(argv[++i]);
+        else if (a == "--mem-mode" && i + 1 < argc) o.mem_mode = parse_mem_mode_flag(argv[++i]);
+        else if (a == "--speculate") o.speculate = true;
+        else if (a == "--alias" && i + 1 < argc) o.model_id = argv[++i];
+    }
+    if (model_path.empty()) {
+        std::fprintf(stderr, "Usage: ramyainfer serve -m <model.packed|gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096] [-t threads] [--speculate] [--alias name]\n");
+        return 1;
+    }
+    o.model_path = utf8_to_wide(model_path);
+    if (o.model_id == "ramyainfer") {
+        const size_t slash = model_path.find_last_of("/\\");
+        o.model_id = (slash == std::string::npos) ? model_path : model_path.substr(slash + 1);
+    }
+    return run_server(o);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("ramyainfer (winfer Slice 3) commands:\n"
@@ -1024,6 +1052,7 @@ int main(int argc, char** argv) {
     if (cmd == "bench-hw") return cmd_bench_hw(argc, argv);
     if (cmd == "run") return cmd_run(argc, argv);
     if (cmd == "bench") return cmd_bench(argc, argv);
+    if (cmd == "serve") return cmd_serve(argc, argv);
 
     std::fprintf(stderr, "Unknown command or missing arguments: %s\n", cmd.c_str());
     return 1;

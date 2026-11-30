@@ -164,3 +164,19 @@ If `models\Qwen3-0.6B-Q8_0.gguf` is placed in `models\`:
 1. **Keep `-t 0` (Auto Hybrid Mode):** On Intel 12th–14th Gen / Core Ultra laptops, 4 P-cores alone cannot saturate dual-channel DDR5 fill buffers (`~52 GB/s`). `-t 0` keeps E-cores asleep at `0.000%` idle CPU between prompts while recruiting them dynamically with a P-core tail cutoff during large projections (`56–58 GB/s` DRAM streaming and hybrid `4P+4E` prefill).
 2. **Plug in AC power for sustained runs:** Thin-and-light `45W` laptops throttle clocks after several seconds of heavy AVX prefill (`pp2048`) if running on battery or silent/eco thermal profiles.
 3. **Optional `2 MiB` Windows Large Pages (`SeLockMemoryPrivilege`):** Standard 4 KiB arenas (`hot_4k_hard_ws_min`) work for all standard users out of the box. If you grant "Lock pages in memory" (`secpol.msc`) to your Windows account and reboot, `MemoryGovernor` automatically upgrades weight allocations to `MEM_LARGE_PAGES` (`hot_large_pages`), cutting TLB misses across large models.
+
+---
+
+## 9. OpenAI-compatible HTTP server (`serve`)
+
+```powershell
+.uildamyainfer.exe serve -m models\Qwen3.5-4B-Q4_K_M.packed --port 8080 --ctx 8192 --speculate
+```
+
+| Endpoint | Notes |
+| :--- | :--- |
+| `GET /health`, `GET /v1/models` | liveness and model id (`--alias` to rename) |
+| `POST /v1/completions` | `prompt`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stream` |
+| `POST /v1/chat/completions` | `messages` (ChatML template), same sampling fields, `enable_thinking: false` (or `chat_template_kwargs.enable_thinking`) to skip Qwen thinking |
+
+Requests are served one at a time. `stream: true` returns Server-Sent Events ending with `data: [DONE]`. With `--speculate`, outputs are identical to non-speculative decoding (also when sampling). Binds to `127.0.0.1` by default; pass `--host 0.0.0.0` only on trusted networks (there is no authentication).
