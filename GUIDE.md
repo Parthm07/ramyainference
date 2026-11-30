@@ -170,7 +170,7 @@ If `models\Qwen3-0.6B-Q8_0.gguf` is placed in `models\`:
 ## 9. OpenAI-compatible HTTP server (`serve`)
 
 ```powershell
-.uildamyainfer.exe serve -m models\Qwen3.5-4B-Q4_K_M.packed --port 8080 --ctx 8192 --speculate
+.\build\ramyainfer.exe serve -m models\Qwen3.5-4B-Q4_K_M.packed --port 8080 --ctx 8192 --speculate
 ```
 
 | Endpoint | Notes |
