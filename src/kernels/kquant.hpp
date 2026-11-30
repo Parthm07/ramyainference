@@ -52,4 +52,15 @@ void gemv_kq_rowpanel8_ref(const uint8_t* packed_w, const Q8ActBatch& act, size_
 void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* packed_w, const Q8ActBatch& act,
                       float* out, size_t cols, size_t rows, GGMLType t);
 
+// Several K-quant matmuls (each with its own activations, shape and type) in ONE parallel dispatch over
+// their concatenated panels; used for the routed experts of a MoE layer. Same kernels => same bits.
+struct KqTarget {
+    const uint8_t*    w;
+    const Q8ActBatch* act;
+    float*            out;
+    size_t            cols, rows;
+    GGMLType          type;
+};
+void matmul_kq_multi(ComputePool& pool, const JitKernels& jk, const KqTarget* targets, size_t n_targets);
+
 } // namespace winfer

@@ -58,7 +58,10 @@ You can also benchmark raw unbuffered `IoRing` NVMe read throughput against any 
 
 ## 4. Preparing Models (`.gguf` → `.packed`)
 
-Currently **Slice 2 supports `Qwen3` (`general.architecture = qwen3`) in `Q8_0`**. *(Slice 3 adds `qwen35` / Ternary Bonsai `PQ2_0`, `Q4_0`, `PTQ1_0`, and Vulkan GPU execution.)*
+**Supported architectures:** `qwen3` (dense Qwen3), `qwen35` (Qwen3.5 Gated DeltaNet hybrids, incl. Ternary Bonsai with Prism Hadamard and MTP), `qwen3moe` (Qwen3 mixture-of-experts).
+**Supported weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` (so standard `Q4_K_M` / `Q5_K_M` / `Q6_K` / `Q8_0` GGUFs), `PQ2_0`, `PTQ1_0`. Other formats (e.g. `IQ*`, `Q2_K`, `Q3_K`) are not supported yet.
+
+> `.packed` files must be created with the sidecar `pack` (not `--inplace`) for `PTQ1_0`, K-quant and mixture-of-experts models, because their panels are re-laid-out losslessly at a slightly different size. `unpack` always restores the original GGUF byte for byte.
 
 ### Inspect a GGUF, Safetensors, or `.packed` file
 ```powershell

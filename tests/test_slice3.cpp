@@ -524,17 +524,29 @@ std::vector<uint8_t> gen_q8(size_t cols, size_t rows, std::mt19937& rng) {
     return buf;
 }
 
-// Synthetic qwen3moe: 3-D Q8_0 expert tensors packed per expert, F32 router, top-2 of 8 experts.
-// Batched prefill / speculative verify must reproduce strict token-by-token decoding exactly.
-bool test_synthetic_moe() {
-    std::printf("Test 1d: Synthetic qwen3moe (3-D experts, router top-k, grouped batches)...\n");
+std::vector<uint8_t> gen_q4k(size_t cols, size_t rows, std::mt19937& rng) {
+    std::vector<uint8_t> buf(rows * (cols / 256) * 144);
+    for (auto& b : buf) b = static_cast<uint8_t>(rng());
+    for (size_t i = 0; i < buf.size() / 144; ++i) { // d, dmin = small positive fp16
+        buf[i * 144 + 0] = static_cast<uint8_t>(rng()); buf[i * 144 + 1] = 0x1C;
+        buf[i * 144 + 2] = static_cast<uint8_t>(rng()); buf[i * 144 + 3] = 0x18;
+    }
+    return buf;
+}
+
+// Synthetic qwen3moe: 3-D expert tensors (Q8_0, or Q4_K for the batched K-quant expert path) packed per
+// expert, F32 router, top-2 of 8 experts. Batched prefill / speculative verify must reproduce strict
+// token-by-token decoding exactly.
+bool test_synthetic_moe(GGMLType expert_type) {
+    std::printf("Test 1d: Synthetic qwen3moe, %s experts (3-D packing, router top-k, grouped batches)...\n",
+                ggml_type_name(expert_type));
     const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "winfer_slice3_moe";
     std::filesystem::create_directories(tmp_dir);
     const std::wstring gguf_path = (tmp_dir / "synth_moe.gguf").wstring();
     std::filesystem::remove(gguf_path);
     std::filesystem::remove((tmp_dir / "synth_moe.packed").wstring());
 
-    constexpr uint32_t V = 64, E = 256, H = 4, Hkv = 2, D = 64, NE = 8, KU = 2, FF = 128;
+    constexpr uint32_t V = 64, E = 256, H = 4, Hkv = 2, D = 64, NE = 8, KU = 2, FF = 256;
     SynthGgufWriter w;
     w.add_str("general.architecture", "qwen3moe");
     w.add_u32("qwen3moe.block_count", 2);
@@ -573,9 +585,10 @@ bool test_synthetic_moe() {
         w.add_tensor(p + "attn_q_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng, 0.8f, 1.2f));
         w.add_tensor(p + "attn_k_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng, 0.8f, 1.2f));
         w.add_tensor(p + "ffn_gate_inp.weight", {E, NE}, GGMLType::F32, gen_f32(E * NE, rng, -0.2f, 0.2f));
-        w.add_tensor(p + "ffn_gate_exps.weight", {E, FF, NE}, GGMLType::Q8_0, gen_q8(E, FF * NE, rng));
-        w.add_tensor(p + "ffn_up_exps.weight", {E, FF, NE}, GGMLType::Q8_0, gen_q8(E, FF * NE, rng));
-        w.add_tensor(p + "ffn_down_exps.weight", {FF, E, NE}, GGMLType::Q8_0, gen_q8(FF, E * NE, rng));
+        auto gx = [&](size_t c, size_t r) { return expert_type == GGMLType::Q4_K ? gen_q4k(c, r, rng) : gen_q8(c, r, rng); };
+        w.add_tensor(p + "ffn_gate_exps.weight", {E, FF, NE}, expert_type, gx(E, FF * NE));
+        w.add_tensor(p + "ffn_up_exps.weight", {E, FF, NE}, expert_type, gx(E, FF * NE));
+        w.add_tensor(p + "ffn_down_exps.weight", {FF, E, NE}, expert_type, gx(FF, E * NE));
     }
     CHECK(w.write(gguf_path), "Failed writing synthetic MoE GGUF");
 
@@ -728,7 +741,8 @@ int main(int argc, char** argv) {
     if (!test_synthetic_qwen35_end_to_end()) return 1;
     if (!test_qwen35_small_golden()) return 1;
     if (!test_dense_qwen3_generic()) return 1;
-    if (!test_synthetic_moe()) return 1;
+    if (!test_synthetic_moe(GGMLType::Q8_0)) return 1;
+    if (!test_synthetic_moe(GGMLType::Q4_K)) return 1;
     if (!test_prefix_reuse()) return 1;
     if (run_real) {
         if (!test_real_bonsai_27b()) return 1;

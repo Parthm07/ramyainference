@@ -345,6 +345,7 @@ private:
     std::vector<float>   moe_x_, moe_g_, moe_u_, moe_y_;
     std::vector<int32_t> moe_tok_;
     Q8ActBatch           moe_act_;
+    std::vector<Q8ActBatch> moe_acts_; // per routed-expert activation batches (batched K-quant path)
     // Replay buffers during deferred-commit verification
     std::vector<float> replay_conv_backup_;
     std::vector<float> replay_qkv_;

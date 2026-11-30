@@ -379,4 +379,47 @@ void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* pa
     else pool.parallel_for_range(panels, 1, work);
 }
 
+
+void matmul_kq_multi(ComputePool& pool, const JitKernels& jk, const KqTarget* tg, size_t n_targets) {
+    if (n_targets == 0) return;
+    const size_t nt = jk.kq_nt_max;
+    std::vector<uint64_t> prefix(n_targets + 1, 0);
+    for (size_t i = 0; i < n_targets; ++i) {
+        if (nt > 0) ensure_kq_rl(pool, *tg[i].act, nt);
+        prefix[i + 1] = prefix[i] + tg[i].rows / 8;
+    }
+    auto work = [&](uint64_t gb, uint64_t ge, uint32_t) {
+        size_t i = static_cast<size_t>(std::upper_bound(prefix.begin(), prefix.end(), gb) - prefix.begin()) - 1;
+        for (uint64_t g = gb; g < ge; ++g) {
+            while (g >= prefix[i + 1]) ++i;
+            const KqTarget& T = tg[i];
+            const uint64_t p = g - prefix[i];
+            const size_t n_sb = T.cols / QK;
+            const size_t pb = n_sb * kq_layout(T.type).bytes;
+            const uint8_t* wp = T.w + p * pb;
+            float* op = T.out + p * 8;
+            const Q8ActBatch& act = *T.act;
+            const size_t M = act.k_tokens;
+            if (nt == 0) {
+                for (size_t tok = 0; tok < M; ++tok) kq_panel_scalar(wp, n_sb, T.type, act, tok, op + tok * T.rows);
+                continue;
+            }
+            const int ti = (T.type == GGMLType::Q4_K) ? 0 : (T.type == GGMLType::Q5_K ? 1 : 2);
+            for (size_t t0 = 0; t0 < M; t0 += nt) {
+                const size_t n = (std::min)(nt, M - t0);
+                KqArgs a{wp, n_sb,
+                         act.kqs_rl.data() + t0 * act.k,
+                         act.kd_rl.data() + t0 * n_sb,
+                         act.kb32_rl.data() + t0 * n_sb * 8,
+                         act.kn16_rl.data() + t0 * n_sb * 16,
+                         op + t0 * T.rows, T.rows * sizeof(float)};
+                jk.kq_tile[ti][n](&a);
+            }
+        }
+    };
+    const uint64_t total = prefix[n_targets];
+    if (total >= 64 && pool.num_threads() > 1) pool.parallel_for_dynamic(total, 4, work, true, 2, 32);
+    else pool.parallel_for_range(total, 1, work);
+}
+
 } // namespace winfer

@@ -1495,6 +1495,54 @@ void Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
     }
 
     residual_.assign(M * E, 0.0f);
+    const bool all_kq = is_kquant(L.ffn_gate_exps.type) && is_kquant(L.ffn_up_exps.type) && is_kquant(L.ffn_down_exps.type);
+    if (all_kq) {
+        // Gather tokens per routed expert (ascending expert id), then run every expert's gate+up in one
+        // parallel dispatch and every down projection in a second one.
+        struct Grp { size_t e; size_t off; size_t m; };
+        std::vector<Grp> grps;
+        moe_tok_.clear();
+        std::vector<float> wts;
+        for (size_t e = 0; e < NE; ++e) {
+            const size_t off = moe_tok_.size();
+            for (size_t t = 0; t < M; ++t)
+                for (size_t k = 0; k < K; ++k)
+                    if (moe_sel_[t * K + k] == static_cast<int32_t>(e)) { moe_tok_.push_back(static_cast<int32_t>(t)); wts.push_back(moe_w_[t * K + k]); }
+            if (moe_tok_.size() > off) grps.push_back({e, off, moe_tok_.size() - off});
+        }
+        const size_t R = moe_tok_.size(); // total (token, expert) rows
+        moe_x_.resize(R * E);
+        for (size_t j = 0; j < R; ++j) std::memcpy(moe_x_.data() + j * E, norm_buf_.data() + moe_tok_[j] * E, E * sizeof(float));
+        moe_g_.resize(R * F);
+        moe_u_.resize(R * F);
+        moe_y_.resize(R * E);
+        if (moe_acts_.size() < grps.size()) moe_acts_.resize(grps.size());
+        std::vector<KqTarget> tg;
+        tg.reserve(2 * grps.size());
+        for (size_t gi = 0; gi < grps.size(); ++gi) {
+            const Grp& g = grps[gi];
+            prepare_act_kq(act_mode_, pool_, moe_x_.data() + g.off * E, moe_acts_[gi], g.m, E, false, cfg_.hdmd_block_size, nullptr);
+            tg.push_back({L.ffn_gate_exps.ptr + g.e * L.ffn_gate_exps.expert_stride, &moe_acts_[gi], moe_g_.data() + g.off * F, E, F, L.ffn_gate_exps.type});
+            tg.push_back({L.ffn_up_exps.ptr + g.e * L.ffn_up_exps.expert_stride, &moe_acts_[gi], moe_u_.data() + g.off * F, E, F, L.ffn_up_exps.type});
+        }
+        matmul_kq_multi(pool_, jit_, tg.data(), tg.size());
+        for (size_t i2 = 0; i2 < R * F; ++i2) moe_g_[i2] = (moe_g_[i2] / (1.0f + std::exp(-moe_g_[i2]))) * moe_u_[i2];
+        tg.clear();
+        for (size_t gi = 0; gi < grps.size(); ++gi) {
+            const Grp& g = grps[gi];
+            prepare_act_kq(act_mode_, pool_, moe_g_.data() + g.off * F, moe_acts_[gi], g.m, F, false, cfg_.hdmd_block_size, nullptr);
+            tg.push_back({L.ffn_down_exps.ptr + g.e * L.ffn_down_exps.expert_stride, &moe_acts_[gi], moe_y_.data() + g.off * E, F, E, L.ffn_down_exps.type});
+        }
+        matmul_kq_multi(pool_, jit_, tg.data(), tg.size());
+        for (size_t j = 0; j < R; ++j) { // rows are in ascending expert order => fixed per-token summation order
+            float* dst = residual_.data() + moe_tok_[j] * E;
+            const float* src = moe_y_.data() + j * E;
+            const float w = wts[j];
+            for (size_t c = 0; c < E; ++c) dst[c] += w * src[c];
+        }
+        add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
+        return;
+    }
     for (size_t e = 0; e < NE; ++e) {
         moe_tok_.clear();
         std::vector<float> wts;
