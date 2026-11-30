@@ -426,6 +426,7 @@ void Qwen35Model::shutdown() {
         gov_.free_arena(state_arena_);
         gov_.free_arena(kv_arena_);
         gov_.free_arena(hot_weights_arena_);
+        gov_.free_arena(tied_head_arena_);
         io_.shutdown();
         jit_arena_.shutdown();
         gov_.shutdown();
@@ -438,6 +439,7 @@ void Qwen35Model::shutdown() {
     gov_.free_arena(state_arena_);
     gov_.free_arena(kv_arena_);
     gov_.free_arena(hot_weights_arena_);
+    gov_.free_arena(tied_head_arena_);
     io_.shutdown();
     jit_arena_.shutdown();
     gov_.shutdown();
@@ -840,6 +842,45 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     output_norm_.ptr = g0_base + (output_norm_.packed_off - g0_off);
     if (!cfg_.tied_embeddings) {
         output_w_.ptr = g0_base + (output_w_.packed_off - g0_off);
+    } else {
+        // Tied LM head: token_embd is stored row-major (P_IDENTITY) for embedding lookups, so build a
+        // RowPanel8-packed copy once for the GEMV kernels.
+        if (cfg_.has_hadamard && cfg_.hdmd_tied_output) {
+            return fail("Tied output with Prism Hadamard (prism.hadamard.tied_output) is not supported yet");
+        }
+        const GGMLType et = token_embd_.type;
+        if (et != GGMLType::Q8_0 && et != GGMLType::Q4_0 && et != GGMLType::PQ2_0) {
+            return fail("Tied token_embd type not supported for the LM head");
+        }
+        const size_t head_bytes = static_cast<size_t>(token_embd_.bytes);
+        if (!gov_.check_commit_safe(gov_.sample(), head_bytes)) {
+            return fail("Commit check failed allocating tied LM head");
+        }
+        auto ta_r = gov_.alloc_hot_arena(head_bytes, false);
+        if (!ta_r) return ta_r.error();
+        tied_head_arena_ = *ta_r;
+        std::vector<uint8_t> raw(head_bytes);
+        if (map_base_) {
+            std::memcpy(raw.data(), map_base_ + token_embd_.packed_off, head_bytes);
+        } else {
+            for (size_t done = 0; done < head_bytes;) {
+                const DWORD chunk = static_cast<DWORD>((std::min)(head_bytes - done, size_t(64) << 20));
+                LARGE_INTEGER li{};
+                li.QuadPart = static_cast<LONGLONG>(token_embd_.packed_off + done);
+                DWORD got = 0;
+                if (!SetFilePointerEx(static_cast<HANDLE>(file_h_), li, nullptr, FILE_BEGIN) ||
+                    !ReadFile(static_cast<HANDLE>(file_h_), raw.data() + done, chunk, &got, nullptr) || got != chunk) {
+                    return fail("Failed reading token_embd for tied LM head");
+                }
+                done += chunk;
+            }
+        }
+        pack_rowpanel8(raw.data(), static_cast<uint8_t*>(tied_head_arena_.base), token_embd_.cols, token_embd_.rows, et);
+        output_w_ = token_embd_;
+        output_w_.pack_type = rowpanel8_pack_type(et);
+        output_w_.hadamard = false;
+        output_w_.ptr = static_cast<const uint8_t*>(tied_head_arena_.base);
+        load_stats_.hot_bytes += head_bytes;
     }
 
     // Populate layer metadata and bind resident/mapped pointers
@@ -1061,14 +1102,32 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
     rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(L.attn_norm.ptr),
                       norm_buf_.data(), M, E, cfg_.rms_eps);
 
-    matmul_f32_weight(pool_, L.ssm_alpha, norm_buf_.data(), gdn_alpha_.data(), M);
-    matmul_f32_weight(pool_, L.ssm_beta,  norm_buf_.data(), gdn_beta_.data(), M);
+    // ssm_alpha / ssm_beta are F32 in Bonsai but quantized (e.g. Q8_0) in stock Qwen3.5 GGUFs; quantized
+    // ones see the primal (un-rotated) normed input, like every reference CPU path.
+    const bool ab_quant = (L.ssm_alpha.type != GGMLType::F32);
+    const bool ab_fused = ab_quant && !L.attn_qkv.hadamard &&
+                          L.ssm_alpha.type == L.attn_qkv.type && L.ssm_beta.type == L.attn_qkv.type &&
+                          L.attn_gate.type == L.attn_qkv.type;
+    if (!ab_quant) {
+        matmul_f32_weight(pool_, L.ssm_alpha, norm_buf_.data(), gdn_alpha_.data(), M);
+        matmul_f32_weight(pool_, L.ssm_beta,  norm_buf_.data(), gdn_beta_.data(), M);
+    } else if (!ab_fused) {
+        prepare_q8_activations(norm_buf_.data(), M, E, q8_aux_, &pool_);
+        matmul_qweight(jit_, pool_, L.ssm_alpha, q8_aux_, gdn_alpha_.data());
+        matmul_qweight(jit_, pool_, L.ssm_beta,  q8_aux_, gdn_beta_.data());
+    }
 
     prepare_act_maybe_hadamard(pool_, norm_buf_.data(), q8_act_, M, E, L.attn_qkv.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
-    const Qwen35TensorRef qkv_ws[2]{L.attn_qkv, L.attn_gate};
-    float* qkv_outs[2]{gdn_qkv_mixed_.data(), gdn_z_.data()};
-    matmul_qweight_multi(jit_, pool_, qkv_ws, qkv_outs, 2, q8_act_);
+    if (ab_fused) {
+        const Qwen35TensorRef ws[4]{L.attn_qkv, L.attn_gate, L.ssm_alpha, L.ssm_beta};
+        float* outs[4]{gdn_qkv_mixed_.data(), gdn_z_.data(), gdn_alpha_.data(), gdn_beta_.data()};
+        matmul_qweight_multi(jit_, pool_, ws, outs, 4, q8_act_);
+    } else {
+        const Qwen35TensorRef qkv_ws[2]{L.attn_qkv, L.attn_gate};
+        float* qkv_outs[2]{gdn_qkv_mixed_.data(), gdn_z_.data()};
+        matmul_qweight_multi(jit_, pool_, qkv_ws, qkv_outs, 2, q8_act_);
+    }
 
     if (out_replay_qkv) {
         std::memcpy(out_replay_qkv, gdn_qkv_mixed_.data(), M * C * sizeof(float));

@@ -119,3 +119,9 @@
 
 - Greedy outputs on two prompts (64-token explanation, 96-token C code) are **byte-identical** to the PrismML fork CPU build (`llama-completion` b12232 `f70247610`, `--temp 0 -t 4 -dev none`), with speculation OFF and MTP+suffix speculation ON. Captured as golden text in `test_slice3 --real` (Gate `test_bonsai_golden_parity`).
 - `test_slice3` synthetic now also checks batch invariance (batched prefill + decode == strict 1-by-1 evaluation); it was computed but never compared before.
+
+### 2026-12-01 — Stock Qwen3.5 support (tied head, quantized GDN alpha/beta)
+
+- `Qwen35Model` now runs stock llama.cpp-converted Qwen3.5 GGUFs: tied `token_embd` LM head (RowPanel8 copy built at load) and quantized `ssm_alpha/ssm_beta` (fused into the `attn_qkv/attn_gate` multi-target matmul when no Hadamard is involved).
+- **`Qwen3.5-0.8B-Q8_0` (unsloth):** 64-token greedy output byte-identical to upstream llama.cpp b12669 (`30ec35ae2`) CPU, spec OFF and ON (new `test_slice3` Test 1b).
+- **Back-to-back vs llama.cpp b12669 (`llama-bench -t 4 -dev none`):** `pp512 394.09 ± 4.08` vs `238.80 ± 5.93 t/s` (**+65%**), `tg128 51.70 ± 4.24` vs `41.69 ± 0.77 t/s` (**+24%**).

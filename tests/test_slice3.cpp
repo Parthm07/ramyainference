@@ -411,6 +411,44 @@ bool test_bonsai_golden_parity(Qwen35Model& model) {
     return true;
 }
 
+
+// Stock (non-ternary) Qwen3.5: tied embeddings, Q8_0 ssm_alpha/beta, no Hadamard, no MTP.
+// Golden = upstream llama.cpp b12669 (30ec35ae2) CPU:
+//   llama-completion -m Qwen3.5-0.8B-Q8_0.gguf -p <prompt> -n 64 --temp 0 -t 4 -dev none -no-cnv
+constexpr const wchar_t* kQwen35SmallPath =
+    L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3.5-0.8B-Q8_0.gguf";
+constexpr const char* kQwen35SmallGolden = R"GOLD(The sky appears blue because sunlight is scattered by the Earth's atmosphere, with shorter wavelengths of blue light being scattered more effectively than longer ones. This scattering effect is most pronounced at the upper levels of the atmosphere, where the path length for light is greatest, giving us the classic blue hue we see.
+
+Furthermore, the)GOLD";
+
+bool test_qwen35_small_golden() {
+    if (!std::filesystem::exists(kQwen35SmallPath)) {
+        std::printf("Test 1b [SKIP]: Qwen3.5-0.8B-Q8_0.gguf not found\n");
+        return true;
+    }
+    std::printf("Test 1b: Qwen3.5-0.8B-Q8_0 greedy parity vs upstream llama.cpp...\n");
+    Qwen35RunConfig cfg;
+    cfg.max_context = 256;
+    Qwen35Model model;
+    auto lr = model.load(kQwen35SmallPath, cfg);
+    CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
+    const std::string prompt = "<|im_start|>user\nExplain in three sentences why the sky is blue.<|im_end|>\n"
+                               "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    auto ids = model.tokenizer().encode(prompt, true);
+    for (bool spec : {false, true}) {
+        std::string out;
+        auto gr = model.generate_greedy(ids, 64, spec, [&](int32_t t) { out += model.tokenizer().decode_token(t); });
+        CHECK(static_cast<bool>(gr), "Qwen3.5-0.8B generate failed");
+        if (out != kQwen35SmallGolden) {
+            std::fprintf(stderr, "Qwen3.5-0.8B mismatch (spec=%d):\n--- got ---\n%s\n--- want ---\n%s\n",
+                         spec ? 1 : 0, out.c_str(), kQwen35SmallGolden);
+            return false;
+        }
+    }
+    std::printf("  PASS (64 tokens byte-identical to llama.cpp, spec OFF and ON)\n");
+    return true;
+}
+
 bool test_real_bonsai_27b() {
     const wchar_t* target = std::filesystem::exists(kBonsaiPackedPath) ? kBonsaiPackedPath : kBonsai27BPath;
     if (!std::filesystem::exists(target)) {
@@ -485,6 +523,7 @@ int main(int argc, char** argv) {
         if (std::string_view(argv[i]) == "--real") run_real = true;
     }
     if (!test_synthetic_qwen35_end_to_end()) return 1;
+    if (!test_qwen35_small_golden()) return 1;
     if (run_real) {
         if (!test_real_bonsai_27b()) return 1;
     }

@@ -245,6 +245,7 @@ private:
     Arena state_arena_;
     Arena state_work_arena_;
     Arena stream_slab_[2]{};
+    Arena tied_head_arena_;      // RowPanel8 copy of token_embd used as LM head when output.weight is tied
     size_t stream_slab_bytes_ = 0;
     void* file_h_ = nullptr;
     void* map_h_ = nullptr;
@@ -285,6 +286,7 @@ private:
 
     // Preallocated scratch buffers (zero heap churn during inference)
     Q8ActBatch q8_act_;
+    Q8ActBatch q8_aux_;           // primal-space activations when the main batch is Hadamard-rotated
     std::vector<float> hidden_;
     std::vector<float> residual_;
     std::vector<float> norm_buf_;
