@@ -6,6 +6,7 @@
 #include "jit_x86/jit_arena.hpp"
 #include "jit_x86/jit_kernels.hpp"
 #include "kernels/ref_kernels.hpp"
+#include "kernels/kquant.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -458,6 +459,91 @@ bool test_hadamard_and_gdn_perm() {
 
 } // namespace
 
+
+// K-quants (Q4_K / Q5_K / Q6_K) taken from a real Q4_K_M GGUF: pack/unpack bijection, fast kernel
+// bit-exact vs the scalar row-lane reference for all ISAs/M/threads, and close to a float reference.
+bool test_kquant_kernels() {
+    std::printf("Test K: Q4_K/Q5_K/Q6_K panels (bijection, VNNI==AVX2==scalar bit-exact, vs float ref)...\n");
+    const wchar_t* path = L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3.5-0.8B-Q4_K_M.gguf";
+    if (!std::filesystem::exists(path)) {
+        std::printf("  SKIP (Qwen3.5-0.8B-Q4_K_M.gguf not found)\n");
+        return true;
+    }
+    auto gf_r = GGUFFile::open(path);
+    CHECK(static_cast<bool>(gf_r), "open Q4_K_M gguf");
+    const GGUFFile& gf = *gf_r;
+    CpuFeatures cpu = probe_cpu_features();
+    for (const char* name : {"blk.0.ffn_gate.weight", "blk.0.attn_qkv.weight", "blk.0.ffn_down.weight"}) {
+        const GGUFTensorInfo* ti = gf.find_tensor(name);
+        CHECK(ti != nullptr, name);
+        const GGMLType t = ti->type;
+        CHECK(is_kquant(t), "expected K-quant tensor");
+        const size_t cols = ti->dims[0];
+        const size_t rows = 64;
+        const size_t row_bytes = ggml_row_bytes(t, cols);
+        std::vector<uint8_t> raw(rows * row_bytes);
+        {
+            std::ifstream f(std::filesystem::path(path), std::ios::binary);
+            f.seekg(static_cast<std::streamoff>(ti->file_offset)); // absolute file offset
+            f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            CHECK(static_cast<bool>(f), "read tensor rows");
+        }
+        std::vector<uint8_t> packed(rowpanel8_packed_bytes(t, cols, rows)), back(raw.size());
+        pack_rowpanel8(raw.data(), packed.data(), cols, rows, t);
+        unpack_rowpanel8(packed.data(), back.data(), cols, rows, t);
+        CHECK(std::memcmp(raw.data(), back.data(), raw.size()) == 0, "K-quant pack/unpack bijection mismatch");
+
+        std::vector<float> wf(rows * cols);
+        for (size_t r = 0; r < rows; ++r) dequantize_row_kq_ref(raw.data() + r * row_bytes, wf.data() + r * cols, cols, t);
+
+        for (size_t M : {1, 3, 8}) {
+            auto x = make_random_f32(M * cols, static_cast<uint32_t>(M * 31 + cols));
+            Q8ActBatch act;
+            prepare_q8_activations(x.data(), M, cols, act, nullptr);
+            prepare_q8k_activations(x.data(), M, cols, act, nullptr);
+            std::vector<float> ref(M * rows);
+            for (size_t tk = 0; tk < M; ++tk) gemv_kq_rowpanel8_ref(packed.data(), act, tk, ref.data() + tk * rows, cols, rows, t);
+            // float reference: dequantized weights x original activations
+            double max_rel = 0.0;
+            for (size_t tk = 0; tk < M; ++tk) {
+                for (size_t r = 0; r < rows; ++r) {
+                    double acc = 0.0, mag = 0.0;
+                    for (size_t c = 0; c < cols; ++c) {
+                        acc += double(wf[r * cols + c]) * x[tk * cols + c];
+                        mag += std::fabs(double(wf[r * cols + c]) * x[tk * cols + c]);
+                    }
+                    const double rel = std::fabs(acc - ref[tk * rows + r]) / (mag + 1e-9);
+                    max_rel = (rel == rel) ? (std::max)(max_rel, rel) : 1e30; // NaN must fail
+                }
+            }
+            if (max_rel > 2e-2) std::fprintf(stderr, "  %s M=%zu max err/|.|=%.3e\n", name, M, max_rel);
+            CHECK(max_rel < 2e-2, "K-quant result far from float reference");
+            for (IsaTier tier : {IsaTier::AVX_VNNI, IsaTier::AVX2_FMA_F16C, IsaTier::Scalar}) {
+                const int isa = (tier == IsaTier::Scalar) ? 0 : (tier == IsaTier::AVX_VNNI && cpu.avx_vnni ? 2 : 1);
+                for (int nth : {1, 4}) {
+                    ComputePool pool;
+                    CHECK(static_cast<bool>(pool.init(nth)), "pool init");
+                    std::vector<float> y(M * rows, -7.0f);
+                    matmul_kq_packed(pool, isa, packed.data(), act, y.data(), cols, rows, t);
+                    if (std::memcmp(y.data(), ref.data(), y.size() * sizeof(float)) != 0) {
+                        for (size_t i = 0; i < y.size(); ++i) {
+                            if (y[i] != ref[i]) {
+                                std::fprintf(stderr, "  mismatch %s isa=%d nth=%d M=%zu idx=%zu got=%.9g ref=%.9g\n",
+                                             name, isa, nth, M, i, y[i], ref[i]);
+                                break;
+                            }
+                        }
+                        CHECK(false, "K-quant kernel not bit-exact vs reference");
+                    }
+                    pool.shutdown();
+                }
+            }
+        }
+        std::printf("  %-24s %s cols=%zu: PASS\n", name, ggml_type_name(t), cols);
+    }
+    return true;
+}
+
 int main() {
     std::printf("=== Slice 3A Kernel Verification Suite (PQ2_0 + Q4_0 + Hadamard FWHT-1024) ===\n");
     if (!test_packing_roundtrip_and_real_gguf()) return 1;
@@ -467,6 +553,7 @@ int main() {
     if (!run_matmul_parity_suite<false>("Q4_0", IsaTier::AVX_VNNI)) return 1;
     if (!run_matmul_parity_suite<false>("Q4_0", IsaTier::AVX2_FMA_F16C)) return 1;
     if (!test_hadamard_and_gdn_perm()) return 1;
-    std::printf("ALL SLICE 3A KERNEL TESTS PASSED (7/7).\n");
+    if (!test_kquant_kernels()) return 1;
+    std::printf("ALL SLICE 3A KERNEL TESTS PASSED (8/8).\n");
     return 0;
 }

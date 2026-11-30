@@ -27,6 +27,12 @@ struct Q8ActBatch {
     mutable std::vector<int32_t> xs_rl;
     mutable size_t rl_nt = 0;
     mutable bool rl_valid = false;
+    // Q8_K copy for K-quant weights (filled by prepare_q8k_activations): per 256-col block one float
+    // scale, int8 values, and int sums per 16 columns.
+    std::vector<int8_t>  kqs;
+    std::vector<float>   kd;
+    std::vector<int32_t> kbs16;
+    size_t k_tokens = 0;
 
     void resize(size_t tokens, size_t cols);
 };

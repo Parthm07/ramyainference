@@ -132,3 +132,20 @@
 - **PTQ1_0 back-to-back vs PrismML fork CPU (`llama-bench -t 4`):** `pp64 17.54 ± 2.16` vs `2.32 ± 0.00 t/s` (**7.6×**), `tg32 5.09 ± 0.26` vs `1.68 ± 0.08 t/s` (**3.0×**).
 - **Sampling:** `core/sampling.{hpp,cpp}` — temperature, top-k, top-p, min-p, deterministic tie-break; the uniform draw is a pure function of `(seed, position)`. `Qwen35Model::generate()` + verify use it, so speculation stays lossless under sampling (Qwen3.5-0.8B, `--temp 0.8 --seed 7`: spec ON/OFF outputs identical md5). CLI: `--temp --top-k --top-p --min-p --seed`.
 - All suites green.
+
+### 2026-12-01 — K-quants (Q4_K / Q5_K / Q6_K): correct, not yet fast
+
+- New `kernels/kquant.{hpp,cpp}` + pack type `P_ROWPANEL8_KQ` (5): lossless row-lane panel superblocks (Q6_K same size, Q4_K +2.8%, Q5_K +2.3%); Q8_K activations with `quantize_row_q8_K_ref` semantics; integer-exact sub-block sums × scales, one fp32 FMA per superblock. `qwen35` runs stock Q4_K_M GGUFs (mixed Q4_K/Q5_K/Q6_K/Q8_0, Q6_K tied head/embeddings).
+- **Verified:** pack sha256 round-trip on Qwen3.5-0.8B and 4B Q4_K_M; `test_slice3_kernels` Test K on real tensors: bijection, fast kernel `memcmp==0` vs scalar reference on VNNI/AVX2/scalar × threads 1/4 × M 1/3/8, and within 2e-2 of an fp64 dequantized reference.
+- Not bit-identical to llama.cpp by design (its AVX2 Q4_K dot keeps 8 fp32 lane partials across superblocks); Qwen3.5-0.8B-Q4_K_M greedy output matches llama.cpp for ~25 tokens, then a near-synonym choice differs; output is fluent.
+- **Back-to-back vs llama.cpp b12669 (`-t 4 -dev none`):**
+
+| Model | Test | ramyainfer | llama.cpp |
+|---|---|---|---|
+| Qwen3.5-0.8B Q4_K_M | pp512 | 363.14 ± 4.17 | 358.82 ± 10.19 |
+| Qwen3.5-0.8B Q4_K_M | tg128 | **65.07 ± 0.64** | 58.91 ± 1.43 |
+| Qwen3.5-4B Q4_K_M | pp512 | 34.81 ± 7.02 | **55.96 ± 0.47** |
+| Qwen3.5-4B Q4_K_M | tg128 | 10.84 ± 0.23 | **11.47 ± 0.45** |
+
+- **Next:** Xbyak JIT K-quant tile (pinned registers, NT-token tiles, no tile-buffer round trip) — the intrinsics kernel only streams ~30 GB/s on decode and ~146 GMAC/s on prefill.
+- Note: `test_slice1` gate 4 (MemoryGovernor) failed once while system commit was ~20.1/21.8 GiB; passed on rerun.

@@ -39,6 +39,7 @@ add_library(winfer_core STATIC
     src/jit_x86/jit_arena.cpp
     src/jit_x86/jit_kernels.cpp
     src/kernels/ref_kernels.cpp
+    src/kernels/kquant.cpp
     src/tokenizer/tokenizer.cpp
     src/models/qwen3.cpp
     src/models/qwen35.cpp

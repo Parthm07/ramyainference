@@ -1,6 +1,7 @@
 #include "models/qwen35.hpp"
 #include "core/sampling.hpp"
 #include "kernels/ref_kernels.hpp"
+#include "kernels/kquant.hpp"
 #include "core/gguf.hpp"
 #include "speculative/suffix_decoder.hpp"
 
@@ -359,6 +360,20 @@ void prepare_act_maybe_hadamard(ComputePool& pool, const float* x, Q8ActBatch& a
     }
 }
 
+// Q8_0 activations for the RowPanel8 kernels, plus Q8_K when K-quant weights consume this batch.
+void prepare_act_kq(bool kq, ComputePool& pool, const float* x, Q8ActBatch& act,
+                    size_t n_tokens, size_t k, bool hadamard,
+                    uint32_t block_size, const float* signs,
+                    size_t perm_hd = 0, size_t perm_nk = 0, size_t perm_rep = 0) {
+    prepare_act_maybe_hadamard(pool, x, act, n_tokens, k, hadamard, block_size, signs, perm_hd, perm_nk, perm_rep);
+    if (kq && (k % 256) == 0) prepare_q8k_activations(x, n_tokens, k, act, &pool);
+}
+
+int kq_isa(const JitKernels& jk) {
+    if (jk.tier == IsaTier::Scalar) return 0;
+    return static_cast<int>(jk.tier) >= static_cast<int>(IsaTier::AVX_VNNI) ? 2 : 1;
+}
+
 void matmul_qweight(const JitKernels& jk, ComputePool& pool,
                     const Qwen35TensorRef& w, const Q8ActBatch& act, float* out) {
     switch (w.type) {
@@ -366,6 +381,9 @@ void matmul_qweight(const JitKernels& jk, ComputePool& pool,
         case GGMLType::PTQ1_0: matmul_pq2_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows); break; // same bit-plane panels
         case GGMLType::Q4_0:  matmul_q4_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows);  break;
         case GGMLType::Q8_0:  matmul_q8_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows);  break;
+        case GGMLType::Q4_K:
+        case GGMLType::Q5_K:
+        case GGMLType::Q6_K:  matmul_kq_packed(pool, kq_isa(jk), w.ptr, act, out, w.cols, w.rows, w.type); break;
         default: break;
     }
 }
@@ -374,6 +392,12 @@ void matmul_qweight_multi(const JitKernels& jk, ComputePool& pool,
                           const Qwen35TensorRef* ws, float* const* outs, size_t n_targets,
                           const Q8ActBatch& act) {
     if (n_targets == 0) return;
+    bool split = is_kquant(ws[0].type);
+    for (size_t i = 1; i < n_targets; ++i) split = split || ws[i].type != ws[0].type;
+    if (split) {
+        for (size_t i = 0; i < n_targets; ++i) matmul_qweight(jk, pool, ws[i], act, outs[i]);
+        return;
+    }
     Q8MatmulTarget targets[4]{};
     for (size_t i = 0; i < n_targets; ++i) {
         targets[i] = Q8MatmulTarget{ws[i].ptr, outs[i], static_cast<size_t>(ws[i].rows)};
@@ -391,6 +415,15 @@ void matmul_qweight_multi(const JitKernels& jk, ComputePool& pool,
 void ffn_swiglu_qweight(const JitKernels& jk, ComputePool& pool,
                         const Qwen35TensorRef& wg, const Qwen35TensorRef& wu,
                         const Q8ActBatch& act, float* out) {
+    if (is_kquant(wg.type) || is_kquant(wu.type) || wg.type != wu.type) {
+        const size_t n = act.n_tokens * static_cast<size_t>(wg.rows);
+        thread_local std::vector<float> up;
+        up.resize(n);
+        matmul_qweight(jk, pool, wg, act, out);
+        matmul_qweight(jk, pool, wu, act, up.data());
+        for (size_t i = 0; i < n; ++i) out[i] = (out[i] / (1.0f + std::exp(-out[i]))) * up[i];
+        return;
+    }
     switch (wg.type) {
         case GGMLType::PQ2_0:
         case GGMLType::PTQ1_0: ffn_swiglu_pq2_0_packed(jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows); break;
@@ -577,6 +610,11 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             return fail(std::string("Stale .packed: PQ2_0 tensor '") + name +
                         "' uses the pre-bit-plane RowPanel8 layout; delete the .packed and re-run "
                         "`ramyainfer pack <model.gguf>`");
+        }
+        if (is_kquant(static_cast<GGMLType>(wt->src_type)) && wt->pack_type != P_ROWPANEL8_KQ &&
+            std::string_view(name) != "token_embd.weight") {
+            return fail(std::string("K-quant tensor '") + name + "' is not RowPanel8-packed (rows must be a multiple of 8; "
+                        "use sidecar `pack`, not --inplace)");
         }
         Qwen35TensorRef r;
         r.type = static_cast<GGMLType>(wt->src_type);
@@ -853,22 +891,22 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             return fail("Tied output with Prism Hadamard (prism.hadamard.tied_output) is not supported yet");
         }
         const GGMLType et = token_embd_.type;
-        if (et != GGMLType::Q8_0 && et != GGMLType::Q4_0 && et != GGMLType::PQ2_0 && et != GGMLType::PTQ1_0) {
+        if (et != GGMLType::Q8_0 && et != GGMLType::Q4_0 && et != GGMLType::PQ2_0 && et != GGMLType::PTQ1_0 && !is_kquant(et)) {
             return fail("Tied token_embd type not supported for the LM head");
         }
-        const size_t head_bytes = static_cast<size_t>(token_embd_.bytes);
+        const size_t head_bytes = static_cast<size_t>(rowpanel8_packed_bytes(et, token_embd_.cols, token_embd_.rows));
         if (!gov_.check_commit_safe(gov_.sample(), head_bytes)) {
             return fail("Commit check failed allocating tied LM head");
         }
         auto ta_r = gov_.alloc_hot_arena(head_bytes, false);
         if (!ta_r) return ta_r.error();
         tied_head_arena_ = *ta_r;
-        std::vector<uint8_t> raw(head_bytes);
+        std::vector<uint8_t> raw(static_cast<size_t>(token_embd_.bytes));
         if (map_base_) {
-            std::memcpy(raw.data(), map_base_ + token_embd_.packed_off, head_bytes);
+            std::memcpy(raw.data(), map_base_ + token_embd_.packed_off, raw.size());
         } else {
-            for (size_t done = 0; done < head_bytes;) {
-                const DWORD chunk = static_cast<DWORD>((std::min)(head_bytes - done, size_t(64) << 20));
+            for (size_t done = 0; done < raw.size();) {
+                const DWORD chunk = static_cast<DWORD>((std::min)(raw.size() - done, size_t(64) << 20));
                 LARGE_INTEGER li{};
                 li.QuadPart = static_cast<LONGLONG>(token_embd_.packed_off + done);
                 DWORD got = 0;
@@ -948,6 +986,23 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         } else {
             layer_groups_[il].residency = LayerResidency::StreamedIoRing;
         }
+    }
+
+    // K-quant weights consume Q8_K activations (built alongside Q8_0 in prepare_act_kq).
+    uses_kq_ = false;
+    {
+        auto chk = [&](const Qwen35TensorRef& r) { if (r.bytes > 0 && is_kquant(r.type)) uses_kq_ = true; };
+        chk(output_w_);
+        for (const auto& lw : layers_) {
+            for (const Qwen35TensorRef* r : {&lw.ffn_gate, &lw.ffn_up, &lw.ffn_down, &lw.attn_qkv, &lw.attn_gate,
+                                             &lw.ssm_alpha, &lw.ssm_beta, &lw.ssm_out, &lw.attn_q, &lw.attn_k,
+                                             &lw.attn_v, &lw.attn_output, &lw.nextn_eh_proj, &lw.nextn_shared_head}) {
+                chk(*r);
+            }
+        }
+    }
+    if (uses_kq_ && cfg_.has_hadamard) {
+        return fail("K-quant weights combined with Prism Hadamard rotation are not supported");
     }
 
     // Allocate single-token decode scratch
@@ -1071,6 +1126,9 @@ Result<void> Qwen35Model::lookup_embeddings(const int32_t* tokens, size_t n_toke
         switch (token_embd_.type) {
             case GGMLType::PQ2_0: dequantize_row_pq2_0_ref(reinterpret_cast<const BlockPQ2_0*>(row_src), dst, E); break;
             case GGMLType::PTQ1_0: dequantize_row_ptq1_0_ref(reinterpret_cast<const BlockPTQ1_0*>(row_src), dst, E); break;
+            case GGMLType::Q4_K:
+            case GGMLType::Q5_K:
+            case GGMLType::Q6_K:   dequantize_row_kq_ref(row_src, dst, E, token_embd_.type); break;
             case GGMLType::Q4_0:  dequantize_row_q4_0_ref(reinterpret_cast<const BlockQ4_0*>(row_src), dst, E); break;
             case GGMLType::Q8_0:  dequantize_row_q8_0_ref(reinterpret_cast<const BlockQ8_0*>(row_src), dst, E); break;
             case GGMLType::F32:   std::memcpy(dst, row_src, E * sizeof(float)); break;
@@ -1122,7 +1180,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
         matmul_qweight(jit_, pool_, L.ssm_beta,  q8_aux_, gdn_beta_.data());
     }
 
-    prepare_act_maybe_hadamard(pool_, norm_buf_.data(), q8_act_, M, E, L.attn_qkv.hadamard,
+    prepare_act_kq(uses_kq_, pool_, norm_buf_.data(), q8_act_, M, E, L.attn_qkv.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     if (ab_fused) {
         const Qwen35TensorRef ws[4]{L.attn_qkv, L.attn_gate, L.ssm_alpha, L.ssm_beta};
@@ -1223,7 +1281,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
         norm_gate_range(0, M * Hv);
     }
 
-    prepare_act_maybe_hadamard(pool_, gdn_out_.data(), q8_act_, M, Di, L.ssm_out.hadamard,
+    prepare_act_kq(uses_kq_, pool_, gdn_out_.data(), q8_act_, M, Di, L.ssm_out.hadamard,
                                cfg_.hdmd_block_size, signs_for(Di),
                                L.ssm_out.gdn_v_perm ? S : 0,
                                L.ssm_out.gdn_v_perm ? Hk : 0,
@@ -1244,7 +1302,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
 
     // Assume caller already ran attn_norm into norm_buf_ unless called directly for non-normed input?
     // Wait: both main layer loop AND MTP normalize hidden_ -> norm_buf_ BEFORE calling!
-    prepare_act_maybe_hadamard(pool_, norm_buf_.data(), q8_act_, M, E, L.attn_q.hadamard,
+    prepare_act_kq(uses_kq_, pool_, norm_buf_.data(), q8_act_, M, E, L.attn_q.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
 
     q_full_buf_.resize(M * q_dim * 2);
@@ -1318,7 +1376,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
 
     mul_sigmoid_gate_avx2(&pool_, attn_out_buf_.data(), gate_buf_.data(), M * q_dim);
 
-    prepare_act_maybe_hadamard(pool_, attn_out_buf_.data(), q8_act_, M, q_dim, L.attn_output.hadamard,
+    prepare_act_kq(uses_kq_, pool_, attn_out_buf_.data(), q8_act_, M, q_dim, L.attn_output.hadamard,
                                cfg_.hdmd_block_size, signs_for(q_dim));
     matmul_qweight(jit_, pool_, L.attn_output, q8_act_, residual_.data());
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
@@ -1331,12 +1389,12 @@ void Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
 
     rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(L.post_attention_norm.ptr),
                       norm_buf_.data(), M, E, cfg_.rms_eps);
-    prepare_act_maybe_hadamard(pool_, norm_buf_.data(), q8_act_, M, E, L.ffn_gate.hadamard,
+    prepare_act_kq(uses_kq_, pool_, norm_buf_.data(), q8_act_, M, E, L.ffn_gate.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     ffn_buf_.resize(M * F);
     ffn_swiglu_qweight(jit_, pool_, L.ffn_gate, L.ffn_up, q8_act_, ffn_buf_.data());
 
-    prepare_act_maybe_hadamard(pool_, ffn_buf_.data(), q8_act_, M, F, L.ffn_down.hadamard,
+    prepare_act_kq(uses_kq_, pool_, ffn_buf_.data(), q8_act_, M, F, L.ffn_down.hadamard,
                                cfg_.hdmd_block_size, signs_for(F));
     matmul_qweight(jit_, pool_, L.ffn_down, q8_act_, residual_.data());
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
@@ -1344,7 +1402,7 @@ void Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
 
 void Qwen35Model::run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits) {
     const size_t E = cfg_.n_embd;
-    prepare_act_maybe_hadamard(pool_, hidden_vec, q8_act_, 1, E, head_w.hadamard,
+    prepare_act_kq(uses_kq_, pool_, hidden_vec, q8_act_, 1, E, head_w.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     matmul_qweight(jit_, pool_, head_w, q8_act_, out_logits);
 }
@@ -1511,7 +1569,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     // Batched LM head across all n_tokens rows once (n_tokens <= 6 fits 4x3 GEMM tile!)
     std::vector<float> logits_all(n_tokens * cfg_.vocab_size);
     const double tlm0 = qpc_now_ms(vqpf);
-    prepare_act_maybe_hadamard(pool_, h_all.data(), q8_act_, n_tokens, E, output_w_.hadamard,
+    prepare_act_kq(uses_kq_, pool_, h_all.data(), q8_act_, n_tokens, E, output_w_.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     matmul_qweight(jit_, pool_, output_w_, q8_act_, logits_all.data());
     timing_.verify_lm_ms += qpc_now_ms(vqpf) - tlm0;
@@ -1623,7 +1681,7 @@ Result<void> Qwen35Model::mtp_catchup_and_step(const int32_t* tokens, const floa
     hidden_.resize(n_rows * E);
     residual_.resize(n_rows * E);
     norm_buf_.resize(n_rows * E);
-    prepare_act_maybe_hadamard(pool_, concat_all.data(), q8_act_, n_rows, 2 * E, L.nextn_eh_proj.hadamard,
+    prepare_act_kq(uses_kq_, pool_, concat_all.data(), q8_act_, n_rows, 2 * E, L.nextn_eh_proj.hadamard,
                                cfg_.hdmd_block_size, signs_for(2 * E));
     matmul_qweight(jit_, pool_, L.nextn_eh_proj, q8_act_, hidden_.data());
 

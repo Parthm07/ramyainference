@@ -326,6 +326,7 @@ private:
     std::vector<float> replay_beta_;
 
     bool loaded_ = false;
+    bool uses_kq_ = false;              // model has Q4_K/Q5_K/Q6_K weights -> also build Q8_K activations
     Sampler* active_sampler_ = nullptr; // set for the duration of generate(); nullptr = greedy
     uint32_t pick_token(const float* logits, uint64_t pos);
 
