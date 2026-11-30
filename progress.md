@@ -193,3 +193,10 @@
 - **Back-to-back (`llama-bench -t 4 -dev none`):** `pp512 37.10 ± 0.75` vs `27.53 ± 0.89 t/s` (**+35%**), `tg128 8.27 ± 0.15` vs `7.54 ± 0.08 t/s` (**+10%**). Decode streams ~42 GB/s end-to-end; the Q4_K M=1 kernel alone reaches 47.3 GB/s on 4 threads (micro-benchmark, 4096×12288), Q6_K 43.3 GB/s.
 - Activation prep now builds Q8_0 only when some consumer of the batch is not a K-quant (`act_mode_`); pure K-quant models skip it. First measurement on Qwen3-8B pp512: `42.68 ± 1.41 t/s`; outputs unchanged (byte-identical). Note: after hours of continuous benchmarking the laptop throttles (Qwen3.5-4B pp512 fell 71.6 → 54.8 t/s over four consecutive identical runs), so late-session numbers are conservative.
 - Chunked prompt prefill (`Qwen35RunConfig::prefill_chunk`, default 512): bounds scratch memory for long prompts; synthetic hybrid (with MTP) and MoE tests now prefill in 4-token chunks and still match strict 1-by-1 decoding.
+
+### 2026-12-01 — Qwen3-30B-A3B Q4_K_M (MoE, larger than RAM) vs llama.cpp
+
+- Packed 18.56 GB → 18.95 GB with 3-D expert panels; pack sha256 round trip OK. Loads in ~0.3 s (`HYBRID_MAP`, all 48 layers mapped: pinning whole MoE layers would waste RAM on unused experts). Greedy output fluent; diverges from llama.cpp at char 131 ("longer ones" vs "longer wavelengths"), the expected K-quant rounding difference.
+- **Back-to-back (`llama-bench -t 4 -dev none`):** `pp64 64.56 ± 8.06` vs `9.77 ± 1.61 t/s` (**6.6×**; tokens are batched per routed expert). Decode `tg128 4.99 ± 0.32` vs `6.52 ± 3.93 t/s` — not a win: each token touches ~1.2 GB of expert weights, only ~half of the 17.6 GB of experts fits in the page cache, so decode is SSD-bound (~200 ms/token) for both engines, with large run-to-run variance from page-cache state (each engine maps a different file and evicts the other).
+- Mapped-MoE soft working-set floor (sized to the RAM budget) cut soft page faults 21,000 → 14,782 per token and steadied timings; throughput unchanged (SSD-bound).
+- **Next for Slice 5:** routing-frequency-aware expert residency (pinned hot-expert cache + IoRing reads of misses) — the lever that matters when experts exceed RAM.
