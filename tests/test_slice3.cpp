@@ -282,6 +282,7 @@ bool test_synthetic_qwen35_end_to_end() {
     Qwen35RunConfig cfg;
     cfg.max_context = 128;
     cfg.use_mtp = true;
+    cfg.prefill_chunk = 4; // 6-token prompt -> two prefill chunks, checked against 1-by-1 decoding
 
     Qwen35Model m_vnni;
     auto lres = m_vnni.load(gguf_path, cfg);
@@ -594,6 +595,7 @@ bool test_synthetic_moe(GGMLType expert_type) {
 
     Qwen35RunConfig cfg;
     cfg.max_context = 128;
+    cfg.prefill_chunk = 4; // chunked prefill (7-token prompt)
     Qwen35Model m;
     auto lr = m.load(gguf_path, cfg);
     CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());

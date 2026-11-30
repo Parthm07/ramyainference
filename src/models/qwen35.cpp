@@ -1976,10 +1976,21 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     st.reused_prompt_tokens = reuse;
 
     const double t0 = qpc_now_ms(qpf);
-    if (auto r = eval_tokens(prompt_ids.data() + reuse, prompt_ids.size() - reuse, static_cast<uint32_t>(reuse), true,
-                             use_mtp_spec ? &prompt_hs : nullptr); !r) {
-        state_tokens_valid_ = false;
-        return r.error();
+    // Chunked prefill bounds scratch memory (buffers scale with tokens x FFN width); KV / DeltaNet state
+    // carry across chunks and every kernel is row-independent, so the result equals one-shot prefill.
+    {
+        const size_t chunk = (std::max)(size_t(1), static_cast<size_t>(run_cfg_.prefill_chunk));
+        std::vector<float> chunk_hs;
+        for (size_t c0 = reuse; c0 < prompt_ids.size(); c0 += chunk) {
+            const size_t n = (std::min)(chunk, prompt_ids.size() - c0);
+            const bool last = (c0 + n == prompt_ids.size());
+            if (auto r = eval_tokens(prompt_ids.data() + c0, n, static_cast<uint32_t>(c0), last,
+                                     use_mtp_spec ? &chunk_hs : nullptr); !r) {
+                state_tokens_valid_ = false;
+                return r.error();
+            }
+            if (use_mtp_spec) prompt_hs.insert(prompt_hs.end(), chunk_hs.begin(), chunk_hs.end());
+        }
     }
     st.prefill_ms = qpc_now_ms(qpf) - t0;
     st.ttft_ms = st.prefill_ms;

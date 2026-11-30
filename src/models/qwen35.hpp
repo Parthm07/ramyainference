@@ -74,6 +74,7 @@ struct Qwen35RunConfig {
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
     bool          use_mtp = true;
     uint32_t      mtp_draft_steps = 3;
+    uint32_t      prefill_chunk = 512; // prompt tokens per prefill pass (bounds scratch memory)
     bool          profile = false;
 };
 
