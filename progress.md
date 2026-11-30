@@ -181,3 +181,8 @@
 - `ramyainfer serve`: Winsock HTTP/1.1, `GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (ChatML, `enable_thinking`), sampling fields, `stop` strings (with stream hold-back), SSE streaming, cooperative stop on client disconnect (`Qwen35Model::request_stop`). Serves qwen3 / qwen35 / qwen3moe on the general engine.
 - Verified live with curl on Qwen3.5-0.8B-Q4_K_M (`--speculate`): chat, text completion stopping before `" 9"` (`finish_reason: stop`), streamed chunks + `[DONE]`, 400 on malformed requests. All suites green.
 - **Slice 4 (GPU) deferred:** this machine has only an Intel UHD iGPU sharing the same DDR5 (no extra decode bandwidth, modest prefill gain) and no discrete GPU to validate a Vulkan/CUDA backend against; Slices 5–6 are measurable here.
+
+### 2026-12-01 — Prompt-prefix reuse (multi-turn chat)
+
+- `Qwen35Model` records the exact tokens held in its KV cache / DeltaNet state (`state_tokens_`, maintained through prefill, decode and speculative verify; invalidated by any external `eval_tokens`/`verify`/`reset_state`). `generate()` evaluates only the uncached suffix: any common prefix for attention-only models (qwen3, qwen3moe), an exact extension for DeltaNet hybrids; off while MTP drafting is active. The server benefits automatically on multi-turn chats.
+- New `test_slice3` Test 1e: second chat turn on Qwen3.5-0.8B (hybrid) and Qwen3-0.6B (dense) reuses 32/47 prompt tokens and is token-identical to a fresh run, spec OFF and ON.

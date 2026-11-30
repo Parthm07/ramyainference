@@ -150,6 +150,7 @@ struct Qwen35GenStats {
     uint64_t spec_verifications = 0;
     uint64_t spec_mtp_drafted = 0;
     uint64_t spec_suffix_drafted = 0;
+    size_t   reused_prompt_tokens = 0; // prompt prefix served from the previous request's state
 };
 
 struct Qwen35LoadStats {
@@ -353,7 +354,10 @@ private:
     bool loaded_ = false;
     bool uses_kq_ = false;              // model has Q4_K/Q5_K/Q6_K weights -> also build Q8_K activations
     Sampler* active_sampler_ = nullptr; // set for the duration of generate(); nullptr = greedy
-    bool stop_requested_ = false;       // set by request_stop() (e.g. from on_token) to end generate() early
+    bool stop_requested_ = false;
+    bool in_generate_ = false;
+    bool state_tokens_valid_ = false;
+    std::vector<int32_t> state_tokens_; // tokens whose effects are in the KV cache / DeltaNet state       // set by request_stop() (e.g. from on_token) to end generate() early
     uint32_t pick_token(const float* logits, uint64_t pos);
 
     Result<void> lookup_embeddings(const int32_t* tokens, size_t n_tokens, float* out_embd);

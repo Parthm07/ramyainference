@@ -612,6 +612,46 @@ bool test_synthetic_moe() {
     return true;
 }
 
+
+// Multi-turn prompt-prefix reuse: a second turn that extends the first conversation must reuse the
+// cached KV / DeltaNet state and still generate exactly what a fresh (uncached) run generates.
+bool test_prefix_reuse() {
+    std::printf("Test 1e: multi-turn prompt-prefix reuse (hybrid + dense) == fresh run...\n");
+    for (const wchar_t* path : {L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3.5-0.8B-Q8_0.gguf",
+                                L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3-0.6B-Q8_0.gguf"}) {
+        if (!std::filesystem::exists(path)) continue;
+        Qwen35RunConfig cfg;
+        cfg.max_context = 512;
+        Qwen35Model m;
+        auto lr = m.load(path, cfg);
+        CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
+        const std::string turn1 = "<|im_start|>user\nName a prime number.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        auto ids1 = m.tokenizer().encode(turn1, true);
+        std::vector<int32_t> out1;
+        CHECK(static_cast<bool>(m.generate_greedy(ids1, 16, false, [&](int32_t t) { out1.push_back(t); })), "turn 1");
+        std::vector<int32_t> ids2 = ids1;
+        ids2.insert(ids2.end(), out1.begin(), out1.end());
+        auto tail = m.tokenizer().encode("<|im_end|>\n<|im_start|>user\nAnd another one?<|im_end|>\n<|im_start|>assistant\n", true);
+        ids2.insert(ids2.end(), tail.begin(), tail.end());
+        for (bool spec : {false, true}) {
+            std::vector<int32_t> cached, fresh;
+            // re-establish turn-1 state, then run turn 2 on top of it
+            CHECK(static_cast<bool>(m.generate_greedy(ids1, 16, spec)), "turn 1 again");
+            auto g2 = m.generate_greedy(ids2, 24, spec, [&](int32_t t) { cached.push_back(t); });
+            CHECK(static_cast<bool>(g2), "turn 2 cached");
+            CHECK(g2->reused_prompt_tokens > ids1.size() / 2, "turn 2 did not reuse the cached prefix");
+            m.reset_state();
+            CHECK(static_cast<bool>(m.generate_greedy(ids2, 24, spec, [&](int32_t t) { fresh.push_back(t); })), "turn 2 fresh");
+            CHECK(cached == fresh, "prefix-reused generation differs from a fresh run");
+            std::printf("  %s spec=%d: reused %zu/%zu prompt tokens, %zu tokens identical\n",
+                        m.config().n_layer == m.config().n_layer && m.config().full_attn_interval == 1 ? "dense " : "hybrid",
+                        spec ? 1 : 0, g2->reused_prompt_tokens, ids2.size(), cached.size());
+        }
+    }
+    std::printf("  PASS\n");
+    return true;
+}
+
 bool test_real_bonsai_27b() {
     const wchar_t* target = std::filesystem::exists(kBonsaiPackedPath) ? kBonsaiPackedPath : kBonsai27BPath;
     if (!std::filesystem::exists(target)) {
@@ -689,6 +729,7 @@ int main(int argc, char** argv) {
     if (!test_qwen35_small_golden()) return 1;
     if (!test_dense_qwen3_generic()) return 1;
     if (!test_synthetic_moe()) return 1;
+    if (!test_prefix_reuse()) return 1;
     if (run_real) {
         if (!test_real_bonsai_27b()) return 1;
         if (!test_real_bonsai_ptq1()) return 1;

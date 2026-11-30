@@ -1122,6 +1122,7 @@ Result<void> Qwen35Model::ensure_stream_layer_loaded(uint32_t il, int slab_idx, 
 }
 
 void Qwen35Model::reset_state() {
+    state_tokens_.clear();
     if (recr_s_curr_) std::memset(recr_s_curr_, 0, static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_ * sizeof(float));
     if (recr_conv_)   std::memset(recr_conv_, 0, static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_ * sizeof(float));
     mtp_kv_pos_ = 0;
@@ -1538,6 +1539,7 @@ void Qwen35Model::run_lm_head(const Qwen35TensorRef& head_w, const float* hidden
 Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0,
                                       bool compute_logits, std::vector<float>* capture_h) {
     if (!loaded_) return fail("Model not loaded");
+    if (!in_generate_) { state_tokens_.clear(); state_tokens_valid_ = false; }
     if (n_tokens == 0) return {};
     if (pos0 + n_tokens > run_cfg_.max_context) {
         return fail("Sequence exceeds max_context (" + std::to_string(run_cfg_.max_context) + ")");
@@ -1617,6 +1619,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
                                               size_t& out_accepted, std::vector<int32_t>& out_tokens,
                                               std::vector<float>* out_h_accepted) {
     if (!loaded_) return fail("Model not loaded");
+    if (!in_generate_) { state_tokens_.clear(); state_tokens_valid_ = false; }
     if (n_tokens == 0) return {};
     if (n_tokens == 1) {
         std::vector<float> cap;
@@ -1869,7 +1872,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     const uint64_t qpf = static_cast<uint64_t>(freq_li.QuadPart);
     const size_t E = cfg_.n_embd;
 
-    reset_state();
+    struct InGenerate { bool& f; InGenerate(bool& x) : f(x) { f = true; } ~InGenerate() { f = false; } } in_gen{in_generate_};
     Qwen35GenStats st{};
     st.prompt_tokens = prompt_ids.size();
 
@@ -1881,9 +1884,27 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
     std::vector<int32_t> mtp_pending_toks;
     std::vector<float> mtp_pending_hs;
 
+    // Prompt-prefix reuse: state_tokens_ lists exactly the tokens whose effects are in the KV cache and
+    // DeltaNet state. Attention-only models can keep any common prefix (stale KV past it is overwritten);
+    // the recurrent DeltaNet state can only be extended, so hybrids need the cached sequence to be a full
+    // prefix of the prompt. At least one prompt token is always evaluated to produce logits. MTP keeps its
+    // own draft-head cache, so reuse is off while MTP drafting is active.
+    size_t reuse = 0;
+    if (state_tokens_valid_ && !use_mtp_spec) {
+        size_t common = 0;
+        const size_t lim = (std::min)(state_tokens_.size(), prompt_ids.size() - 1);
+        while (common < lim && state_tokens_[common] == prompt_ids[common]) ++common;
+        reuse = (n_recr_layers_ == 0 || common == state_tokens_.size()) ? common : 0;
+    }
+    if (reuse == 0) reset_state();
+    state_tokens_valid_ = true;
+    state_tokens_.assign(prompt_ids.begin(), prompt_ids.end());
+    st.reused_prompt_tokens = reuse;
+
     const double t0 = qpc_now_ms(qpf);
-    if (auto r = eval_tokens(prompt_ids.data(), prompt_ids.size(), 0, true,
+    if (auto r = eval_tokens(prompt_ids.data() + reuse, prompt_ids.size() - reuse, static_cast<uint32_t>(reuse), true,
                              use_mtp_spec ? &prompt_hs : nullptr); !r) {
+        state_tokens_valid_ = false;
         return r.error();
     }
     st.prefill_ms = qpc_now_ms(qpf) - t0;
@@ -1970,8 +1991,10 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
                 mtp_kv_pos_ = pos;
             }
             if (auto r = eval_tokens(&next_tok, 1, pos, true, nullptr); !r) {
+                state_tokens_valid_ = false;
                 return r.error();
             }
+            state_tokens_.push_back(next_tok);
             next_tok = static_cast<int32_t>(pick_token(logits_buf_.data(), pos + 1));
             ++pos;
             generated.push_back(next_tok);
@@ -1998,8 +2021,10 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
         std::vector<float> acc_hs;
         if (auto r = verify_draft_tokens(batch.data(), batch.size(), pos, accepted, preds,
                                          use_mtp_spec ? &acc_hs : nullptr); !r) {
+            state_tokens_valid_ = false;
             return r.error();
         }
+        state_tokens_.insert(state_tokens_.end(), batch.begin(), batch.begin() + static_cast<ptrdiff_t>(accepted));
         ++st.spec_verifications;
         st.spec_drafted += draft.size();
         st.spec_accepted += (accepted > 0) ? (accepted - 1) : 0;
