@@ -90,3 +90,17 @@
 - **Real model (`test_slice3 --real`):** `HYBRID_MAP`, `48/64` layers pinned (`5430.7 MiB` hot, `1565.7 MiB` mapped), load `2743 ms`. Output `"2 + 2 equals 4."`, speculative == baseline tokens.
   - `pp26 = 7.58 t/s`, `tg = 5.28 t/s` (spec OFF); MTP spec `tg = 4.68 t/s` with `6/6` accepted → **speculation currently a net loss**.
 - **Open Slice 3 gate items:** logits parity vs PrismML fork CPU (`tools/prism_cpu`), batched (M>1) PQ2_0/DeltaNet throughput (prefill only ~1.4× decode), MTP draft overhead, benchmarks vs PrismML `llama-bench`.
+
+### 2026-12-01 — Row-lane batched PQ2_0 GEMM (prefill 2.3×)
+
+- **Problem:** batched PQ2_0 4×3 tile kernel paid a full 12-accumulator horizontal reduction per 32-column block (more work than the VNNI ops), so prefill ran at ~200 GMAC/s.
+- **Fix:** `pq2_rowlane_panel` — each ymm lane = one output row; 8-row panels unpacked once per 8 K-blocks into an 8 KiB L1 `[s][b][row][4]` u8 tile; 6-token register tiles of `vpdpbusd` (AVX2: `vpmaddubsw`+`vpmaddwd`) with broadcast activations; all float ops vertical in `gemv_pq2_0_rowpanel8_ref` order → **bit-identical to the M=1 GEMV** (`memcmp==0`, M=1..64, VNNI & AVX2, threads 1/4). Used for matmul, multi-target and FFN SwiGLU when M ≥ 4.
+- **Bonsai 27B, back-to-back vs PrismML fork (`llama-bench` b12232 `f70247610`, CPU, `-t 4`):**
+
+| Test | ramyainfer before | **ramyainfer now** | PrismML llama.cpp | Delta |
+|---|---|---|---|---|
+| `pp64` | 8.42 ± 0.11 t/s | **19.32 ± 0.35 t/s** | 10.45 ± 0.38 t/s | **+85%** |
+| `tg32` | 5.08 ± 0.06 t/s | **6.33 ± 0.04 t/s** (54/64 pinned) | 3.82 ± 0.12 t/s | **+66%** |
+
+- pp64 profile/run: FFN `5051 → 2174 ms`, GDN `2024 → 869 ms`, attn `514 → 265 ms`.
+- All suites green (`test_slice1/2_kernels/2/3_kernels/3 --real`); real-model spec ON == OFF. MTP spec still a net loss (`tg 5.20 → 4.00`, 6/6 acc) — next.

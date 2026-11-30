@@ -211,7 +211,7 @@ bool run_matmul_parity_suite(const char* label, IsaTier tier) {
         {1024, 67},
         {5120, 128},
     };
-    const size_t batches[] = {1, 2, 3, 4, 7, 17};
+    const size_t batches[] = {1, 2, 3, 4, 5, 6, 7, 17, 64};
     const GGMLType type = IsPq2 ? GGMLType::PQ2_0 : GGMLType::Q4_0;
 
     for (const Shape sh : shapes) {
