@@ -20,6 +20,13 @@ struct Q8ActBatch {
     std::vector<int32_t> xsum128;  // [n_tokens, n_kb]
     mutable std::vector<int8_t> qs_pq2; // [n_tokens, k], lazily [8j+b]-permuted for PQ2_0 kernels
     mutable bool pq2_valid = false;
+    // Lazily built token-interleaved copy for the row-lane PQ2_0 kernel: tokens grouped in tiles of
+    // rl_nt; per tile [blk32][t][32] qs, [blk32][t] dx and [blk32][t] -(xsum128 >> 7).
+    mutable std::vector<int8_t>  qs_rl;
+    mutable std::vector<float>   dx_rl;
+    mutable std::vector<int32_t> xs_rl;
+    mutable size_t rl_nt = 0;
+    mutable bool rl_valid = false;
 
     void resize(size_t tokens, size_t cols);
 };
@@ -86,6 +93,18 @@ struct GemvPairArgs {
 };
 using GemvPairPanel8Fn = void(*)(const GemvPairArgs* args);
 
+// Row-lane PQ2_0 tile over one bit-plane panel (P_ROWPANEL8_PQ2PL) x NT interleaved tokens.
+struct Pq2RlArgs {
+    const uint8_t* w;          // +0  panel base (K-block 0)
+    size_t         n_kb;       // +8  128-col K-blocks
+    const int8_t*  xq;         // +16 tile base in Q8ActBatch::qs_rl
+    const float*   xd;         // +24 tile base in Q8ActBatch::dx_rl
+    const int32_t* xs;         // +32 tile base in Q8ActBatch::xs_rl
+    float*         out;        // +40 token 0 row-lanes (8 floats)
+    size_t         out_stride; // +48 bytes between tokens' outputs
+};
+using Pq2RlTileFn = void(*)(const Pq2RlArgs* args);
+
 struct JitKernels {
     IsaTier tier = IsaTier::Scalar;
     GemvPanel8Fn gemv_panel8 = nullptr;
@@ -98,6 +117,8 @@ struct JitKernels {
     GemvPanel8MultiFn gemv_q4_panel8_multi = nullptr;
     GemmTile4x3Fn     gemm_q4_tile4x3 = nullptr;
 
+    Pq2RlTileFn       pq2_rl_tile[7] = {}; // [NT], NT = 1..pq2_rl_nt_max
+    uint32_t          pq2_rl_nt_max = 0;
     GemvPanel8Fn      gemv_pq2_panel8 = nullptr;
     GemvPanel8MultiFn gemv_pq2_panel8_multi = nullptr;
     GemmTile4x3Fn     gemm_pq2_tile4x3 = nullptr;

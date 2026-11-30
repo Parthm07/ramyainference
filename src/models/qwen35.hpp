@@ -158,6 +158,11 @@ struct Qwen35Timing {
     double   decode_hadamard_ms = 0.0;
     double   decode_mtp_ms = 0.0;
     double   decode_stream_io_ms = 0.0;
+    double   verify_ms = 0.0;        // verify_draft_tokens forward (excl. replay)
+    double   verify_replay_ms = 0.0; // DeltaNet deferred-commit replay on partial accept
+    double   verify_lm_ms = 0.0;     // batched LM head inside verify
+    uint64_t verify_calls = 0;
+    uint64_t verify_rows = 0;
     double   pin_layers_ms = 0.0;
     double   map_layers_ms = 0.0;
     uint64_t eval_page_faults = 0;

@@ -165,10 +165,11 @@ Result<void> verify_packed_hash(const PackedFile& pf, const Sha256Digest& expect
             CloseHandle(h);
             return fail("XXH3-128 checksum mismatch on packed tensor");
         }
-        if (t->pack_type == P_ROWPANEL8) {
+        if (t->pack_type == P_ROWPANEL8 || t->pack_type == P_ROWPANEL8_PQ2PL) {
             raw_buf.resize(static_cast<size_t>(t->src_bytes));
             unpack_rowpanel8(packed_buf.data(), raw_buf.data(), t->shape[0], t->shape[1],
-                             static_cast<GGMLType>(t->src_type));
+                             static_cast<GGMLType>(t->src_type),
+                             t->pack_type == P_ROWPANEL8);
             if (auto r = hasher.update(raw_buf.data(), raw_buf.size()); !r) {
                 CloseHandle(h);
                 return r.error();
@@ -240,7 +241,7 @@ namespace {
 template <bool kPack>
 void rowpanel8_group_xform(uint8_t* raw_base, size_t raw_row_bytes,
                            uint8_t* packed_ptr, size_t base_r, size_t lanes,
-                           size_t n_kb, size_t kb_bytes, GGMLType type) {
+                           size_t n_kb, size_t kb_bytes, GGMLType type, bool legacy_pq2) {
     if (type == GGMLType::Q8_0) {
         // SoA per 32-col K-block: [uint16_t d[lanes]] followed by [int8_t qs[lanes][32] ^ 0x80].
         for (size_t kb = 0; kb < n_kb; ++kb) {
@@ -281,8 +282,36 @@ void rowpanel8_group_xform(uint8_t* raw_base, size_t raw_row_bytes,
         }
         return;
     }
+    if (type == GGMLType::PQ2_0 && lanes == 8 && !legacy_pq2) {
+        // Bit-plane layout (P_ROWPANEL8_PQ2PL) per 128-col K-block: [uint16_t d[8]] then 8 vectors V[m][32].
+        // Code of (row, col) lives in byte (row*4 + p) of V[m], bits 2j..2j+1, where
+        //   s = col/32, b = (col%32)/4, p = col%4, idx = s*8 + b, m = idx/4, j = idx%4.
+        // So (V[m] >> 2j) & 3 is the row-lane u8 tile for (s, b) = (m/2, 4*(m&1) + j).
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            const size_t kb_off = kb * 34;
+            uint8_t* kp = packed_ptr + kb * 8 * 34;
+            uint16_t* p_d = reinterpret_cast<uint16_t*>(kp);
+            uint8_t*  p_v = kp + 16;
+            if constexpr (kPack) std::memset(p_v, 0, 256);
+            for (size_t lane = 0; lane < 8; ++lane) {
+                uint8_t* blk = raw_base + (base_r + lane) * raw_row_bytes + kb_off;
+                if constexpr (kPack) std::memcpy(&p_d[lane], blk, 2);
+                else { std::memcpy(blk, &p_d[lane], 2); std::memset(blk + 2, 0, 32); }
+                for (size_t c = 0; c < 128; ++c) {
+                    const size_t idx = (c >> 5) * 8 + ((c >> 2) & 7);
+                    uint8_t& vb = p_v[(idx >> 2) * 32 + lane * 4 + (c & 3)];
+                    const unsigned vsh = static_cast<unsigned>(2 * (idx & 3));
+                    const unsigned rsh = static_cast<unsigned>(2 * (c & 3));
+                    if constexpr (kPack) vb = static_cast<uint8_t>(vb | (((blk[2 + (c >> 2)] >> rsh) & 3u) << vsh));
+                    else blk[2 + (c >> 2)] = static_cast<uint8_t>(blk[2 + (c >> 2)] | (((vb >> vsh) & 3u) << rsh));
+                }
+            }
+        }
+        return;
+    }
     if (type == GGMLType::PQ2_0) {
-        // SoA per 128-col K-block: [uint16_t d[lanes]], then 4 sub-blocks s=0..3 of [uint8_t qs[lanes][8]].
+        // Legacy SoA per 128-col K-block (tail panels, and P_ROWPANEL8 files written before the bit-plane
+        // layout): [uint16_t d[lanes]], then 4 sub-blocks s=0..3 of [uint8_t qs[lanes][8]].
         for (size_t kb = 0; kb < n_kb; ++kb) {
             const size_t kb_off = kb * 34;
             uint8_t* kp = packed_ptr + kb * lanes * 34;
@@ -317,7 +346,8 @@ void rowpanel8_group_xform(uint8_t* raw_base, size_t raw_row_bytes,
 }
 
 template <bool kPack>
-void rowpanel8_run(uint8_t* raw_base, uint8_t* packed_base, uint64_t cols, uint64_t rows, GGMLType type) {
+void rowpanel8_run(uint8_t* raw_base, uint8_t* packed_base, uint64_t cols, uint64_t rows, GGMLType type,
+                   bool legacy_pq2) {
     const auto tr = ggml_type_traits(type);
     const size_t kb_bytes = tr.block_bytes;
     const size_t n_kb = static_cast<size_t>(cols / tr.block_elems);
@@ -327,22 +357,27 @@ void rowpanel8_run(uint8_t* raw_base, uint8_t* packed_base, uint64_t cols, uint6
 
     size_t packed_off = 0;
     for (size_t p = 0; p < full_panels; ++p) {
-        rowpanel8_group_xform<kPack>(raw_base, row_bytes, packed_base + packed_off, p * 8, 8, n_kb, kb_bytes, type);
+        rowpanel8_group_xform<kPack>(raw_base, row_bytes, packed_base + packed_off, p * 8, 8, n_kb, kb_bytes, type, legacy_pq2);
         packed_off += n_kb * 8 * kb_bytes;
     }
     if (tail_rows > 0) {
-        rowpanel8_group_xform<kPack>(raw_base, row_bytes, packed_base + packed_off, full_panels * 8, tail_rows, n_kb, kb_bytes, type);
+        rowpanel8_group_xform<kPack>(raw_base, row_bytes, packed_base + packed_off, full_panels * 8, tail_rows, n_kb, kb_bytes, type, legacy_pq2);
     }
 }
 
 } // namespace
 
 void pack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t rows, GGMLType type) {
-    rowpanel8_run<true>(const_cast<uint8_t*>(src), dst, cols, rows, type);
+    rowpanel8_run<true>(const_cast<uint8_t*>(src), dst, cols, rows, type, false);
 }
 
-void unpack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t rows, GGMLType type) {
-    rowpanel8_run<false>(dst, const_cast<uint8_t*>(src), cols, rows, type);
+void unpack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t rows, GGMLType type,
+                      bool legacy_pq2) {
+    rowpanel8_run<false>(dst, const_cast<uint8_t*>(src), cols, rows, type, legacy_pq2);
+}
+
+uint16_t rowpanel8_pack_type(GGMLType type) {
+    return (type == GGMLType::PQ2_0) ? P_ROWPANEL8_PQ2PL : P_ROWPANEL8;
 }
 
 Result<PackedFile> PackedFile::open(const std::wstring& path) {
@@ -514,7 +549,7 @@ Result<PackStats> pack_gguf_sidecar(const std::wstring& src_gguf, const std::wst
                 pack_buf.resize(raw_buf.size());
                 pack_rowpanel8(raw_buf.data(), pack_buf.data(), gt->dims[0], gt->dims[1], gt->type);
                 payload_ptr = pack_buf.data();
-                wt.pack_type = P_ROWPANEL8;
+                wt.pack_type = rowpanel8_pack_type(gt->type);
                 wt.panel_rows = 8;
             } else {
                 wt.pack_type = P_IDENTITY;
@@ -770,7 +805,7 @@ Result<PackStats> pack_gguf_inplace(const std::wstring& src_gguf,
 
             if (is_rowpanel8_candidate(*gt)) {
                 pack_rowpanel8(grp_orig.data() + rel, grp_new.data() + rel, gt->dims[0], gt->dims[1], gt->type);
-                wt.pack_type = P_ROWPANEL8;
+                wt.pack_type = rowpanel8_pack_type(gt->type);
                 wt.panel_rows = 8;
             } else {
                 wt.pack_type = P_IDENTITY;
@@ -1042,10 +1077,11 @@ Result<PackStats> unpack_to_gguf(const std::wstring& packed_path, const std::wst
         if (auto r = read_at(hp, t->off, pbuf.data(), pbuf.size()); !r) {
             CloseHandle(hp); CloseHandle(ho); DeleteFileW(tmp_out.c_str()); return r.error();
         }
-        if (t->pack_type == P_ROWPANEL8) {
+        if (t->pack_type == P_ROWPANEL8 || t->pack_type == P_ROWPANEL8_PQ2PL) {
             ubuf.resize(static_cast<size_t>(t->src_bytes));
             unpack_rowpanel8(pbuf.data(), ubuf.data(), t->shape[0], t->shape[1],
-                             static_cast<GGMLType>(t->src_type));
+                             static_cast<GGMLType>(t->src_type),
+                             t->pack_type == P_ROWPANEL8);
             write_all(ho, ubuf.data(), ubuf.size());
         } else {
             write_all(ho, pbuf.data(), pbuf.size());

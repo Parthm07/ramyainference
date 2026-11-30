@@ -164,6 +164,18 @@ void gemv_q4_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
     });
 }
 
+uint32_t pq2_panel_code(const uint8_t* q_base, size_t lanes, size_t lane, size_t c) {
+    if (lanes == 8) {
+        // Bit-plane row-lane layout (P_ROWPANEL8_PQ2PL full panels).
+        const size_t idx = (c >> 5) * 8 + ((c >> 2) & 7);
+        return (q_base[(idx >> 2) * 32 + lane * 4 + (c & 3)] >> (2 * (idx & 3))) & 0x03u;
+    }
+    // Tail panels keep the SoA layout: 4 sub-blocks of [qs[lanes][8]].
+    const uint8_t* qs = q_base + (c >> 5) * (lanes * 8) + lane * 8;
+    const size_t j = c & 31;
+    return (qs[j >> 2] >> (2 * (j & 3))) & 0x03u;
+}
+
 void dequantize_row_pq2_0_ref(const BlockPQ2_0* x, float* y, size_t k) {
     const size_t n_kb = k / 128;
     for (size_t kb = 0; kb < n_kb; ++kb) {
@@ -183,12 +195,9 @@ void dequantize_row_pq2_0_panel_lane(const uint8_t* panel_ptr, size_t lanes_in_p
         const uint16_t* ds = reinterpret_cast<const uint16_t*>(kp);
         const float d = fp16_to_fp32(ds[lane]);
         const uint8_t* q_base = kp + lanes_in_panel * 2;
-        for (size_t s = 0; s < 4; ++s) {
-            const uint8_t* qs = q_base + s * (lanes_in_panel * 8) + lane * 8;
-            for (size_t j = 0; j < 32; ++j) {
-                const int u = static_cast<int>((qs[j >> 2] >> (2 * (j & 3))) & 0x03u);
-                out[kb * 128 + s * 32 + j] = static_cast<float>(u - 1) * d;
-            }
+        for (size_t c = 0; c < 128; ++c) {
+            const int u = static_cast<int>(pq2_panel_code(q_base, lanes_in_panel, lane, c));
+            out[kb * 128 + c] = static_cast<float>(u - 1) * d;
         }
     }
 }
@@ -209,11 +218,10 @@ void gemv_pq2_0_rowpanel8_ref(const uint8_t* packed_w, const BlockQ8_0* x_q8,
                 for (size_t s = 0; s < 4; ++s) {
                     const BlockQ8_0& xb = x_q8[kb * 4 + s];
                     const float dx = fp16_to_fp32(xb.d);
-                    const uint8_t* wqs = q_base + s * (lanes * 8) + lane * 8;
                     int32_t idot = 0;
                     int32_t xsum = 0;
                     for (size_t j = 0; j < 32; ++j) {
-                        const int32_t u = static_cast<int32_t>((wqs[j >> 2] >> (2 * (j & 3))) & 0x03u);
+                        const int32_t u = static_cast<int32_t>(pq2_panel_code(q_base, lanes, lane, s * 32 + j));
                         const int32_t xv = static_cast<int32_t>(xb.qs[j]);
                         idot += u * xv;
                         xsum += xv;

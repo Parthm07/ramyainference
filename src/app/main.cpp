@@ -292,6 +292,15 @@ int cmd_run(int argc, char** argv) {
             static_cast<unsigned long long>(gs.spec_accepted), static_cast<unsigned long long>(gs.spec_drafted),
             gs.prompt_tokens, gs.prefill_ms, gs.prefill_tps,
             gs.generated_tokens, gs.decode_ms, gs.decode_tps);
+        if (profile) {
+            const auto& tm = model.timing();
+            std::fprintf(stderr,
+                "[prof ] gdn=%.0f attn=%.0f ffn=%.0f lm=%.0f mtp=%.0f ms | verify: calls=%llu rows=%llu fwd=%.0f ms (lm=%.0f) replay=%.0f ms | suffix_drafted=%llu mtp_drafted=%llu\n",
+                tm.decode_gdn_ms, tm.decode_attn_ms, tm.decode_ffn_ms, tm.decode_lm_head_ms, tm.decode_mtp_ms,
+                static_cast<unsigned long long>(tm.verify_calls), static_cast<unsigned long long>(tm.verify_rows),
+                tm.verify_ms, tm.verify_lm_ms, tm.verify_replay_ms,
+                static_cast<unsigned long long>(gs.spec_suffix_drafted), static_cast<unsigned long long>(gs.spec_mtp_drafted));
+        }
         return 0;
     }
 

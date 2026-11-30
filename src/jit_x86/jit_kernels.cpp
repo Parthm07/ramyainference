@@ -18,6 +18,7 @@ void Q8ActBatch::resize(size_t tokens, size_t cols) {
     dx.resize(tokens * n_kb);
     xsum128.resize(tokens * n_kb);
     pq2_valid = false;
+    rl_valid = false;
 }
 
 namespace {
@@ -1554,6 +1555,106 @@ Result<void> emit_jit_fn(JitCodeArena& arena, GenFn&& gen, FnPtr& out_ptr) {
     return {};
 }
 
+alignas(32) const uint8_t kRlConst[64] = {
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0};
+
+// Row-lane PQ2_0 tile: one bit-plane panel x NT interleaved tokens, all K-blocks (see pq2_rowlane_panel).
+// Register file: acc[NT][NA] | kacc[NT] | src | w | x | m3 (| ones16 | tmp on AVX2).
+struct GenPq2RlTile : Xbyak::CodeGenerator {
+    GenPq2RlTile(bool use_vnni, int NT) : Xbyak::CodeGenerator(65536) {
+        using namespace Xbyak;
+        setDefaultEncoding(VexEncoding);
+        const int extra = use_vnni ? 4 : 6;
+        int NA = (16 - extra - NT) / NT;
+        NA = (std::max)(1, (std::min)(4, NA));
+        auto acc  = [&](int t, int a) { return Ymm(t * NA + a); };
+        auto kacc = [&](int t) { return Ymm(NT * NA + t); };
+        const int base = NT * NA + NT;
+        const Ymm r_src(base), r_w(base + 1), r_x(base + 2), r_m3(base + 3);
+        const Ymm r_ones(use_vnni ? 0 : base + 4), r_tmp(use_vnni ? 0 : base + 5);
+
+        push(rbx); push(r12);
+        sub(rsp, 168);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        mov(r8,  ptr[rcx + 0]);   // w
+        mov(r9,  ptr[rcx + 8]);   // n_kb
+        mov(r10, ptr[rcx + 16]);  // xq
+        mov(r11, ptr[rcx + 24]);  // xd
+        mov(rdx, ptr[rcx + 32]);  // xs
+        mov(rax, ptr[rcx + 40]);  // out
+        mov(rbx, ptr[rcx + 48]);  // out_stride
+        mov(r12, reinterpret_cast<uintptr_t>(kRlConst));
+        vmovdqu(r_m3, ptr[r12]);
+        if (!use_vnni) vmovdqu(r_ones, ptr[r12 + 32]);
+
+        vxorps(r_x, r_x, r_x);
+        mov(r12, rax);
+        for (int t = 0; t < NT; ++t) { vmovups(ptr[r12], r_x); add(r12, rbx); }
+        test(r9, r9);
+        jz("done", T_NEAR);
+
+        L("kb_loop");
+        for (int t = 0; t < NT; ++t) vxorps(kacc(t), kacc(t), kacc(t));
+        for (int s = 0; s < 4; ++s) {
+            for (int t = 0; t < NT; ++t) {
+                vpbroadcastd(acc(t, 0), ptr[rdx + t * 4]);
+                for (int a = 1; a < NA; ++a) vpxor(acc(t, a), acc(t, a), acc(t, a));
+            }
+            for (int h = 0; h < 2; ++h) {
+                vmovdqu(r_src, ptr[r8 + 16 + (2 * s + h) * 32]);
+                for (int j = 0; j < 4; ++j) {
+                    if (j == 0) {
+                        vpand(r_w, r_src, r_m3);
+                    } else {
+                        vpsrlw(r_w, r_src, static_cast<uint8_t>(2 * j));
+                        vpand(r_w, r_w, r_m3);
+                    }
+                    const int a = (4 * h + j) % NA;
+                    for (int t = 0; t < NT; ++t) {
+                        vpbroadcastd(r_x, ptr[r10 + t * 32 + (4 * h + j) * 4]);
+                        if (use_vnni) {
+                            vpdpbusd(acc(t, a), r_w, r_x);
+                        } else {
+                            vpmaddubsw(r_tmp, r_w, r_x);
+                            vpmaddwd(r_tmp, r_tmp, r_ones);
+                            vpaddd(acc(t, a), acc(t, a), r_tmp);
+                        }
+                    }
+                }
+            }
+            for (int t = 0; t < NT; ++t) {
+                for (int a = 1; a < NA; ++a) vpaddd(acc(t, 0), acc(t, 0), acc(t, a));
+                vcvtdq2ps(acc(t, 0), acc(t, 0));
+                vbroadcastss(r_x, ptr[r11 + t * 4]);
+                vfmadd231ps(kacc(t), acc(t, 0), r_x);
+            }
+            add(r10, NT * 32);
+            add(r11, NT * 4);
+            add(rdx, NT * 4);
+        }
+        vcvtph2ps(r_w, ptr[r8]);
+        mov(r12, rax);
+        for (int t = 0; t < NT; ++t) {
+            vmovups(r_x, ptr[r12]);
+            vfmadd231ps(r_x, kacc(t), r_w);
+            vmovups(ptr[r12], r_x);
+            add(r12, rbx);
+        }
+        add(r8, 272);
+        dec(r9);
+        jnz("kb_loop", T_NEAR);
+
+        L("done");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 168);
+        pop(r12); pop(rbx);
+        ret();
+    }
+};
+
 } // namespace
 
 Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTier max_tier) {
@@ -1585,6 +1686,10 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         if (auto r = emit_jit_fn(arena, GenUnpackPq2KBlk(),                   unpack_pq2_kblk); !r) return r.error();
         if (auto r = emit_jit_fn(arena, GenGemmU8Tile4x3Gen(use_vnni),       gemm_u8_tile4x3); !r) return r.error();
         if (auto r = emit_jit_fn(arena, GenGemvPq2Panel8PairGen(use_vnni),   gemv_pq2_panel8_pair); !r) return r.error();
+        pq2_rl_nt_max = use_vnni ? 6u : 5u;
+        for (uint32_t nt = 1; nt <= pq2_rl_nt_max; ++nt) {
+            if (auto r = emit_jit_fn(arena, GenPq2RlTile(use_vnni, static_cast<int>(nt)), pq2_rl_tile[nt]); !r) return r.error();
+        }
     } else {
         tier = IsaTier::Scalar;
         gemv_panel8 = nullptr; gemv_panel8_multi = nullptr;
@@ -1592,6 +1697,8 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         gemv_q4_panel8 = nullptr; gemv_q4_panel8_multi = nullptr; gemm_q4_tile4x3 = nullptr;
         gemv_pq2_panel8 = nullptr; gemv_pq2_panel8_multi = nullptr; gemm_pq2_tile4x3 = nullptr;
         unpack_pq2_kblk = nullptr; gemm_u8_tile4x3 = nullptr; gemv_pq2_panel8_pair = nullptr;
+        pq2_rl_nt_max = 0;
+        for (auto& f : pq2_rl_tile) f = nullptr;
     }
     return {};
 }
@@ -1636,152 +1743,108 @@ struct RowPanel8Ops {
     UnpackPq2KBlkFn   unpack_pq2_kblk = nullptr;
     GemmU8Tile4x3Fn   gemm_u8_tile4x3 = nullptr;
     GemvPairPanel8Fn  gemv_panel8_pair = nullptr;
-    int               pq2_rowlane = 0; // 0 = off, 1 = AVX2 maddubs, 2 = AVX-VNNI (row-lane batched PQ2_0 GEMM)
+    int               pq2_rowlane = 0; // row-lane kernel ISA: 0 = scalar, 1 = AVX2 maddubs, 2 = AVX-VNNI
+    bool              pq2pl = false;   // PQ2_0 bit-plane panels: full panels always go through pq2_rowlane_panel
+    const Pq2RlTileFn* rl_tiles = nullptr;
+    uint32_t          rl_nt_max = 0;   // 0 => scalar row-lane fallback
 };
 
 // ---------------------------------------------------------------------------------------------
-// Row-lane batched PQ2_0 GEMM (prefill / verify, M >= kPq2RowlaneMinM).
+// Row-lane PQ2_0 GEMV/GEMM over bit-plane panels (P_ROWPANEL8_PQ2PL), used for every M.
 //
-// The 4x3 tile kernels keep one output row per ymm and pay a horizontal reduction for every
-// 32-column block, which costs more than the VNNI work itself. Here each ymm lane is a different
-// output row: weights are unpacked once per 8-row panel into [kb][s][b][row][4] u8 (k4-interleaved),
-// activations are broadcast 4 bytes at a time, and every float op is vertical. The per-lane float
-// sequence is exactly gemv_pq2_0_rowpanel8_ref's:
+// Each ymm lane is one output row. A full 8-row panel K-block (272 B) is [fp16 d[8]] + 8 vectors
+// V[m][32]; (V[m] >> 2j) & 3 is directly the u8 tile for sub-block s = m/2, k4-group b = 4*(m&1)+j,
+// byte (row*4 + p) = code of column s*32 + 4b + p. So "unpacking" is one shift + one AND per 32 B,
+// done in registers, and activations are broadcast 4 bytes at a time into NT-token vpdpbusd tiles.
+// No horizontal reductions; every float op is vertical in gemv_pq2_0_rowpanel8_ref order:
 //   kb_acc = fma(float(idot_s - xsum_s), dx_s, kb_acc)  for s = 0..3
 //   sum    = fma(kb_acc, dw, sum)                       for kb = 0..n_kb-1
-// so results are bit-identical to the M == 1 GEMV (required for lossless speculation).
+// The same per-lane sequence runs for M == 1 and M > 1, so decode and batched verify are
+// bit-identical by construction (required for lossless speculation).
 // ---------------------------------------------------------------------------------------------
-constexpr size_t kPq2RowlaneMinM = 4;
-constexpr size_t kPq2RowlaneKb   = 8;   // K-blocks (x128 cols) unpacked per pass: 8 KiB, stays in L1
-constexpr size_t kPq2PanelKbBytes = 8 * 34; // 16 B fp16 scales + 4 sub-blocks x 8 lanes x 8 B codes
+constexpr size_t kPq2PanelKbBytes = 8 * 34; // 16 B fp16 scales + 256 B bit-plane codes
 
-alignas(32) const uint8_t kRlTrans[32] = {0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
-                                          0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15};
-alignas(32) const uint8_t kRlMaskP[32] = {0x03, 0x0C, 0x30, 0xC0, 0x03, 0x0C, 0x30, 0xC0,
-                                          0x03, 0x0C, 0x30, 0xC0, 0x03, 0x0C, 0x30, 0xC0,
-                                          0x03, 0x0C, 0x30, 0xC0, 0x03, 0x0C, 0x30, 0xC0,
-                                          0x03, 0x0C, 0x30, 0xC0, 0x03, 0x0C, 0x30, 0xC0};
-// nibble n (u at bits 0-1 or 2-3) -> u
-alignas(32) const uint8_t kRlLut[32] = {0, 1, 2, 3, 1, 1, 3, 3, 2, 3, 2, 3, 3, 3, 3, 3,
-                                        0, 1, 2, 3, 1, 1, 3, 3, 2, 3, 2, 3, 3, 3, 3, 3};
-
-inline __m256i rl_rep_ctrl(int b) {
-    // byte (r*4 + p) <- source byte (4b + r), r = 0..3, in both 128-bit lanes
-    alignas(32) uint8_t c[32];
-    for (int l = 0; l < 2; ++l)
-        for (int r = 0; r < 4; ++r)
-            for (int p = 0; p < 4; ++p) c[l * 16 + r * 4 + p] = static_cast<uint8_t>(4 * b + r);
-    return _mm256_load_si256(reinterpret_cast<const __m256i*>(c));
-}
-
-// Unpacks one full 8-lane panel K-block (272 B) into 1024 B of u8 codes, layout [s][b][row][p]
-// where element (s*32 + 4b + p) of row `row` is at byte ((s*8 + b)*32 + row*4 + p).
-inline void pq2_rl_unpack_kb(const uint8_t* kp, uint8_t* dst) {
-    static const __m256i rep0 = rl_rep_ctrl(0), rep1 = rl_rep_ctrl(1), rep2 = rl_rep_ctrl(2), rep3 = rl_rep_ctrl(3);
-    const __m256i trans = _mm256_load_si256(reinterpret_cast<const __m256i*>(kRlTrans));
-    const __m256i maskp = _mm256_load_si256(reinterpret_cast<const __m256i*>(kRlMaskP));
-    const __m256i lut   = _mm256_load_si256(reinterpret_cast<const __m256i*>(kRlLut));
-    const __m256i m0f   = _mm256_set1_epi8(0x0F);
-    const __m256i reps[4] = {rep0, rep1, rep2, rep3};
-    for (int s = 0; s < 4; ++s) {
-        const uint8_t* q = kp + 16 + s * 64; // [row 0..7][8 bytes]
-        const __m256i y = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), trans);
-        const __m256i z = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32)), trans);
-        const __m256i p = _mm256_permute2x128_si256(y, z, 0x20); // rows01 | rows45
-        const __m256i r = _mm256_permute2x128_si256(y, z, 0x31); // rows23 | rows67
-        const __m256i u = _mm256_unpacklo_epi16(p, r);            // dword b (b=0..3): rows 0-3 | rows 4-7
-        const __m256i v = _mm256_unpackhi_epi16(p, r);            // dword b-4 (b=4..7)
-        for (int b = 0; b < 8; ++b) {
-            const __m256i rep = _mm256_shuffle_epi8(b < 4 ? u : v, reps[b & 3]);
-            const __m256i t   = _mm256_and_si256(rep, maskp);
-            const __m256i n   = _mm256_or_si256(_mm256_and_si256(t, m0f),
-                                                _mm256_and_si256(_mm256_srli_epi16(t, 4), m0f));
-            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + (s * 8 + b) * 32), _mm256_shuffle_epi8(lut, n));
+// Scalar fallback with the identical per-lane float sequence (for --isa scalar / no AVX2).
+inline void pq2_rl_panel_scalar(const uint8_t* wp, size_t n_kb, const Q8ActBatch& act,
+                                size_t t0, size_t t1, float* out0, size_t out_stride) {
+    for (size_t t = t0; t < t1; ++t) {
+        const int8_t* xq = act.qs.data() + t * act.k;
+        const float* xd = act.dx.data() + t * act.n_kb;
+        const int32_t* xs = act.xsum128.data() + t * act.n_kb;
+        for (size_t lane = 0; lane < 8; ++lane) {
+            float sum = 0.0f;
+            for (size_t kb = 0; kb < n_kb; ++kb) {
+                const uint8_t* kp = wp + kb * kPq2PanelKbBytes;
+                float kacc = 0.0f;
+                for (size_t s = 0; s < 4; ++s) {
+                    const size_t blk = kb * 4 + s;
+                    int32_t idot = -(xs[blk] >> 7);
+                    for (size_t c = s * 32; c < s * 32 + 32; ++c) {
+                        idot += static_cast<int32_t>(pq2_panel_code(kp + 16, 8, lane, c)) * xq[kb * 128 + c];
+                    }
+                    kacc = std::fmaf(static_cast<float>(idot), xd[blk], kacc);
+                }
+                sum = std::fmaf(kacc, fp16_to_fp32(reinterpret_cast<const uint16_t*>(kp)[lane]), sum);
+            }
+            out0[(t - t0) * out_stride + lane] = sum;
         }
     }
 }
 
-template <bool kVnni>
-inline __m256i rl_dot(__m256i acc, __m256i w_u8, __m256i x_s8, __m256i ones16) {
-    if constexpr (kVnni) {
-        (void)ones16;
-        return _mm256_dpbusd_avx_epi32(acc, w_u8, x_s8);
-    } else {
-        // |u0*x0 + u1*x1| <= 2*2*128 = 512: no int16 saturation, exact.
-        return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, x_s8), ones16));
-    }
-}
-
-template <bool kVnni, int NT>
-inline void pq2_rl_tile(const uint8_t* ubuf, const uint8_t* wp, size_t kb0, size_t cnt,
-                        const Q8ActBatch& act, size_t t0, float* out0, size_t out_stride) {
-    const size_t K = act.k;
-    const size_t NKB = act.n_kb;
-    const __m256i ones16 = _mm256_set1_epi16(1);
-    const int8_t* xq[NT];
-    const float* xd[NT];
-    const int32_t* xs[NT];
-    for (int t = 0; t < NT; ++t) {
-        xq[t] = act.qs.data() + (t0 + t) * K;
-        xd[t] = act.dx.data() + (t0 + t) * NKB;
-        xs[t] = act.xsum128.data() + (t0 + t) * NKB;
-    }
-    for (size_t i = 0; i < cnt; ++i) {
-        const size_t kb = kb0 + i;
-        const uint8_t* ub = ubuf + i * 1024;
-        __m256 kacc[NT];
-        for (int t = 0; t < NT; ++t) kacc[t] = _mm256_setzero_ps();
-        for (int s = 0; s < 4; ++s) {
-            const size_t blk = kb * 4 + static_cast<size_t>(s);
-            __m256i acc[NT];
-            for (int t = 0; t < NT; ++t) acc[t] = _mm256_set1_epi32(-(xs[t][blk] >> 7));
-            for (int b = 0; b < 8; ++b) {
-                const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(ub + (s * 8 + b) * 32));
-                for (int t = 0; t < NT; ++t) {
-                    int32_t x4;
-                    std::memcpy(&x4, xq[t] + blk * 32 + b * 4, 4);
-                    acc[t] = rl_dot<kVnni>(acc[t], w, _mm256_set1_epi32(x4), ones16);
+// Builds Q8ActBatch::{qs,dx,xs}_rl: tokens in tiles of nt, per tile [blk32][t][32] / [blk32][t].
+void ensure_rl_layout(ComputePool& pool, const Q8ActBatch& act, size_t nt) {
+    if (act.rl_valid && act.rl_nt == nt) return;
+    const size_t M = act.n_tokens, K = act.k, NKB = act.n_kb;
+    act.qs_rl.resize(M * K);
+    act.dx_rl.resize(M * NKB);
+    act.xs_rl.resize(M * NKB);
+    const size_t n_tiles = (M + nt - 1) / nt;
+    auto work = [&](uint64_t b, uint64_t e, uint32_t) {
+        for (uint64_t T = b; T < e; ++T) {
+            const size_t t0 = static_cast<size_t>(T) * nt;
+            const size_t n = (std::min)(nt, M - t0);
+            int8_t*  q = act.qs_rl.data() + t0 * K;
+            float*   d = act.dx_rl.data() + t0 * NKB;
+            int32_t* x = act.xs_rl.data() + t0 * NKB;
+            for (size_t blk = 0; blk < NKB; ++blk) {
+                for (size_t t = 0; t < n; ++t) {
+                    std::memcpy(q + (blk * n + t) * 32, act.qs.data() + (t0 + t) * K + blk * 32, 32);
+                    d[blk * n + t] = act.dx[(t0 + t) * NKB + blk];
+                    x[blk * n + t] = -(act.xsum128[(t0 + t) * NKB + blk] >> 7);
                 }
             }
-            for (int t = 0; t < NT; ++t) {
-                kacc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[t]), _mm256_set1_ps(xd[t][blk]), kacc[t]);
-            }
         }
-        const __m256 dw = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wp + kb * kPq2PanelKbBytes)));
-        for (int t = 0; t < NT; ++t) {
-            float* o = out0 + static_cast<size_t>(t) * out_stride;
-            const __m256 sum = (kb == 0) ? _mm256_setzero_ps() : _mm256_loadu_ps(o);
-            _mm256_storeu_ps(o, _mm256_fmadd_ps(kacc[t], dw, sum));
-        }
-    }
+    };
+    if (n_tiles >= 4 && pool.num_threads() > 1) pool.parallel_for_range(n_tiles, 1, work);
+    else work(0, n_tiles, 0);
+    act.rl_nt = nt;
+    act.rl_valid = true;
 }
 
-// Full 8-row PQ2_0 panel x tokens [t0, t1): out row-lanes for token t at out0 + (t - t0) * out_stride.
-template <bool kVnni>
-void pq2_rowlane_panel_impl(const uint8_t* wp, size_t w_n_kb, const Q8ActBatch& act,
-                            size_t t0, size_t t1, float* out0, size_t out_stride) {
-    alignas(64) uint8_t ubuf[kPq2RowlaneKb * 1024];
-    for (size_t kb0 = 0; kb0 < w_n_kb; kb0 += kPq2RowlaneKb) {
-        const size_t cnt = (std::min)(kPq2RowlaneKb, w_n_kb - kb0);
-        for (size_t i = 0; i < cnt; ++i) pq2_rl_unpack_kb(wp + (kb0 + i) * kPq2PanelKbBytes, ubuf + i * 1024);
-        size_t t = t0;
-        for (; t + 6 <= t1; t += 6) pq2_rl_tile<kVnni, 6>(ubuf, wp, kb0, cnt, act, t, out0 + (t - t0) * out_stride, out_stride);
-        float* o = out0 + (t - t0) * out_stride;
-        switch (t1 - t) {
-            case 5: pq2_rl_tile<kVnni, 5>(ubuf, wp, kb0, cnt, act, t, o, out_stride); break;
-            case 4: pq2_rl_tile<kVnni, 4>(ubuf, wp, kb0, cnt, act, t, o, out_stride); break;
-            case 3: pq2_rl_tile<kVnni, 3>(ubuf, wp, kb0, cnt, act, t, o, out_stride); break;
-            case 2: pq2_rl_tile<kVnni, 2>(ubuf, wp, kb0, cnt, act, t, o, out_stride); break;
-            case 1: pq2_rl_tile<kVnni, 1>(ubuf, wp, kb0, cnt, act, t, o, out_stride); break;
-            default: break;
-        }
-    }
-}
-
-inline void pq2_rowlane_panel(int mode, const uint8_t* wp, size_t w_n_kb, const Q8ActBatch& act,
+// Full 8-row bit-plane PQ2_0 panel x tokens [t0, t1). t0 must be a multiple of the tile size and
+// t1 a tile boundary or n_tokens (callers guarantee it). Caller ran ensure_rl_layout when JIT is used.
+inline void pq2_rowlane_panel(const RowPanel8Ops& ops, const uint8_t* wp, size_t n_kb, const Q8ActBatch& act,
                               size_t t0, size_t t1, float* out0, size_t out_stride) {
-    if (mode == 2) pq2_rowlane_panel_impl<true>(wp, w_n_kb, act, t0, t1, out0, out_stride);
-    else           pq2_rowlane_panel_impl<false>(wp, w_n_kb, act, t0, t1, out0, out_stride);
+    if (ops.rl_nt_max == 0) {
+        pq2_rl_panel_scalar(wp, n_kb, act, t0, t1, out0, out_stride);
+        return;
+    }
+    const size_t nt = ops.rl_nt_max;
+    const size_t M = act.n_tokens;
+    for (size_t tt = t0; tt < t1; tt += nt) {
+        const size_t n = (std::min)(nt, M - tt);
+        Pq2RlArgs a{wp, n_kb,
+                    act.qs_rl.data() + tt * act.k,
+                    act.dx_rl.data() + tt * act.n_kb,
+                    act.xs_rl.data() + tt * act.n_kb,
+                    out0 + (tt - t0) * out_stride,
+                    out_stride * sizeof(float)};
+        ops.rl_tiles[n](&a);
+    }
+}
+
+inline void ensure_pq2_rl(const RowPanel8Ops& ops, ComputePool& pool, const Q8ActBatch& act) {
+    if (ops.pq2pl && ops.rl_nt_max > 0) ensure_rl_layout(pool, act, ops.rl_nt_max);
 }
 
 inline RowPanel8Ops ops_q8_0(const JitKernels& jk) {
@@ -1794,7 +1857,8 @@ inline RowPanel8Ops ops_pq2_0(const JitKernels& jk) {
     const int rl = (jk.tier == IsaTier::Scalar) ? 0
                  : (static_cast<int>(jk.tier) >= static_cast<int>(IsaTier::AVX_VNNI) ? 2 : 1);
     return {128, 8 * 34, jk.gemv_pq2_panel8, jk.gemv_pq2_panel8_multi, nullptr, jk.gemm_pq2_tile4x3,
-            gemv_pq2_0_tail_lanes, jk.unpack_pq2_kblk, jk.gemm_u8_tile4x3, jk.gemv_pq2_panel8_pair, rl};
+            gemv_pq2_0_tail_lanes, jk.unpack_pq2_kblk, jk.gemm_u8_tile4x3, jk.gemv_pq2_panel8_pair, rl, true,
+            jk.pq2_rl_tile, jk.pq2_rl_nt_max};
 }
 
 inline void eval_panel_rem_tokens(const RowPanel8Ops& ops, const uint8_t* wp,
@@ -1891,10 +1955,10 @@ void eval_panel_range_batched(const RowPanel8Ops& ops, const uint8_t* packed_w,
     alignas(32) uint8_t w_u8[kPq2U8KBlk * 1024];
     alignas(32) float panel_out[kMaxTBlk * 8];
 
-    if (ops.pq2_rowlane && M >= kPq2RowlaneMinM) {
+    if (ops.pq2pl) {
         const uint64_t full_end = (std::min)(ge, static_cast<uint64_t>(full_panels));
         for (uint64_t g = gb; g < full_end; ++g) {
-            pq2_rowlane_panel(ops.pq2_rowlane, packed_w + g * panel_bytes, w_n_kb, act, 0, M, out + g * 8, rows);
+            pq2_rowlane_panel(ops, packed_w + g * panel_bytes, w_n_kb, act, 0, M, out + g * 8, rows);
         }
         if (full_end >= ge) return;
         gb = (std::max)(gb, full_end); // only the tail panel remains: fall through to the generic path
@@ -2010,11 +2074,13 @@ void dispatch_rowpanel8_matmul(const RowPanel8Ops& ops, ComputePool& pool,
     const size_t total_groups = full_panels + (tail_rows > 0 ? 1 : 0);
     const size_t M = act.n_tokens;
     if (M == 0 || total_groups == 0) return;
-    if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
+    if (ops.pq2pl) ensure_pq2_rl(ops, pool, act);
+    else if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
 
-    if (M == 1) {
+    if (M == 1 && !ops.pq2pl) {
         auto gemv_work = [&](uint64_t gb, uint64_t ge, uint32_t) {
-            eval_panel_range_m1(ops, packed_w, act, out, cols, rows, gb, ge);
+            if (ops.pq2pl) eval_panel_range_batched(ops, packed_w, act, out, cols, rows, gb, ge);
+            else           eval_panel_range_m1(ops, packed_w, act, out, cols, rows, gb, ge);
         };
         if (total_groups >= 256) {
             const uint64_t p_ch = (total_groups >= 4096) ? 32 : 16;
@@ -2027,7 +2093,7 @@ void dispatch_rowpanel8_matmul(const RowPanel8Ops& ops, ComputePool& pool,
         return;
     }
 
-    if (M >= 16) {
+    if (M >= 16 || ops.pq2pl) {
         pool.parallel_for_dynamic(total_groups, 8, [&](uint64_t gb, uint64_t ge, uint32_t) {
             eval_panel_range_batched(ops, packed_w, act, out, cols, rows, gb, ge);
         }, true, 2, 48);
@@ -2046,7 +2112,8 @@ void dispatch_rowpanel8_multi(const RowPanel8Ops& ops, ComputePool& pool,
         dispatch_rowpanel8_matmul(ops, pool, targets[0].packed_w, act, targets[0].out, cols, targets[0].rows);
         return;
     }
-    if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
+    if (ops.pq2pl) ensure_pq2_rl(ops, pool, act);
+    else if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
     uint64_t prefix[16]{};
     uint64_t total_groups = 0;
     for (size_t i = 0; i < n_targets && i < 16; ++i) {
@@ -2062,7 +2129,7 @@ void dispatch_rowpanel8_multi(const RowPanel8Ops& ops, ComputePool& pool,
             const uint64_t cb = (std::max)(gb, lo);
             const uint64_t ce = (std::min)(ge, hi);
             if (cb < ce) {
-                if (act.n_tokens == 1 && (ops.gemv_panel8_multi || ops.gemv_panel8)) {
+                if (act.n_tokens == 1 && !ops.pq2pl && (ops.gemv_panel8_multi || ops.gemv_panel8)) {
                     eval_panel_range_m1(ops, targets[i].packed_w, act, targets[i].out, cols, targets[i].rows, cb - lo, ce - lo);
                 } else {
                     eval_panel_range_batched(ops, targets[i].packed_w, act, targets[i].out, cols, targets[i].rows, cb - lo, ce - lo);
@@ -2071,7 +2138,7 @@ void dispatch_rowpanel8_multi(const RowPanel8Ops& ops, ComputePool& pool,
         }
     };
 
-    if (act.n_tokens >= 16) {
+    if (act.n_tokens >= 16 || (ops.pq2pl && act.n_tokens > 1)) {
         pool.parallel_for_dynamic(total_groups, 8, dispatch, true, 2, 48);
     } else if (act.n_tokens == 1 && total_groups >= 64) {
         pool.parallel_for_dynamic(total_groups, 16, dispatch, true, 4, 32);
@@ -2091,10 +2158,11 @@ void dispatch_ffn_swiglu(const RowPanel8Ops& ops, ComputePool& pool,
     const size_t total_groups = full_panels + (tail_rows > 0 ? 1 : 0);
     const size_t M = act.n_tokens;
     if (M == 0 || total_groups == 0) return;
-    if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
+    if (ops.pq2pl) ensure_pq2_rl(ops, pool, act);
+    else if (ops.elem_per_kb == 128) ensure_pq2_perm(pool, act);
     const int8_t* fast_qs = (ops.elem_per_kb == 128) ? act.qs_pq2.data() : act.qs.data();
 
-    if (M == 1) {
+    if (M == 1 && !ops.pq2pl) {
         const __m256 v_zero = _mm256_setzero_ps();
         const __m256 v_one  = _mm256_set1_ps(1.0f);
         auto work = [&](uint64_t gb, uint64_t ge, uint32_t) {
@@ -2148,9 +2216,11 @@ void dispatch_ffn_swiglu(const RowPanel8Ops& ops, ComputePool& pool,
 
     const bool use_u8_ktile = (ops.unpack_pq2_kblk != nullptr && ops.gemm_u8_tile4x3 != nullptr && M >= 6);
     static constexpr size_t kMaxTBlk = kPq2U8TBlk;
-    const size_t t_blk = use_u8_ktile
-        ? (std::min)(kMaxTBlk, M)
-        : (std::min)(size_t(63), (std::max)(size_t(3), ((640 * 1024) / cols / 3) * 3));
+    const size_t t_blk = (ops.pq2pl && ops.rl_nt_max > 0)
+        ? (std::min)(M, (kMaxTBlk / ops.rl_nt_max) * ops.rl_nt_max)
+        : (use_u8_ktile
+            ? (std::min)(kMaxTBlk, M)
+            : (std::min)(size_t(63), (std::max)(size_t(3), ((640 * 1024) / cols / 3) * 3)));
     const size_t qs_stride = cols;
     const size_t dx_stride = x_n_kb * sizeof(float);
     const __m256 v_zero = _mm256_setzero_ps();
@@ -2168,9 +2238,9 @@ void dispatch_ffn_swiglu(const RowPanel8Ops& ops, ComputePool& pool,
                 const size_t tn = te - tb;
                 const size_t n_tri = tn / 3;
                 const size_t t_rem_start = n_tri * 3;
-                if (g < full_panels && ops.pq2_rowlane && M >= kPq2RowlaneMinM) {
-                    pq2_rowlane_panel(ops.pq2_rowlane, wgp, w_n_kb, act, tb, te, g_tile, 8);
-                    pq2_rowlane_panel(ops.pq2_rowlane, wup, w_n_kb, act, tb, te, u_tile, 8);
+                if (g < full_panels && ops.pq2pl) {
+                    pq2_rowlane_panel(ops, wgp, w_n_kb, act, tb, te, g_tile, 8);
+                    pq2_rowlane_panel(ops, wup, w_n_kb, act, tb, te, u_tile, 8);
                     for (size_t i = 0; i < tn; ++i) {
                         __m256 vg = _mm256_load_ps(g_tile + i * 8);
                         __m256 vu = _mm256_load_ps(u_tile + i * 8);
@@ -2251,7 +2321,7 @@ void dispatch_ffn_swiglu(const RowPanel8Ops& ops, ComputePool& pool,
             }
         }
     };
-    if (M >= 16) {
+    if (M >= 16 || ops.pq2pl) {
         pool.parallel_for_dynamic(total_groups, 4, ffn_dispatch, true, 2, 48);
     } else {
         pool.parallel_for_range(total_groups, 1, ffn_dispatch);
@@ -2493,6 +2563,7 @@ void attn_decode_gqa2_fast(ComputePool& pool, const float* q,
     const bool direct_q8 = (q8_out != nullptr && (head_dim % 32) == 0);
     if (direct_q8) {
         q8_out->pq2_valid = false;
+        q8_out->rl_valid = false;
     }
 
     pool.parallel_for_range(n_kv_heads, 1, [&](uint64_t kb_h, uint64_t ke_h, uint32_t) {
@@ -2783,6 +2854,7 @@ void attn_decode_chunked_avx2(ComputePool& pool, const float* q,
     }
     if (q8_out) {
         q8_out->pq2_valid = false;
+        q8_out->rl_valid = false;
     }
 
     pool.parallel_for_range(n_kv_heads, 1, [&](uint64_t kb_h, uint64_t ke_h, uint32_t) {

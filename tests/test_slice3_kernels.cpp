@@ -433,9 +433,10 @@ int main() {
     if (!test_packing_roundtrip_and_real_gguf()) return 1;
     if (!run_matmul_parity_suite<true>("PQ2_0", IsaTier::AVX_VNNI)) return 1;
     if (!run_matmul_parity_suite<true>("PQ2_0", IsaTier::AVX2_FMA_F16C)) return 1;
+    if (!run_matmul_parity_suite<true>("PQ2_0", IsaTier::Scalar)) return 1;
     if (!run_matmul_parity_suite<false>("Q4_0", IsaTier::AVX_VNNI)) return 1;
     if (!run_matmul_parity_suite<false>("Q4_0", IsaTier::AVX2_FMA_F16C)) return 1;
     if (!test_hadamard_and_gdn_perm()) return 1;
-    std::printf("ALL SLICE 3A KERNEL TESTS PASSED (6/6).\n");
+    std::printf("ALL SLICE 3A KERNEL TESTS PASSED (7/7).\n");
     return 0;
 }

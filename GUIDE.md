@@ -79,6 +79,8 @@ Currently **Slice 2 supports `Qwen3` (`general.architecture = qwen3`) in `Q8_0`*
 .\build\ramyainfer.exe unpack models\Qwen3-0.6B-Q8_0.packed restored.gguf
 ```
 
+> **Format note (2026-12-01):** PQ2_0 (Ternary Bonsai) panels now use the bit-plane layout `P_ROWPANEL8_PQ2PL`. A Bonsai `.packed` created before that is rejected at load; delete it and run `pack` again (≈1 minute for the 27B).
+
 > **Note:** If you pass a `.gguf` straight to `run` or `bench`, `ramyainfer` will automatically generate the sibling `.packed` file once and reuse it on every subsequent launch.
 
 ---

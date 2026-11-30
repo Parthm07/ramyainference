@@ -104,3 +104,13 @@
 
 - pp64 profile/run: FFN `5051 → 2174 ms`, GDN `2024 → 869 ms`, attn `514 → 265 ms`.
 - All suites green (`test_slice1/2_kernels/2/3_kernels/3 --real`); real-model spec ON == OFF. MTP spec still a net loss (`tg 5.20 → 4.00`, 6/6 acc) — next.
+
+### 2026-12-01 — Bit-plane PQ2_0 panels + JIT row-lane kernel for every M; MTP speculation now a win
+
+- **Format:** new pack type `P_ROWPANEL8_PQ2PL` (4) for PQ2_0 full 8-row panels: per 128-col K-block `[fp16 d[8]] + 8×32 B` where `(V[m] >> 2j) & 3` is directly the row-lane u8 tile (byte `row*4+p`). Same size, still bijective (27B repack re-verified `sha256(unpack(pack(x))) == source`). Older PQ2 sidecars are rejected with a "re-run pack" message.
+- **Kernel:** Xbyak `GenPq2RlTile(vnni, NT)`, NT = 1..6 (AVX2 1..5): registers pinned, NA independent int chains per token (4 at NT=1), token-interleaved cached activations (`qs_rl/dx_rl/xs_rl`). The same per-lane float sequence for M = 1 and M > 1 → decode and verify bit-identical by construction. Replaces the MSVC-intrinsics version (rolled loops, accumulators spilled to stack).
+- **Kernel parity:** `test_slice3_kernels` 7/7, `memcmp==0` vs reference for M = 1..7, 17, 64 on AVX-VNNI, AVX2 and scalar.
+- **Micro-benchmark (5120×17408 PQ2_0, 4 threads):** M=1 `38.6 GB/s`; M=16 `742 GMAC/s` (was 417).
+- **Bonsai 27B forward cost vs tokens:** 1 → `157 ms`, 2 → `162 ms` (was 328), 4 → `187 ms` (was 489), 6 → `285 ms` (was 614), `pp64 = 23.44 t/s` (was 19.32; PrismML 10.45 → **2.24×**).
+- **End-to-end 96-token code prompt (identical output ON vs OFF):** spec OFF `5.96 t/s`, **MTP spec ON `8.45 t/s`** (66/101 accepted, 1.42×) — vs PrismML llama.cpp `tg32 = 3.82 t/s` → **2.2×**. Verify per call `749 → 337 ms`.
+- All suites green (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3 --real`).

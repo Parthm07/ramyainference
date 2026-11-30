@@ -567,6 +567,11 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             if (required) return fail(std::string("Missing tensor in .packed: ") + name);
             return Qwen35TensorRef{};
         }
+        if (static_cast<GGMLType>(wt->src_type) == GGMLType::PQ2_0 && wt->pack_type == P_ROWPANEL8) {
+            return fail(std::string("Stale .packed: PQ2_0 tensor '") + name +
+                        "' uses the pre-bit-plane RowPanel8 layout; delete the .packed and re-run "
+                        "`ramyainfer pack <model.gguf>`");
+        }
         Qwen35TensorRef r;
         r.type = static_cast<GGMLType>(wt->src_type);
         r.pack_type = wt->pack_type;
@@ -1375,6 +1380,13 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
         return fail("Verify batch exceeds max_context");
     }
 
+    LARGE_INTEGER vfq{};
+    QueryPerformanceFrequency(&vfq);
+    const uint64_t vqpf = static_cast<uint64_t>(vfq.QuadPart);
+    const double tv0 = qpc_now_ms(vqpf);
+    ++timing_.verify_calls;
+    timing_.verify_rows += n_tokens;
+
     // Lazily allocate DeltaNet deferred-commit S_work arena (zero overhead when non-speculative)
     if (!state_work_arena_.base) {
         const size_t s_bytes = static_cast<size_t>(align_up_u64(
@@ -1434,9 +1446,11 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
 
     // Batched LM head across all n_tokens rows once (n_tokens <= 6 fits 4x3 GEMM tile!)
     std::vector<float> logits_all(n_tokens * cfg_.vocab_size);
+    const double tlm0 = qpc_now_ms(vqpf);
     prepare_act_maybe_hadamard(pool_, h_all.data(), q8_act_, n_tokens, E, output_w_.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     matmul_qweight(jit_, pool_, output_w_, q8_act_, logits_all.data());
+    timing_.verify_lm_ms += qpc_now_ms(vqpf) - tlm0;
 
     out_tokens.clear();
     out_accepted = 0;
@@ -1452,6 +1466,8 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     // Deferred-commit DeltaNet state finalize:
     // - If ALL tokens matched (out_accepted == n_tokens): O(0)-copy pointer swap!
     // - Otherwise: S_curr STILL holds clean pre-verify state -> replay ONLY 0..out_accepted-1 (<2ms)!
+    const double trp0 = qpc_now_ms(vqpf);
+    timing_.verify_ms += trp0 - tv0;
     if (out_accepted == n_tokens) {
         std::swap(recr_s_curr_, recr_s_work_);
     } else {
@@ -1502,6 +1518,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
         }
         std::swap(recr_s_curr_, recr_s_work_);
     }
+    timing_.verify_replay_ms += qpc_now_ms(vqpf) - trp0;
 
     std::memcpy(last_h_.data(), h_all.data() + (out_accepted - 1) * E, E * sizeof(float));
     std::memcpy(logits_buf_.data(), logits_all.data() + (out_accepted - 1) * cfg_.vocab_size, cfg_.vocab_size * sizeof(float));

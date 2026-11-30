@@ -30,6 +30,7 @@ enum WpkPackType : uint16_t {
     P_ROWPANEL8     = 1,
     P_EXPERT_BUNDLE = 2,
     P_BF16_EXP4     = 3,
+    P_ROWPANEL8_PQ2PL = 4, // PQ2_0 RowPanel8 with bit-plane row-lane full panels (see packed_format.cpp)
 };
 
 enum WpkTensorFlags : uint32_t {
@@ -104,7 +105,11 @@ static_assert(sizeof(WpkTensor) == 128, "WpkTensor must be exactly 128 bytes");
 
 // Bijective 8-row panel pack / unpack (exact byte-preserving: packed size == src_bytes)
 void pack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t rows, GGMLType type);
-void unpack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t rows, GGMLType type);
+// legacy_pq2: decode PQ2_0 full panels from the pre-bit-plane P_ROWPANEL8 layout.
+void unpack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t rows, GGMLType type,
+                      bool legacy_pq2 = false);
+// Pack type recorded for a RowPanel8-packed tensor of this GGML type.
+uint16_t rowpanel8_pack_type(GGMLType type);
 
 struct PackedFile {
     std::wstring path;
