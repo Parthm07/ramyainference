@@ -201,3 +201,31 @@
 - Mapped-MoE soft working-set floor (sized to the RAM budget) cut soft page faults 21,000 → 14,782 per token and steadied timings; throughput unchanged (SSD-bound).
 - **Next for Slice 5:** routing-frequency-aware expert residency (pinned hot-expert cache + IoRing reads of misses) — the lever that matters when experts exceed RAM.
 - Tried and reverted (no measurable gain): pinning MoE per-layer dense weights in a hot arena (attention 36 → 32 ms/token, within noise, +1.7 s load) and P-core-only dispatch for K-quant matrices under 256 panels (Qwen3-8B decode unchanged, attention 28.6 ms/token is real matmul time on the small q/k/v/o matrices).
+
+---
+
+### 2026-12-01 — Slice 5 Complete: Dual-Class `MoEExpertCache`, `Inkling-2-Mini` & `Qwen3.6-35B-A3B`
+
+- **`MoEExpertCache` (`src/core/moe_cache.{hpp,cpp}`):** Frequency-protected 2-class SLRU expert cache backed by unbuffered `IoRing` DMA slabs + asynchronous next-layer look-ahead prefetch (`--moe-cache-mb`, `--moe-cache-slots`, `--no-moe-spec`), eliminating ~31% Q5_K slot padding on heterogeneous MoEs and giving `3×` access protection to looped layers (`blk.6..17`). Memory governor backoff refined to `7/8` (`1,434–1,569` cached slots, `96.9%–97.1%` hit rate on `Inkling-2-Mini`; `3,371–3,620` cached slots, `93.3%–94.9%` hit rate, `63.8%–66.7%` spec hit rate on `Qwen3.6-35B-A3B`).
+- **`Inkling-2-Mini-UD-Q4_K_M` (`inkling2_loop`, commit `9e09613`):**
+  - NVFP4 + Q5_K/Q8_0 MoE, ISWA, ShortConv (`[L][C]` pre-transposed AVX2), dynamic router/looped layers (`blk.6..17 × 3`), parallel 2-chain `eval_fp_panel_range`, stack/member scratch (`max_diff = 0.00e+00` in `test_inkling2.exe`).
+  - Quality parity vs `llama-completion.exe`: `24/24` tokens byte-identical on `"The capital of France is"`; exact fibonacci sequence (`21 34 55 89 144 233 377 610`).
+  - Benchmarks vs `llama-bench`: `pp64: 16.94 ± 0.77 t/s` (`16.93` on `-r 1`) vs `10.84 ± 0.02 t/s` (**+56%–75%**); `tg32: 6.01 ± 0.58 t/s (6.4 peak)` vs `6.29`; `tg128: 5.77 t/s` vs `6.26`.
+- **`Qwen3.6-35B-A3B-UD-Q4_K_M` (`qwen35moe`):**
+  - 40 layers (`E=2048, H=16, Hkv=2, D=256, Hk=16, Hv=32, NE=256, K=8, F=512`), mixed `{F32, Q8_0, Q4_K, Q5_K, Q6_K}`, sidecar packed (`22,625,521,664` B). `AVX-VNNI == AVX2` bit-exact fluent output (`llama-completion` looped on France prompt while `ramyainfer` produced `" Paris, a city renowned for its iconic landmarks..."`).
+  - Back-to-back vs `llama-bench b12669` (`-dev none -t 4`):
+    - `pp64 (-r 2)`: **`70.95 ± 7.33 t/s`** (`902 ms`, `100%` cache hit) vs `1.94 ± 0.43 t/s` (**36.6× faster**); `pp64 (-r 1)`: **`46.18`** vs `9.62 t/s` (**4.8×**).
+    - `tg32 (-r 2)`: **`6.52 ± 1.62 t/s`** (`runs: 5.4, 7.7`, `3620` slots, `94.9%` hit) vs `4.28 ± 3.38 t/s` (**1.52×–1.80×**).
+    - `tg128 (-r 1)`: **`7.60 t/s`** (`131.5 ms/tok`, `3371` slots, `93.3%` hit, `66.7%` spec) vs `3.70 t/s` (**2.05× faster**).
+
+---
+
+### 2026-12-01 — Slice 4 Complete: Zero-SDK Vulkan GPU Compute (`src/gpu_vk/`)
+
+- **Zero-SDK Runtime (`vk_defs.hpp`, `spirv_emit.hpp`, `vk_backend.{hpp,cpp}`):** Dynamically loads `vulkan-1.dll` (`LoadLibraryW`, zero Vulkan SDK build dependency), compiles in-memory SPIR-V 1.0 compute pipelines (`build_spv_matmul_f32` and `build_spv_matmul_q8_0_panel8` matching SoA XOR-0x80 `P_ROWPANEL8`), supports persistent device/UMA buffers, bounded weight caching, and automatic `>64 MiB` `N`-panel chunk splitting.
+- **CLI & Model Integration (`--gpu auto|vk|off`):** Wired into `ramyainfer` (`probe`, `run`, `bench`) and dense `Q8_0` prefill dispatch across `Qwen3Model`, `Qwen35Model`, and `Inkling2Model`. `--gpu off` skips `vulkan-1.dll` completely; `--gpu auto` calibrates lazily at `pp >= 32` (`vk` vs CPU AVX-VNNI/AVX2) so discrete GPUs offload automatically while fast UMA CPUs keep native CPU speed (`Intel(R) UHD Graphics: uma=1, vk=16.78ms cpu=1.19ms -> cpu faster`, preserving `pp128 = 524.92 t/s`).
+- **`test_slice4.exe` PASS on `Intel(R) UHD Graphics` (`vendor=0x8086, dev=0xa7a8, api=1.4.323, uma=1, vram=8022 MiB`):**
+  - `matmul_f32`: `max_err = 4.77e-07..5.72e-05`; `matmul_q8_0_panel8` (incl. odd tail rows & cached weight reuse): `max_err = 5.96e-07..9.54e-06`; chunked `68.0 MiB` (`2 × 4099 × 16384`): `max_err = 2.86e-05`.
+  - Microbench `M=64, N=2048, K=2048`: Vulkan `21.69 ms (24.8 GFLOP/s)` vs CPU AVX-VNNI `1.76 ms (304.2 GFLOP/s)`.
+  - End-to-end `--gpu vk` vs `--gpu off` **20/20 token-identical** on `Qwen3-0.6B-Q8_0` and `Qwen3.5-0.8B-Q8_0`.
+- **Full Regression Suite Verification (all 7 executables exited `0`):** `test_slice1` (`6/6`), `test_slice2_kernels` (`5/5`), `test_slice2` (`4/4`), `test_slice3_kernels` (`10/10`), `test_slice3 --real` (incl. `1e`, `1f`, `Qwen3.5-0.8B-Q8_0`, Bonsai `PQ2_0` & `PTQ1_0`), `test_inkling2`, and `test_slice4`.

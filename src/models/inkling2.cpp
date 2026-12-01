@@ -148,6 +148,8 @@ Inkling2Model::~Inkling2Model() {
 }
 
 void Inkling2Model::shutdown() {
+    gpu_.reset();
+    gpu_init_attempted_ = false;
     moe_cache_.shutdown(gov_, io_, moe_cache_arena_);
     if (io_fd_ >= 0) { io_.close_file(io_fd_); io_fd_ = -1; }
     if (map_base_) { UnmapViewOfFile(map_base_); map_base_ = nullptr; }
@@ -600,6 +602,16 @@ Result<void> Inkling2Model::load(const std::wstring& model_path, const Inkling2R
 
     logits_buf_.resize(cfg_.vocab_unpadded);
     last_h_.resize(cfg_.n_embd);
+    if (cfg.gpu_mode == vk::GpuMode::Vk) {
+        gpu_init_attempted_ = true;
+        (void)vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
+    } else if (cfg.gpu_mode == vk::GpuMode::Off) {
+        gpu_init_attempted_ = true;
+        load_stats_.gpu_info = "off";
+    } else {
+        gpu_init_attempted_ = false;
+        load_stats_.gpu_info = "auto (deferred until pp>=32)";
+    }
     loaded_ = true;
     reset_kv();
     load_stats_.load_ms = qpc_now_ms(qpf_) - t_load0;
@@ -758,7 +770,8 @@ void Inkling2Model::matmul_quant_weight(const InkTensorRef& w, const Q8ActBatch&
     const size_t cols = static_cast<size_t>(w.cols);
     const size_t rows = static_cast<size_t>(w.rows);
     if (w.type == GGMLType::Q8_0) {
-        matmul_q8_0_packed(jit_, pool_, w.ptr, act, out, cols, rows);
+        vk::matmul_q8_0_dispatch((w.pack_type == P_ROWPANEL8) ? gpu_.get() : nullptr,
+                                 jit_, pool_, w.ptr, act, out, cols, rows, true);
     } else if (w.type == GGMLType::NVFP4) {
         matmul_nvfp4_packed(pool_, jit_, w.ptr, act, out, cols, rows);
     } else if (is_kquant(w.type)) {
@@ -1335,14 +1348,19 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
             {L.attn_rel.ptr,  r_buf_.data(),         H * n_rel},
             {L.attn_gate.ptr, attn_gate_buf_.data(), H * D},
         };
-        matmul_q8_0_multi_packed(jit_, pool_, targets, 5, q8_act_, E);
+        const bool all_p8 = L.attn_q.pack_type == P_ROWPANEL8 && L.attn_k.pack_type == P_ROWPANEL8 &&
+                            L.attn_v.pack_type == P_ROWPANEL8 && L.attn_rel.pack_type == P_ROWPANEL8 &&
+                            L.attn_gate.pack_type == P_ROWPANEL8;
+        vk::matmul_q8_0_multi_dispatch(all_p8 ? gpu_.get() : nullptr, jit_, pool_, targets, 5, q8_act_, E);
     } else {
         const Q8MatmulTarget q_targets[3] = {
             {L.attn_q.ptr,    q_buf_.data(),         H * D},
             {L.attn_rel.ptr,  r_buf_.data(),         H * n_rel},
             {L.attn_gate.ptr, attn_gate_buf_.data(), H * D},
         };
-        matmul_q8_0_multi_packed(jit_, pool_, q_targets, 3, q8_act_, E);
+        const bool all_p8 = L.attn_q.pack_type == P_ROWPANEL8 && L.attn_rel.pack_type == P_ROWPANEL8 &&
+                            L.attn_gate.pack_type == P_ROWPANEL8;
+        vk::matmul_q8_0_multi_dispatch(all_p8 ? gpu_.get() : nullptr, jit_, pool_, q_targets, 3, q8_act_, E);
         prepare_q8_activations(in1, M, E, q8_act_, q8_pool);
         matmul_quant_weight(L.attn_k, q8_act_, k_buf_.data());
         prepare_q8_activations(in2, M, E, q8_act_, q8_pool);
@@ -1540,6 +1558,10 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
 Result<void> Inkling2Model::eval_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0, bool compute_logits) {
     if (!loaded_) return fail("Model not loaded");
     if (n_tokens == 0) return {};
+    if (!gpu_init_attempted_ && n_tokens >= 32) {
+        gpu_init_attempted_ = true;
+        (void)vk::init_gpu_backend(gpu_, run_cfg_.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
+    }
 
     const bool prof = run_cfg_.enable_timing;
     const size_t E = cfg_.n_embd;

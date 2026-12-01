@@ -5,6 +5,7 @@
 #include "core/sampling.hpp"
 #include "core/thread_pool.hpp"
 #include "core/types.hpp"
+#include "gpu_vk/vk_backend.hpp"
 #include "jit_x86/cpu_probe.hpp"
 #include "jit_x86/jit_arena.hpp"
 #include "jit_x86/jit_kernels.hpp"
@@ -14,6 +15,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -83,6 +85,7 @@ struct Qwen35RunConfig {
     uint32_t      moe_cache_slots = 0; // 0 = Auto from moe_cache_mb; >0 forces exact slot count (testing)
     bool          moe_spec_prefetch = true; // P2 speculative look-ahead expert prefetch before next layer attn
     bool          profile = false;
+    vk::GpuMode   gpu_mode = vk::GpuMode::Auto;
 };
 
 struct Qwen35TensorRef {
@@ -179,6 +182,7 @@ struct Qwen35LoadStats {
     uint32_t moe_cache_slots = 0;
     uint64_t moe_cache_bytes = 0;
     std::string active_mem_mode;
+    std::string gpu_info = "off";
 };
 
 struct Qwen35Timing {
@@ -389,6 +393,8 @@ private:
     bool in_generate_ = false;
     bool state_tokens_valid_ = false;
     std::vector<int32_t> state_tokens_; // tokens whose effects are in the KV cache / DeltaNet state       // set by request_stop() (e.g. from on_token) to end generate() early
+    std::unique_ptr<vk::GpuVkBackend> gpu_;
+    bool gpu_init_attempted_ = false;
     uint32_t pick_token(const float* logits, uint64_t pos);
 
     Result<void> lookup_embeddings(const int32_t* tokens, size_t n_tokens, float* out_embd);

@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "core/packed_format.hpp"
 #include "core/thread_pool.hpp"
+#include "gpu_vk/vk_backend.hpp"
 #include "jit_x86/cpu_probe.hpp"
 #include "jit_x86/jit_arena.hpp"
 #include "jit_x86/jit_kernels.hpp"
@@ -13,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,7 @@ struct Qwen3RunConfig {
     bool         pin_pcores = true;
     bool         enable_timing = false;
     IsaTier      max_isa = IsaTier::AVX10_2;
+    vk::GpuMode  gpu_mode = vk::GpuMode::Auto;
 };
 
 struct Qwen3LoadStats {
@@ -59,6 +62,7 @@ struct Qwen3LoadStats {
     uint64_t arena_bytes = 0;
     bool     used_packed = false;
     bool     used_ioring = false;
+    std::string gpu_info = "off";
 };
 
 struct Qwen3Timing {
@@ -142,6 +146,8 @@ private:
     JitCodeArena   jit_arena_{};
     JitKernels     jit_{};
     Tokenizer      tokenizer_{};
+    std::unique_ptr<vk::GpuVkBackend> gpu_;
+    bool           gpu_init_attempted_ = false;
 
     Arena          weights_arena_{};
     Arena          kv_arena_{};

@@ -78,6 +78,8 @@ Qwen3Model::~Qwen3Model() {
 }
 
 void Qwen3Model::shutdown() {
+    gpu_.reset();
+    gpu_init_attempted_ = false;
     if (!loaded_) return;
     pool_.shutdown();
     gov_.free_arena(kv_arena_);
@@ -321,6 +323,16 @@ Result<void> Qwen3Model::load(const std::wstring& model_path, const Qwen3RunConf
 
     logits_buf_.resize(cfg_.vocab_size);
     ensure_scratch(64);
+    if (cfg.gpu_mode == vk::GpuMode::Vk) {
+        gpu_init_attempted_ = true;
+        (void)vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
+    } else if (cfg.gpu_mode == vk::GpuMode::Off) {
+        gpu_init_attempted_ = true;
+        load_stats_.gpu_info = "off";
+    } else {
+        gpu_init_attempted_ = false;
+        load_stats_.gpu_info = "auto (deferred until pp>=32)";
+    }
     loaded_ = true;
     load_stats_.load_ms = qpc_now_ms(qpf) - t_load0;
     return {};
@@ -544,6 +556,10 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
     }
 
     ensure_scratch(n_tokens);
+    if (!gpu_init_attempted_ && n_tokens >= 32) {
+        gpu_init_attempted_ = true;
+        (void)vk::init_gpu_backend(gpu_, run_cfg_.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
+    }
 
     const bool do_time = run_cfg_.enable_timing;
     uint64_t qpf = 1;
@@ -615,7 +631,7 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
                 {lw.attn_k, k_buf_.data(), kv_dim},
                 {lw.attn_v, v_buf_.data(), kv_dim},
             };
-            matmul_q8_0_multi_packed(jit_, pool_, qkv_targets, 3, act_h_, h);
+            vk::matmul_q8_0_multi_dispatch(gpu_.get(), jit_, pool_, qkv_targets, 3, act_h_, h);
             (void)xq; (void)xd; (void)xs;
         } else if (n_tokens == 1 && jit_.gemv_panel8) {
             const int8_t*  xq = act_h_.qs.data();
@@ -640,7 +656,7 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
                 {lw.attn_k, k_buf_.data(), kv_dim},
                 {lw.attn_v, v_buf_.data(), kv_dim},
             };
-            matmul_q8_0_multi_packed(jit_, pool_, qkv_targets, 3, act_h_, h);
+            vk::matmul_q8_0_multi_dispatch(gpu_.get(), jit_, pool_, qkv_targets, 3, act_h_, h);
         }
         if (do_time) timing_.qkv_ms += stamp() - t0;
 
@@ -725,7 +741,7 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
         if (!fused_attn_q8) {
             prepare_q8_activations(attn_out_buf_.data(), n_tokens, q_dim, act_q_, &pool_);
         }
-        matmul_q8_0_packed(jit_, pool_, lw.attn_output, act_q_, proj_buf_.data(), q_dim, h);
+        vk::matmul_q8_0_dispatch(gpu_.get(), jit_, pool_, lw.attn_output, act_q_, proj_buf_.data(), q_dim, h);
         add_rmsnorm_quantize_q8_f32_avx2(pool_, hidden_buf_.data(), proj_buf_.data(), lw.ffn_norm, act_h_,
                                          n_tokens, h, cfg_.rms_eps);
         if (do_time) timing_.o_proj_ms += stamp() - t0;
@@ -735,11 +751,11 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
         if (n_tokens == 1 && (ff % 32) == 0 && jit_.gemv_panel8) {
             ffn_swiglu_q8_0_packed_to_q8(jit_, pool_, lw.ffn_gate, lw.ffn_up, act_h_, act_ff_, h, ff);
         } else {
-            ffn_swiglu_q8_0_packed(jit_, pool_, lw.ffn_gate, lw.ffn_up, act_h_, ffn_mid_buf_.data(),
-                                   h, ff, ffn_scratch_buf_.data());
+            vk::ffn_swiglu_q8_0_dispatch(gpu_.get(), jit_, pool_, lw.ffn_gate, lw.ffn_up, act_h_, ffn_mid_buf_.data(),
+                                         h, ff, ffn_scratch_buf_.data());
             prepare_q8_activations(ffn_mid_buf_.data(), n_tokens, ff, act_ff_, &pool_);
         }
-        matmul_q8_0_packed(jit_, pool_, lw.ffn_down, act_ff_, proj_buf_.data(), ff, h);
+        vk::matmul_q8_0_dispatch(gpu_.get(), jit_, pool_, lw.ffn_down, act_ff_, proj_buf_.data(), ff, h);
         if (l + 1 < cfg_.n_layer) {
             add_rmsnorm_quantize_q8_f32_avx2(pool_, hidden_buf_.data(), proj_buf_.data(), layers_[l + 1].attn_norm,
                                              act_h_, n_tokens, h, cfg_.rms_eps);
@@ -757,13 +773,13 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
         t0 = stamp();
         if (all_token_logits && n_tokens > 1) {
             verify_logits_buf_.resize(n_tokens * cfg_.vocab_size);
-            matmul_q8_0_packed(jit_, pool_, lm_head_ptr_, act_h_, verify_logits_buf_.data(), h, cfg_.vocab_size);
+            vk::matmul_q8_0_dispatch(gpu_.get(), jit_, pool_, lm_head_ptr_, act_h_, verify_logits_buf_.data(), h, cfg_.vocab_size);
         } else {
             if (n_tokens > 1) {
                 const float* last_h = hidden_buf_.data() + (n_tokens - 1) * h;
                 rmsnorm_quantize_q8_f32_avx2(pool_, last_h, output_norm_, act_h_, 1, h, cfg_.rms_eps);
             }
-            matmul_q8_0_packed(jit_, pool_, lm_head_ptr_, act_h_, logits_buf_.data(), h, cfg_.vocab_size);
+            vk::matmul_q8_0_dispatch(gpu_.get(), jit_, pool_, lm_head_ptr_, act_h_, logits_buf_.data(), h, cfg_.vocab_size);
         }
         if (do_time) timing_.lm_head_ms += stamp() - t0;
     }

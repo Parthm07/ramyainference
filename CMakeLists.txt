@@ -47,6 +47,7 @@ add_library(winfer_core STATIC
     src/models/qwen35.cpp
     src/models/inkling2.cpp
     src/speculative/suffix_decoder.cpp
+    src/gpu_vk/vk_backend.cpp
 )
 target_compile_definitions(winfer_core PUBLIC XXH_STATIC_LINKING_ONLY)
 target_include_directories(winfer_core PUBLIC src)
@@ -84,3 +85,6 @@ target_link_libraries(test_slice3 PRIVATE winfer_core)
 
 add_executable(test_inkling2 tests/test_inkling2.cpp)
 target_link_libraries(test_inkling2 PRIVATE winfer_core)
+
+add_executable(test_slice4 tests/test_slice4.cpp)
+target_link_libraries(test_slice4 PRIVATE winfer_core)

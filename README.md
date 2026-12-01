@@ -2,26 +2,31 @@
 
 A Windows-first, C++20 LLM inference engine designed from bare-metal physics to run dense, hybrid Gated DeltaNet, ternary (`PQ2_0` / `PTQ1_0`), and MoE models up to ~40B parameters with **zero silent quality loss** and **maximum hardware bandwidth utilization**.
 
-> Built on custom **Xbyak runtime x86-64 JIT kernels** (AVX-VNNI + non-VNNI AVX2), **Windows 11 `IoRing` async unbuffered I/O**, **zero-idle hybrid P/E scheduling**, **crash-safe SoA `.packed` containers**, and **lossless speculative decoding** (`SuffixDecoding` + `MTP`, also lossless under sampling).
+> Built on custom **Xbyak runtime x86-64 JIT kernels** (AVX-VNNI + non-VNNI AVX2), **Zero-SDK Vulkan SPIR-V GPU compute** (`--gpu auto|vk|off`), **Windows 11 `IoRing` async unbuffered I/O**, **dual-class `MoEExpertCache`**, **zero-idle hybrid P/E scheduling**, **crash-safe SoA `.packed` containers**, and **lossless speculative decoding** (`SuffixDecoding` + `MTP`, also lossless under sampling).
 
 ---
 
-## Slice 3 Status: Qwen3.5 hybrid family, ternary Bonsai 27B, K-quants
+## Slices 3–5 Status: MoE (>RAM), Hybrid Qwen3.5, Ternary Bonsai 27B, Inkling-2-Mini & Vulkan GPU
 
-All numbers are measured back-to-back on the machine below (CPU only, 4 threads for the reference engines); details and history in [progress.md](progress.md).
+All numbers are measured back-to-back on Windows 11 x64 (`i5-13420H` 4P+4E, 16 GiB DDR5-4800, Intel UHD Graphics, NVMe SSD; CPU `-t 4` for reference engines); details and full verification logs in [progress.md](progress.md).
 
-| Model | Format | Test | ramyainfer | Reference engine | Delta |
+| Model | Arch / Format | Test | ramyainfer | Reference engine (`llama.cpp`) | Delta |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Ternary-Bonsai-2.5-27B | PQ2_0 | pp64 | **23.44 t/s** | 10.45 (PrismML llama.cpp) | **2.2×** |
-| Ternary-Bonsai-2.5-27B | PQ2_0 | generation (96 tok, MTP) | **8.45 t/s** | 3.82 tg32 (PrismML) | **2.2×** |
-| Ternary-Bonsai-2.5-27B | PTQ1_0 | pp64 / tg32 | **17.54 / 5.09 t/s** | 2.32 / 1.68 (PrismML) | **7.6× / 3.0×** |
-| Qwen3.5-4B | Q4_K_M | pp512 / tg128 | **84.24 / 14.13 t/s** | 56.18 / 12.04 (llama.cpp b12669) | **+50% / +17%** |
-| Qwen3.5-0.8B | Q4_K_M | pp512 / tg128 | **514.87 / 67.47 t/s** | 350.06 / 57.45 | **+47% / +17%** |
-| Qwen3.5-0.8B | Q8_0 | pp512 / tg128 | **394.09 / 51.70 t/s** | 238.80 / 41.69 | **+65% / +24%** |
+| **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `pp64` | **70.95 t/s** (`46.18` cold `-r 1`) | 1.94 t/s (`9.62` `-r 1`) | **36.6×** (`4.8×`) |
+| **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `tg32` / `tg128` | **6.52** / **7.60 t/s** | 4.28 / 3.70 t/s | **1.52× / 2.05×** |
+| **Inkling-2-Mini** (Looped MoE > RAM) | `inkling2_loop` / NVFP4+Q5_K | `pp64` / `tg32` | **16.94** / **6.01 t/s** | 10.84 / 6.29 t/s | **+56%–75%** / parity |
+| **Qwen3-30B-A3B** (MoE > RAM) | `qwen3moe` / Q4_K_M | `pp64` | **64.56 t/s** | 9.77 t/s | **6.6×** |
+| **Ternary-Bonsai-2.5-27B** | `qwen35` / `PQ2_0` | `pp64` / gen (MTP) | **23.44** / **8.45 t/s** | 10.45 / 3.82 `tg32` (PrismML) | **2.2× / 2.2×** |
+| **Ternary-Bonsai-2.5-27B** | `qwen35` / `PTQ1_0` | `pp64` / `tg32` | **17.54** / **5.09 t/s** | 2.32 / 1.68 (PrismML) | **7.6× / 3.0×** |
+| **Qwen3-8B** | `qwen3` / Q4_K_M | `pp512` / `tg128` | **37.10** (`42.68`) / **8.27 t/s** | 27.53 / 7.54 t/s | **+35% / +10%** |
+| **Qwen3.5-4B** | `qwen35` / Q4_K_M | `pp512` / `tg128` | **84.24** / **14.13 t/s** | 56.18 / 12.04 t/s | **+50% / +17%** |
+| **Qwen3.5-0.8B** | `qwen35` / Q4_K_M | `pp512` / `tg128` | **514.87** / **67.47 t/s** | 350.06 / 57.45 t/s | **+47% / +17%** |
+| **Qwen3.5-0.8B** | `qwen35` / `Q8_0` | `pp512` / `tg128` | **394.09** / **51.70 t/s** | 238.80 / 41.69 t/s | **+65% / +24%** |
 
-**Quality gates:** Bonsai 27B (PQ2_0 and PTQ1_0) greedy output is byte-identical to the PrismML llama.cpp CPU build, and Qwen3.5-0.8B Q8_0 to upstream llama.cpp, with speculation off and on. K-quant kernels are bit-exact against their scalar reference on every ISA, tile size and thread count (K-quants are not bit-identical to llama.cpp by design; see progress.md).
-
-**Formats:** Q8_0, Q4_0, PQ2_0, PTQ1_0 (lossless 2-bit repack), Q4_K, Q5_K, Q6_K. **Architectures:** `qwen3` (dense, Q8_0), `qwen35` (Gated DeltaNet hybrid, MTP, Prism Hadamard, tied/untied heads).
+- **Quality & Correctness Gates (7/7 test binaries passed):** Bonsai 27B (`PQ2_0` and `PTQ1_0`), `Qwen3-8B-Q4_K_M`, `Qwen3.5-0.8B-Q8_0`, `Qwen3-0.6B-Q8_0`, and `Inkling-2-Mini` (`24/24` tok) greedy outputs match reference engines, and Vulkan `--gpu vk` is 20/20 token-identical to CPU `--gpu off`.
+- **Supported Formats:** `Q8_0`, `Q4_0`, `PQ2_0`, `PTQ1_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `F32`/`BF16`.
+- **Supported Architectures:** `qwen3`, `qwen35` (Gated DeltaNet hybrid, MTP, Prism Hadamard, tied/untied heads), `qwen3moe`, `qwen35moe`, `inkling2`, `inkling2_loop`.
+- **OpenAI Server:** `ramyainfer.exe serve` provides `/health`, `/v1/models`, `/v1/completions`, and `/v1/chat/completions` (streaming SSE, `stop`, sampling, prompt-prefix reuse).
 
 ---
 
@@ -56,12 +61,13 @@ All numbers are measured back-to-back on the machine below (CPU only, 4 threads 
 
 ## Key Architecture Components
 
-- **`src/core/`** — GGUF v3 & Safetensors readers, zero-duplication crash-safe `.packed` (`WPK1FOOT`) sidecar/inplace packer with SHA-256 verification and `P_ROWPANEL8` SoA weight layout, and the hybrid P+E `ComputePool` (`WaitOnAddress` zero-idle barriers + asymmetric dynamic chunking with E-core tail cutoff).
-- **`src/jit_x86/`** — CPUID feature probe (`SSE4.2`..`AVX-VNNI`..`AVX-512`..`AVX10.2`), W^X JIT code arena, parameterized `GenGemvPanel8Gen` and `GenGemmTile4x3Gen` runtime assemblers (`AVX-VNNI` and `AVX2+FMA+F16C`), fused residual+RMSNorm+Q8, fused L1 SwiGLU→Q8, and zero-alloc GQA attention.
+- **`src/core/`** — GGUF v3 & Safetensors readers, zero-duplication crash-safe `.packed` (`WPK1FOOT`) sidecar/inplace packer with SHA-256 verification and `P_ROWPANEL8` SoA weight layouts, dual-class `MoEExpertCache` (`IoRing` + speculative prefetch), and the hybrid P+E `ComputePool` (`WaitOnAddress` zero-idle barriers + asymmetric dynamic chunking with E-core tail cutoff).
+- **`src/jit_x86/`** — CPUID feature probe (`SSE4.2`..`AVX-VNNI`..`AVX-512`..`AVX10.2`), W^X JIT code arena, parameterized `GenGemvPanel8Gen`, `GenGemmTile4x3Gen`, `GenPq2RlTile`, `GenKqTile`, and NVFP4 runtime assemblers (`AVX-VNNI` and `AVX2+FMA+F16C`), fused residual+RMSNorm+Q8, fused L1 SwiGLU→Q8, and zero-alloc GQA attention.
+- **`src/gpu_vk/`** — Zero-SDK Vulkan GPU compute backend dynamically loading `vulkan-1.dll`, compiling in-memory SPIR-V 1.0 compute shaders (`F32` + `Q8_0 P_ROWPANEL8`), managing bounded weight caches and >64 MiB chunk splitting (`--gpu auto|vk|off`).
 - **`src/win32_io/`** — Windows 11 `IoRing` async unbuffered P0–P3 priority I/O engine with automatic overlapped Win32 fallback.
 - **`src/memory_gov/`** — Live Win32 + DXGI VRAM/RAM budget governor (`H_ram`, `B_ram`, `STEADY`/`TIGHT`/`SHED`/`EMERGENCY` arenas, optional `MEM_LARGE_PAGES`, offerable cache memory).
-- **`src/speculative/`** — Lossless O(1) bigram `SuffixDecoder` with batched 1..8 token verification.
-- **`src/models/`** — End-to-end `Qwen3` (`qwen3`) engine; **next in Slice 3:** `Ternary-Bonsai-2.5-27B` (`qwen35` hybrid Gated DeltaNet + MRoPE GQA, `PQ2_0`/`Q4_0` sub-byte LUT JIT kernels, Hadamard FWHT `block_size=1024`, `blk.64` MTP head + deferred-commit state replay, and Vulkan GPU compute).
+- **`src/speculative/`** — Lossless O(1) bigram `SuffixDecoder` + MTP NextN speculative drafting with batched verification.
+- **`src/models/`** — Dedicated `Qwen3` (`qwen3`), general `Qwen35` (`qwen35`, `qwen3`, `qwen3moe`, `qwen35moe` incl. `Qwen3.6-35B-A3B` & `Ternary-Bonsai-2.5-27B`), and `Inkling2` (`inkling2`, `inkling2_loop`) inference engines.
 
 ---
 

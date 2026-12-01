@@ -29,10 +29,14 @@ cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC
 If you use **Visual Studio 2022 Community**, replace `BuildTools` in the `vcvars64.bat` path with `Community`.
 
 Built binaries placed in `build/`:
-- `ramyainfer.exe` — Main CLI executable (`probe`, `inspect`, `pack`, `unpack`, `bench-io`, `bench-hw`, `run`, `bench`)
+- `ramyainfer.exe` — Main CLI executable (`probe`, `inspect`, `pack`, `unpack`, `bench-io`, `bench-hw`, `run`, `bench`, `serve`)
 - `test_slice1.exe` — Core systems & crash-safety verification suite (expects `models\Qwen3-0.6B-Q8_0.gguf` for Gates 5–6)
 - `test_slice2_kernels.exe` — Tokenizer, JIT math (`AVX-VNNI` & non-VNNI `AVX2`), attention, and norm verification suite
 - `test_slice2.exe` — End-to-end 28-layer Qwen3 parity, batch invariance, and lossless speculation suite
+- `test_slice3_kernels.exe` — `PQ2_0`/`Q4_0`/K-quant/`NVFP4` bit-exact JIT parity, FWHT Hadamard, & Inkling2 tokenizer suite
+- `test_slice3.exe` — Synthetic + (`--real`) end-to-end Qwen3.5, Bonsai 27B (`PQ2_0`/`PTQ1_0`), MoE & prefix reuse suites
+- `test_inkling2.exe` — End-to-end `inkling2_loop` (SWA/Full/ShortConv/loop×3/NVFP4/Q5_K/Q8_0 MoE) suite
+- `test_slice4.exe` — Zero-SDK Vulkan GPU SPIR-V (`F32` + `Q8_0 P_ROWPANEL8` + chunked + benchmark) suite
 
 ---
 
@@ -58,8 +62,8 @@ You can also benchmark raw unbuffered `IoRing` NVMe read throughput against any 
 
 ## 4. Preparing Models (`.gguf` → `.packed`)
 
-**Supported architectures:** `qwen3` (dense Qwen3), `qwen35` (Qwen3.5 Gated DeltaNet hybrids, incl. Ternary Bonsai with Prism Hadamard and MTP), `qwen3moe` (Qwen3 mixture-of-experts).
-**Supported weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` (so standard `Q4_K_M` / `Q5_K_M` / `Q6_K` / `Q8_0` GGUFs), `PQ2_0`, `PTQ1_0`. Other formats (e.g. `IQ*`, `Q2_K`, `Q3_K`) are not supported yet.
+**Supported architectures:** `qwen3` (dense Qwen3), `qwen35` (Qwen3.5 Gated DeltaNet hybrids, incl. Ternary Bonsai with Prism Hadamard and MTP), `qwen3moe` (Qwen3 MoE), `qwen35moe` (Qwen3.5/3.6 hybrid DeltaNet+MoE, e.g. `Qwen3.6-35B-A3B`), `inkling2`, `inkling2_loop` (`Inkling-2-Mini`).
+**Supported weight formats:** `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `PQ2_0`, `PTQ1_0`, `F32`/`BF16`. Other formats (e.g. `IQ*`, `Q2_K`, `Q3_K`) are not supported yet.
 
 > `.packed` files must be created with the sidecar `pack` (not `--inplace`) for `PTQ1_0`, K-quant and mixture-of-experts models, because their panels are re-laid-out losslessly at a slightly different size. `unpack` always restores the original GGUF byte for byte.
 
@@ -109,8 +113,12 @@ You can also benchmark raw unbuffered `IoRing` NVMe read throughput against any 
 | `--top-k <K>` / `--top-p <P>` / `--min-p <M>` | `40` / `0.95` / `0.05` | Candidate truncation when `--temp > 0` |
 | `--seed <S>` | `0` | Sampling seed. The draw for each position depends only on `(seed, position)`, so `--speculate` output is identical to non-speculative output even when sampling |
 | `--mem-mode <m>` | `auto` | `qwen35`: `ram`, `hybrid` (pin prefix, map the rest) or `stream` (IoRing double-buffered) |
+| `--gpu <mode>` | `auto` | Vulkan compute prefill policy: `auto` (offload dGPUs; benchmark UMA vs CPU), `vk` (force Vulkan), `off` (pure CPU) |
+| `--moe-cache-mb <N>` / `--moe-cache-slots <N>` | `0` (Auto) | Override dual-class `MoEExpertCache` budget (MiB) or exact slot count |
+| `--no-moe-spec` | prefetch on | Disable async `IoRing` next-layer expert prefetch |
+| `--generic` | off | Force generic `Qwen35Model` engine for dense `Q8_0` `qwen3` models |
 | `--no-mtp` / `--mtp-steps <N>` | MTP on, `3` | `qwen35` models with a NextN head: disable MTP drafting or change draft depth |
-| `--profile` | off | Print per-stage latency breakdown (`qkv`, `attn`, `o`, `ffn`, `lmhead`) to `stderr` |
+| `--profile` | off | Print per-stage latency breakdown (`qkv`, `attn`, `o`, `ffn`, `lmhead`, MoE hit stats) to `stderr` |
 
 ### Example: Lossless Speculative Acceleration
 When editing code, transforming JSON/tables, or summarizing provided text, turn on `--speculate`. Output tokens are guaranteed **bit-identical** to running without `--speculate`:
@@ -140,7 +148,10 @@ Measure exact model load, prefill (`pp`), and decode (`tg`) speed:
 | `-t <N>` | `0` | Thread policy (`0` = auto P+E hybrid, `N` = fixed count) |
 | `--ctx <N>` | `4096` | Allocated KV context capacity (auto-raised to `p + n + 64` if smaller) |
 | `--isa <tier>` | `auto` | `auto`, `avx_vnni`, `avx2`, `scalar` |
-| `--profile` | off | Show stage-by-stage timing averages (`embd`, `qkv`, `qkn+rope+kv`, `attn`, `o`, `ffn`, `lmhead`) |
+| `--mem-mode <m>` | `auto` | `ram`, `hybrid`, or `stream` |
+| `--gpu <mode>` | `auto` | `auto`, `vk`, or `off` |
+| `--moe-cache-mb <N>` / `--no-moe-spec` | `0`, prefetch on | Configure MoE cache budget or disable speculative look-ahead prefetch |
+| `--profile` | off | Show stage-by-stage timing averages and MoE hit/spec rates |
 
 ### Comparing Non-VNNI (`AVX2`) vs `AVX-VNNI` on the Same CPU
 ```powershell
@@ -152,12 +163,16 @@ Measure exact model load, prefill (`pp`), and decode (`tg`) speed:
 
 ## 7. Running the Automated Verification Suites
 
-If `models\Qwen3-0.6B-Q8_0.gguf` is placed in `models\`:
+If `models\Qwen3-0.6B-Q8_0.gguf` (plus Bonsai / Qwen3.5 models for `--real`) are placed in `models\`:
 
 ```powershell
 .\build\test_slice1.exe          # Hardware probe, 0% idle CPU, IoRing, MemoryGovernor, .packed SHA-256, 1000 crash trials
 .\build\test_slice2_kernels.exe  # Tokenizer, Q8 quant, AVX-VNNI & AVX2 bit-exact GEMM/GEMV, GQA=2/4 attn, norms
 .\build\test_slice2.exe          # 60-tok parity vs llama.cpp, 0.000e+00 logit invariance, SuffixDecoding, 1024 ctx
+.\build\test_slice3_kernels.exe  # PQ2_0, Q4_0, Q4_K/Q5_K/Q6_K, NVFP4 JIT parity, FWHT-1024, Inkling2 tokenizer
+.\build\test_slice3.exe --real   # Qwen3.5, MoE cache/routing, prefix reuse & Bonsai 27B (PQ2_0/PTQ1_0) parity
+.\build\test_inkling2.exe        # Inkling2 looped SWA/Full + ShortConv + NVFP4/Q5_K/Q8_0 + MoECache parity
+.\build\test_slice4.exe          # Zero-SDK Vulkan SPIR-V (F32 + Q8_0 P_ROWPANEL8 + chunked + GPU vs CPU bench)
 ```
 
 ---

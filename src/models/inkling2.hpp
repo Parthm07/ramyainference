@@ -5,6 +5,7 @@
 #include "core/sampling.hpp"
 #include "core/thread_pool.hpp"
 #include "core/types.hpp"
+#include "gpu_vk/vk_backend.hpp"
 #include "jit_x86/cpu_probe.hpp"
 #include "jit_x86/jit_arena.hpp"
 #include "jit_x86/jit_kernels.hpp"
@@ -14,6 +15,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -69,6 +71,7 @@ struct Inkling2RunConfig {
     uint32_t     moe_cache_slots = 0;
     bool         moe_spec_prefetch = true;
     std::wstring packed_override;
+    vk::GpuMode  gpu_mode = vk::GpuMode::Auto;
 };
 
 struct Inkling2LoadStats {
@@ -83,6 +86,7 @@ struct Inkling2LoadStats {
     bool         used_ioring = false;
     bool         packed_exists = false;
     std::string  active_mem_mode = "INIT";
+    std::string  gpu_info = "off";
 };
 
 struct Inkling2Timing {
@@ -251,6 +255,8 @@ private:
     bool loaded_ = false;
     bool stop_requested_ = false;
     bool in_generate_ = false;
+    std::unique_ptr<vk::GpuVkBackend> gpu_;
+    bool gpu_init_attempted_ = false;
 
     Result<void> lookup_embeddings(const int32_t* tokens, size_t M, float* out);
     void convolve_apply(const float* in, const std::vector<float>& w_static, const float* dyn,

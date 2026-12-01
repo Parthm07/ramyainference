@@ -12,6 +12,7 @@
 #include "models/qwen35.hpp"
 #include "app/server.hpp"
 #include "win32_io/io_engine.hpp"
+#include "gpu_vk/vk_backend.hpp"
 
 #include <windows.h>
 #include <immintrin.h>
@@ -75,6 +76,19 @@ int cmd_probe() {
                     s.dedicated_vram / (1024.0 * 1024 * 1024),
                     s.dxgi_budget / (1024.0 * 1024 * 1024),
                     s.budget_vram / (1024.0 * 1024 * 1024));
+    }
+
+    vk::GpuVkBackend vkb;
+    if (vkb.init()) {
+        const auto& vi = vkb.info();
+        std::printf("Vulkan GPU: %s (vendor=0x%04x, dev=0x%04x, api=%u.%u.%u, discrete=%d, uma=%d, vram=%llu MiB, max_ssbo=%llu MiB)\n",
+                    vi.device_name.c_str(), vi.vendor_id, vi.device_id,
+                    (vi.api_version >> 22) & 0x3FFu, (vi.api_version >> 12) & 0x3FFu, vi.api_version & 0xFFFu,
+                    vi.is_discrete ? 1 : 0, vi.is_uma ? 1 : 0,
+                    static_cast<unsigned long long>(vi.device_local_mb),
+                    static_cast<unsigned long long>(vi.max_storage_mb));
+    } else {
+        std::printf("Vulkan GPU: unavailable\n");
     }
 
     IoEngine io;
@@ -212,6 +226,16 @@ Qwen35MemMode parse_mem_mode_flag(std::string_view s) {
     return Qwen35MemMode::Auto;
 }
 
+vk::GpuMode parse_gpu_flag(std::string_view s) {
+    vk::GpuMode m = vk::GpuMode::Auto;
+    if (!vk::parse_gpu_mode(s, m)) {
+        std::fprintf(stderr, "Unknown --gpu mode '%.*s' (expected auto|vk|off), using auto\n",
+                     static_cast<int>(s.size()), s.data());
+        return vk::GpuMode::Auto;
+    }
+    return m;
+}
+
 std::string detect_model_arch(const std::wstring& path) {
     if (path.ends_with(L".packed")) {
         auto pf = PackedFile::open(path);
@@ -263,6 +287,7 @@ int cmd_run(int argc, char** argv) {
     uint32_t moe_cache_mb = 0;
     uint32_t moe_cache_slots = 0;
     bool moe_spec = true;
+    vk::GpuMode gpu_mode = vk::GpuMode::Auto;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -279,6 +304,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
         else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
+        else if (a == "--gpu" && i + 1 < argc) gpu_mode = parse_gpu_flag(argv[++i]);
         else if (a == "--moe-cache-mb" && i + 1 < argc) moe_cache_mb = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--moe-cache-slots" && i + 1 < argc) moe_cache_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-moe-spec") moe_spec = false;
@@ -288,7 +314,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--speculate") speculate = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--moe-cache-mb N] [--no-moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--no-moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
         return 1;
     }
 
@@ -303,6 +329,7 @@ int cmd_run(int argc, char** argv) {
         rcfg.moe_cache_slots = moe_cache_slots;
         rcfg.moe_spec_prefetch = moe_spec;
         rcfg.enable_timing = profile;
+        rcfg.gpu_mode = gpu_mode;
 
         Inkling2Model model;
         auto lr = model.load(wpath, rcfg);
@@ -320,12 +347,13 @@ int cmd_run(int argc, char** argv) {
         const auto& ls = model.load_stats();
         const auto& gs = *gr;
         std::fprintf(stderr,
-            "[stats] arch=%s mode=%s phys=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, kv=%.1f MiB, slots=%u, ioring=%d) | threads=%u\n"
+            "[stats] arch=%s mode=%s phys=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, kv=%.1f MiB, slots=%u, ioring=%d) | threads=%u | gpu=%s\n"
             "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",
             model.config().arch.c_str(), ls.active_mem_mode.c_str(),
             ls.n_phys_pinned, model.config().n_phys, ls.load_ms, ls.io_ms,
             ls.hot_bytes / (1024.0 * 1024.0), ls.kv_bytes / (1024.0 * 1024.0),
             ls.moe_cache_slots, ls.used_ioring ? 1 : 0, model.pool().num_threads(),
+            ls.gpu_info.c_str(),
             gs.prompt_tokens, gs.prefill_ms, gs.prefill_tps,
             gs.generated_tokens, gs.decode_ms, gs.decode_tps);
         if (profile) {
@@ -350,6 +378,7 @@ int cmd_run(int argc, char** argv) {
         rcfg.moe_cache_slots = moe_cache_slots;
         rcfg.moe_spec_prefetch = moe_spec;
         rcfg.profile = profile;
+        rcfg.gpu_mode = gpu_mode;
 
         Qwen35Model model;
         auto lr = model.load(wpath, rcfg);
@@ -367,14 +396,14 @@ int cmd_run(int argc, char** argv) {
         const auto& ls = model.load_stats();
         const auto& gs = *gr;
         std::fprintf(stderr,
-            "[stats] arch=%s mode=%s pin=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, map=%.1f MiB, ioring=%d, mtp=%d) | threads=%u | spec=%s (%llu/%llu acc)\n"
+            "[stats] arch=%s mode=%s pin=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, map=%.1f MiB, ioring=%d, mtp=%d) | threads=%u | gpu=%s | spec=%s (%llu/%llu acc)\n"
             "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",
             !model.config().arch.empty() ? model.config().arch.c_str()
                 : (model.config().moe ? "qwen3moe" : (model.config().full_attn_interval == 1 ? "qwen3" : "qwen35")),
             ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
             ls.load_ms, ls.io_ms, ls.hot_bytes / (1024.0 * 1024.0), ls.mapped_bytes / (1024.0 * 1024.0),
             ls.used_ioring ? 1 : 0, ls.mtp_loaded ? 1 : 0,
-            model.pool().num_threads(), speculate ? "ON" : "OFF",
+            model.pool().num_threads(), ls.gpu_info.c_str(), speculate ? "ON" : "OFF",
             static_cast<unsigned long long>(gs.spec_accepted), static_cast<unsigned long long>(gs.spec_drafted),
             gs.prompt_tokens, gs.prefill_ms, gs.prefill_tps,
             gs.generated_tokens, gs.decode_ms, gs.decode_tps);
@@ -395,6 +424,7 @@ int cmd_run(int argc, char** argv) {
     rcfg.threads = threads;
     rcfg.enable_timing = profile;
     rcfg.max_isa = max_isa;
+    rcfg.gpu_mode = gpu_mode;
 
     Qwen3Model model;
     auto lr = model.load(wpath, rcfg);
@@ -426,10 +456,10 @@ int cmd_run(int argc, char** argv) {
     const double pp_tps = (gs.pp_ms > 0.0) ? (1000.0 * gs.prompt_tokens / gs.pp_ms) : 0.0;
     const double tg_tps = (gs.tg_ms > 0.0 && gs.generated_tokens > 1) ? (1000.0 * (gs.generated_tokens - 1) / gs.tg_ms) : 0.0;
     std::fprintf(stderr,
-        "[stats] load=%.1f ms (io=%.1f ms, repack=%.1f ms, %.1f MiB, ioring=%d) | threads=%u | spec=%s (%zu/%zu accepted)\n"
+        "[stats] load=%.1f ms (io=%.1f ms, repack=%.1f ms, %.1f MiB, ioring=%d) | threads=%u | gpu=%s | spec=%s (%zu/%zu accepted)\n"
         "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",
         ls.load_ms, ls.io_ms, ls.repack_ms, ls.bytes_read / (1024.0 * 1024.0), ls.used_ioring ? 1 : 0,
-        model.pool().num_threads(), speculate ? "ON" : "OFF", gs.spec_accepted, gs.spec_drafted,
+        model.pool().num_threads(), ls.gpu_info.c_str(), speculate ? "ON" : "OFF", gs.spec_accepted, gs.spec_drafted,
         gs.prompt_tokens, gs.pp_ms, pp_tps,
         gs.generated_tokens, gs.tg_ms, tg_tps);
 
@@ -446,7 +476,7 @@ int cmd_run(int argc, char** argv) {
 template <typename MeanFn>
 int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int reps,
                      uint32_t threads, uint32_t max_ctx, IsaTier max_isa,
-                     Qwen35MemMode mem_mode, bool use_mtp, bool profile,
+                     Qwen35MemMode mem_mode, vk::GpuMode gpu_mode, bool use_mtp, bool profile,
                      uint32_t moe_cache_mb, uint32_t moe_cache_slots, bool moe_spec,
                      MeanFn&& mean_std) {
     Qwen35RunConfig rcfg;
@@ -459,16 +489,18 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
     rcfg.moe_cache_slots = moe_cache_slots;
     rcfg.moe_spec_prefetch = moe_spec;
     rcfg.profile = profile;
+    rcfg.gpu_mode = gpu_mode;
 
     Qwen35Model model;
     auto lr = model.load(wpath, rcfg);
     if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
     const auto& ls = model.load_stats();
-    std::printf("ramyainfer bench | arch=%s | mode=%s | pin=%u/%u | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms)\n",
+    std::printf("ramyainfer bench | arch=%s | mode=%s | pin=%u/%u | isa=%s | threads=%u | gpu=%s | load=%.1f ms (io=%.1f ms)\n",
                 !model.config().arch.empty() ? model.config().arch.c_str()
                 : (model.config().moe ? "qwen3moe" : (model.config().full_attn_interval == 1 ? "qwen3" : "qwen35")),
                 ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
-                isa_tier_name(model.jit().tier), model.pool().num_threads(), ls.load_ms, ls.io_ms);
+                isa_tier_name(model.jit().tier), model.pool().num_threads(),
+                ls.gpu_info.c_str(), ls.load_ms, ls.io_ms);
     if (ls.moe_cache_slots > 0) {
         std::printf("  [moe cache] slots=%u (%.1f MiB) | dense_pinned=%d | ioring=%d | spec_prefetch=%d\n",
                     ls.moe_cache_slots, ls.moe_cache_bytes / (1024.0 * 1024.0),
@@ -479,7 +511,9 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
         std::vector<int32_t> pp_toks(static_cast<size_t>(n_prompt));
         for (int i = 0; i < n_prompt; ++i) pp_toks[static_cast<size_t>(i)] = 100 + (i % 5000);
         model.reset_state();
+        const std::string gpu0 = ls.gpu_info;
         if (auto wr = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true); !wr) return 1;
+        if (ls.gpu_info != gpu0) std::printf("  [gpu] %s\n", ls.gpu_info.c_str());
         std::vector<double> tps_list;
         model.reset_timing();
         for (int r = 0; r < reps; ++r) {
@@ -563,6 +597,7 @@ int cmd_bench(int argc, char** argv) {
     uint32_t moe_cache_mb = 0;
     uint32_t moe_cache_slots = 0;
     bool moe_spec = true;
+    vk::GpuMode gpu_mode = vk::GpuMode::Auto;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -574,6 +609,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
         else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
+        else if (a == "--gpu" && i + 1 < argc) gpu_mode = parse_gpu_flag(argv[++i]);
         else if (a == "--moe-cache-mb" && i + 1 < argc) moe_cache_mb = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--moe-cache-slots" && i + 1 < argc) moe_cache_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-moe-spec") moe_spec = false;
@@ -582,7 +618,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--profile") profile = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--moe-cache-mb N] [--no-moe-spec] [--mtp] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--no-moe-spec] [--mtp] [--profile]\n");
         return 1;
     }
 
@@ -607,15 +643,16 @@ int cmd_bench(int argc, char** argv) {
         rcfg.moe_cache_slots = moe_cache_slots;
         rcfg.moe_spec_prefetch = moe_spec;
         rcfg.enable_timing = profile;
+        rcfg.gpu_mode = gpu_mode;
 
         Inkling2Model model;
         auto lr = model.load(wpath, rcfg);
         if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
         const auto& ls = model.load_stats();
-        std::printf("ramyainfer bench | arch=%s | mode=%s | phys=%u/%u | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms)\n",
+        std::printf("ramyainfer bench | arch=%s | mode=%s | phys=%u/%u | isa=%s | threads=%u | gpu=%s | load=%.1f ms (io=%.1f ms)\n",
                     model.config().arch.c_str(), ls.active_mem_mode.c_str(),
                     ls.n_phys_pinned, model.config().n_phys, isa_tier_name(model.jit().tier),
-                    model.pool().num_threads(), ls.load_ms, ls.io_ms);
+                    model.pool().num_threads(), ls.gpu_info.c_str(), ls.load_ms, ls.io_ms);
         if (ls.moe_cache_slots > 0) {
             std::printf("  [moe cache] slots=%u (%.1f MiB) | ioring=%d | spec_prefetch=%d\n",
                         ls.moe_cache_slots, ls.moe_cache_bytes / (1024.0 * 1024.0),
@@ -626,7 +663,9 @@ int cmd_bench(int argc, char** argv) {
             std::vector<int32_t> pp_toks(static_cast<size_t>(n_prompt));
             for (int i = 0; i < n_prompt; ++i) pp_toks[static_cast<size_t>(i)] = static_cast<int32_t>((100 + i) % vocab_mod);
             model.reset_kv();
+            const std::string gpu0 = ls.gpu_info;
             if (auto wr = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true); !wr) return 1;
+            if (ls.gpu_info != gpu0) std::printf("  [gpu] %s\n", ls.gpu_info.c_str());
             std::vector<double> tps_list;
             model.reset_timing();
             for (int r = 0; r < reps; ++r) {
@@ -686,7 +725,7 @@ int cmd_bench(int argc, char** argv) {
         return 0;
     }
     if (use_generic_engine(wpath, arch, force_generic)) {
-        return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, use_mtp, profile,
+        return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, gpu_mode, use_mtp, profile,
                                 moe_cache_mb, moe_cache_slots, moe_spec, mean_std);
     }
 
@@ -695,6 +734,7 @@ int cmd_bench(int argc, char** argv) {
     rcfg.threads = threads;
     rcfg.enable_timing = profile;
     rcfg.max_isa = max_isa;
+    rcfg.gpu_mode = gpu_mode;
 
     Qwen3Model model;
     auto lr = model.load(wpath, rcfg);
@@ -704,8 +744,8 @@ int cmd_bench(int argc, char** argv) {
     }
 
     const auto& ls = model.load_stats();
-    std::printf("ramyainfer bench | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms, repack=%.1f ms)\n",
-                isa_tier_name(model.jit().tier), model.pool().num_threads(), ls.load_ms, ls.io_ms, ls.repack_ms);
+    std::printf("ramyainfer bench | isa=%s | threads=%u | gpu=%s | load=%.1f ms (io=%.1f ms, repack=%.1f ms)\n",
+                isa_tier_name(model.jit().tier), model.pool().num_threads(), ls.gpu_info.c_str(), ls.load_ms, ls.io_ms, ls.repack_ms);
 
     std::vector<int32_t> pp_toks(static_cast<size_t>(n_prompt));
     for (int i = 0; i < n_prompt; ++i) {
@@ -715,8 +755,10 @@ int cmd_bench(int argc, char** argv) {
     if (n_prompt > 0) {
         // Warmup
         model.reset_kv();
+        const std::string gpu0 = ls.gpu_info;
         auto wr = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true);
         if (!wr) { std::fprintf(stderr, "Warmup pp failed: %s\n", wr.error().message.c_str()); return 1; }
+        if (ls.gpu_info != gpu0) std::printf("  [gpu] %s\n", ls.gpu_info.c_str());
         model.reset_timing();
 
         std::vector<double> tps_list;
@@ -1216,15 +1258,15 @@ int cmd_serve(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("ramyainfer (winfer Slice 3) commands:\n"
+        std::printf("ramyainfer (winfer Slice 4) commands:\n"
                     "  probe\n"
                     "  inspect <model.gguf|model.safetensors|model.packed>\n"
                     "  pack [--inplace] <model.gguf> [out.packed]\n"
                     "  unpack <model.packed> <out.gguf>\n"
                     "  bench-io <large_file>\n"
                     "  bench-hw\n"
-                    "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--speculate] [--no-mtp] [--profile]\n"
-                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--mtp] [--profile]\n");
+                    "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--speculate] [--no-mtp] [--profile]\n"
+                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--mtp] [--profile]\n");
         return 0;
     }
     std::string cmd = argv[1];

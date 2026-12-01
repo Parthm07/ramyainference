@@ -402,12 +402,16 @@ void prepare_act_kq(int mode, ComputePool& pool, const float* x, Q8ActBatch& act
 }
 
 void matmul_qweight(const JitKernels& jk, ComputePool& pool,
-                    const Qwen35TensorRef& w, const Q8ActBatch& act, float* out) {
+                    const Qwen35TensorRef& w, const Q8ActBatch& act, float* out,
+                    vk::GpuVkBackend* gpu = nullptr, bool static_w = true) {
     switch (w.type) {
         case GGMLType::PQ2_0:
         case GGMLType::PTQ1_0: matmul_pq2_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows); break; // same bit-plane panels
         case GGMLType::Q4_0:  matmul_q4_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows);  break;
-        case GGMLType::Q8_0:  matmul_q8_0_packed(jk, pool, w.ptr, act, out, w.cols, w.rows);  break;
+        case GGMLType::Q8_0:
+            vk::matmul_q8_0_dispatch((w.pack_type == P_ROWPANEL8) ? gpu : nullptr, jk, pool,
+                                     w.ptr, act, out, w.cols, w.rows, static_w);
+            break;
         case GGMLType::Q4_K:
         case GGMLType::Q5_K:
         case GGMLType::Q6_K:  matmul_kq_packed(pool, jk, w.ptr, act, out, w.cols, w.rows, w.type); break;
@@ -417,12 +421,16 @@ void matmul_qweight(const JitKernels& jk, ComputePool& pool,
 
 void matmul_qweight_multi(const JitKernels& jk, ComputePool& pool,
                           const Qwen35TensorRef* ws, float* const* outs, size_t n_targets,
-                          const Q8ActBatch& act) {
+                          const Q8ActBatch& act, vk::GpuVkBackend* gpu = nullptr, bool static_w = true) {
     if (n_targets == 0) return;
     bool split = is_kquant(ws[0].type);
-    for (size_t i = 1; i < n_targets; ++i) split = split || ws[i].type != ws[0].type;
+    bool all_p8 = (ws[0].pack_type == P_ROWPANEL8);
+    for (size_t i = 1; i < n_targets; ++i) {
+        split = split || ws[i].type != ws[0].type;
+        all_p8 = all_p8 && (ws[i].pack_type == P_ROWPANEL8);
+    }
     if (split) {
-        for (size_t i = 0; i < n_targets; ++i) matmul_qweight(jk, pool, ws[i], act, outs[i]);
+        for (size_t i = 0; i < n_targets; ++i) matmul_qweight(jk, pool, ws[i], act, outs[i], gpu, static_w);
         return;
     }
     Q8MatmulTarget targets[4]{};
@@ -434,20 +442,23 @@ void matmul_qweight_multi(const JitKernels& jk, ComputePool& pool,
         case GGMLType::PQ2_0:
         case GGMLType::PTQ1_0: matmul_pq2_0_multi_packed(jk, pool, targets, n_targets, act, cols); break;
         case GGMLType::Q4_0:  matmul_q4_0_multi_packed(jk, pool, targets, n_targets, act, cols);  break;
-        case GGMLType::Q8_0:  matmul_q8_0_multi_packed(jk, pool, targets, n_targets, act, cols);  break;
+        case GGMLType::Q8_0:
+            vk::matmul_q8_0_multi_dispatch(all_p8 ? gpu : nullptr, jk, pool, targets, n_targets, act, cols, static_w);
+            break;
         default: break;
     }
 }
 
 void ffn_swiglu_qweight(const JitKernels& jk, ComputePool& pool,
                         const Qwen35TensorRef& wg, const Qwen35TensorRef& wu,
-                        const Q8ActBatch& act, float* out) {
+                        const Q8ActBatch& act, float* out,
+                        vk::GpuVkBackend* gpu = nullptr, bool static_w = true) {
     if (is_kquant(wg.type) || is_kquant(wu.type) || wg.type != wu.type) {
         const size_t n = act.n_tokens * static_cast<size_t>(wg.rows);
         thread_local std::vector<float> up;
         up.resize(n);
-        matmul_qweight(jk, pool, wg, act, out);
-        matmul_qweight(jk, pool, wu, act, up.data());
+        matmul_qweight(jk, pool, wg, act, out, gpu, static_w);
+        matmul_qweight(jk, pool, wu, act, up.data(), gpu, static_w);
         for (size_t i = 0; i < n; ++i) out[i] = (out[i] / (1.0f + std::exp(-out[i]))) * up[i];
         return;
     }
@@ -455,7 +466,10 @@ void ffn_swiglu_qweight(const JitKernels& jk, ComputePool& pool,
         case GGMLType::PQ2_0:
         case GGMLType::PTQ1_0: ffn_swiglu_pq2_0_packed(jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows); break;
         case GGMLType::Q4_0:  ffn_swiglu_q4_0_packed(jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows);  break;
-        case GGMLType::Q8_0:  ffn_swiglu_q8_0_packed(jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows, nullptr); break;
+        case GGMLType::Q8_0:
+            vk::ffn_swiglu_q8_0_dispatch((wg.pack_type == P_ROWPANEL8 && wu.pack_type == P_ROWPANEL8) ? gpu : nullptr,
+                                         jk, pool, wg.ptr, wu.ptr, act, out, wg.cols, wg.rows, nullptr, static_w);
+            break;
         default: break;
     }
 }
@@ -467,6 +481,8 @@ Qwen35Model::~Qwen35Model() {
 }
 
 void Qwen35Model::shutdown() {
+    gpu_.reset();
+    gpu_init_attempted_ = false;
     moe_cache_.shutdown(gov_, io_, moe_cache_arena_);
     if (io_fd_ >= 0) {
         io_.close_file(io_fd_);
@@ -1156,6 +1172,17 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         if (auto mr = init_moe_runtime(cfg, total_hot_weights + kv_bytes + state_bytes); !mr) return mr.error();
     }
 
+    if (cfg.gpu_mode == vk::GpuMode::Vk) {
+        gpu_init_attempted_ = true;
+        (void)vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
+    } else if (cfg.gpu_mode == vk::GpuMode::Off) {
+        gpu_init_attempted_ = true;
+        load_stats_.gpu_info = "off";
+    } else {
+        gpu_init_attempted_ = false;
+        load_stats_.gpu_info = "auto (deferred until pp>=32)";
+    }
+
     loaded_ = true;
     load_stats_.load_ms = qpc_now_ms(qpf) - t_load0;
     return {};
@@ -1301,13 +1328,14 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
     const bool ab_fused = ab_quant && !L.attn_qkv.hadamard &&
                           L.ssm_alpha.type == L.attn_qkv.type && L.ssm_beta.type == L.attn_qkv.type &&
                           L.attn_gate.type == L.attn_qkv.type;
+    const bool st_w = (layer_groups_[il].residency != LayerResidency::StreamedIoRing);
     if (!ab_quant) {
         matmul_f32_weight(pool_, L.ssm_alpha, norm_buf_.data(), gdn_alpha_.data(), M);
         matmul_f32_weight(pool_, L.ssm_beta,  norm_buf_.data(), gdn_beta_.data(), M);
     } else if (!ab_fused) {
         prepare_q8_activations(norm_buf_.data(), M, E, q8_aux_, &pool_);
-        matmul_qweight(jit_, pool_, L.ssm_alpha, q8_aux_, gdn_alpha_.data());
-        matmul_qweight(jit_, pool_, L.ssm_beta,  q8_aux_, gdn_beta_.data());
+        matmul_qweight(jit_, pool_, L.ssm_alpha, q8_aux_, gdn_alpha_.data(), gpu_.get(), st_w);
+        matmul_qweight(jit_, pool_, L.ssm_beta,  q8_aux_, gdn_beta_.data(), gpu_.get(), st_w);
     }
 
     prepare_act_kq(act_mode_, pool_, norm_buf_.data(), q8_act_, M, E, L.attn_qkv.hadamard,
@@ -1315,11 +1343,11 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
     if (ab_fused) {
         const Qwen35TensorRef ws[4]{L.attn_qkv, L.attn_gate, L.ssm_alpha, L.ssm_beta};
         float* outs[4]{gdn_qkv_mixed_.data(), gdn_z_.data(), gdn_alpha_.data(), gdn_beta_.data()};
-        matmul_qweight_multi(jit_, pool_, ws, outs, 4, q8_act_);
+        matmul_qweight_multi(jit_, pool_, ws, outs, 4, q8_act_, gpu_.get(), st_w);
     } else {
         const Qwen35TensorRef qkv_ws[2]{L.attn_qkv, L.attn_gate};
         float* qkv_outs[2]{gdn_qkv_mixed_.data(), gdn_z_.data()};
-        matmul_qweight_multi(jit_, pool_, qkv_ws, qkv_outs, 2, q8_act_);
+        matmul_qweight_multi(jit_, pool_, qkv_ws, qkv_outs, 2, q8_act_, gpu_.get(), st_w);
     }
 
     if (out_replay_qkv) {
@@ -1416,7 +1444,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
                                L.ssm_out.gdn_v_perm ? S : 0,
                                L.ssm_out.gdn_v_perm ? Hk : 0,
                                L.ssm_out.gdn_v_perm ? rep : 0);
-    matmul_qweight(jit_, pool_, L.ssm_out, q8_act_, residual_.data());
+    matmul_qweight(jit_, pool_, L.ssm_out, q8_act_, residual_.data(), gpu_.get(), st_w);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
 }
 
@@ -1443,14 +1471,15 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     gate_buf_.resize(M * q_dim);
     attn_out_buf_.resize(M * q_dim);
 
+    const bool st_w = (layer_groups_[il].residency != LayerResidency::StreamedIoRing);
     if (kv_only) {
         const Qwen35TensorRef ws[2]{L.attn_k, L.attn_v};
         float* outs[2]{k_buf_.data(), v_buf_.data()};
-        matmul_qweight_multi(jit_, pool_, ws, outs, 2, q8_act_);
+        matmul_qweight_multi(jit_, pool_, ws, outs, 2, q8_act_, gpu_.get(), st_w);
     } else {
         const Qwen35TensorRef ws[3]{L.attn_q, L.attn_k, L.attn_v};
         float* outs[3]{q_full_buf_.data(), k_buf_.data(), v_buf_.data()};
-        matmul_qweight_multi(jit_, pool_, ws, outs, 3, q8_act_);
+        matmul_qweight_multi(jit_, pool_, ws, outs, 3, q8_act_, gpu_.get(), st_w);
     }
 
     const float* qn_w = reinterpret_cast<const float*>(L.attn_q_norm.ptr);
@@ -1514,7 +1543,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
 
     prepare_act_kq(act_mode_, pool_, attn_out_buf_.data(), q8_act_, M, q_dim, L.attn_output.hadamard,
                                cfg_.hdmd_block_size, signs_for(q_dim));
-    matmul_qweight(jit_, pool_, L.attn_output, q8_act_, residual_.data());
+    matmul_qweight(jit_, pool_, L.attn_output, q8_act_, residual_.data(), gpu_.get(), st_w);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
 }
 
@@ -1815,11 +1844,11 @@ Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
             sh_in = &q8_act_;
         }
         ffn_buf_.resize((std::max)(ffn_buf_.size(), M * F_sh));
-        ffn_swiglu_qweight(jit_, pool_, L.ffn_gate_shexp, L.ffn_up_shexp, *sh_in, ffn_buf_.data());
+        ffn_swiglu_qweight(jit_, pool_, L.ffn_gate_shexp, L.ffn_up_shexp, *sh_in, ffn_buf_.data(), gpu_.get(), true);
         prepare_act_kq(act_mode_, pool_, ffn_buf_.data(), q8_act_, M, F_sh, L.ffn_down_shexp.hadamard,
                        cfg_.hdmd_block_size, signs_for(F_sh));
         moe_shexp_y_.resize(M * E);
-        matmul_qweight(jit_, pool_, L.ffn_down_shexp, q8_act_, moe_shexp_y_.data());
+        matmul_qweight(jit_, pool_, L.ffn_down_shexp, q8_act_, moe_shexp_y_.data(), gpu_.get(), true);
     };
 
     if (moe_down_acts_.size() < n_grps) moe_down_acts_.resize(n_grps);
@@ -1963,16 +1992,17 @@ Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
     const size_t E = cfg_.n_embd;
     const size_t F = cfg_.n_ff;
 
+    const bool st_w = (layer_groups_[il].residency != LayerResidency::StreamedIoRing);
     rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(L.post_attention_norm.ptr),
                       norm_buf_.data(), M, E, cfg_.rms_eps);
     prepare_act_kq(act_mode_, pool_, norm_buf_.data(), q8_act_, M, E, L.ffn_gate.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     ffn_buf_.resize(M * F);
-    ffn_swiglu_qweight(jit_, pool_, L.ffn_gate, L.ffn_up, q8_act_, ffn_buf_.data());
+    ffn_swiglu_qweight(jit_, pool_, L.ffn_gate, L.ffn_up, q8_act_, ffn_buf_.data(), gpu_.get(), st_w);
 
     prepare_act_kq(act_mode_, pool_, ffn_buf_.data(), q8_act_, M, F, L.ffn_down.hadamard,
                                cfg_.hdmd_block_size, signs_for(F));
-    matmul_qweight(jit_, pool_, L.ffn_down, q8_act_, residual_.data());
+    matmul_qweight(jit_, pool_, L.ffn_down, q8_act_, residual_.data(), gpu_.get(), st_w);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
     return {};
 }
@@ -1991,6 +2021,10 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     if (n_tokens == 0) return {};
     if (pos0 + n_tokens > run_cfg_.max_context) {
         return fail("Sequence exceeds max_context (" + std::to_string(run_cfg_.max_context) + ")");
+    }
+    if (!gpu_init_attempted_ && n_tokens >= 32) {
+        gpu_init_attempted_ = true;
+        (void)vk::init_gpu_backend(gpu_, run_cfg_.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
     }
 
     const bool prof = run_cfg_.profile;
