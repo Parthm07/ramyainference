@@ -251,6 +251,11 @@ public:
     // Ends the current generate() after the token being reported (call from the on_token callback).
     void request_stop() { stop_requested_ = true; }
 
+    // Gives up to `bytes` of MoE expert-cache memory back to Windows (coldest experts first). Outputs are
+    // unaffected; later misses are re-read. Returns bytes released.
+    uint64_t release_moe_cache(uint64_t bytes) { return moe_cache_.shrink(bytes); }
+    uint64_t moe_cache_bytes() const { return moe_cache_.enabled() ? moe_cache_.live_bytes() : 0; }
+
     const float* logits() const { return logits_buf_.data(); }
     const std::vector<float>& last_hidden() const { return last_h_; }
     uint32_t sample_greedy() const;
@@ -380,6 +385,11 @@ private:
     std::vector<Q8ActBatch> moe_down_acts_; // per routed-expert Down activation batches
 
     MoEExpertCache moe_cache_;
+    // Elastic expert cache: between tokens, if Windows is low on available RAM, give cache memory back.
+    void maybe_shrink_moe_cache();
+    uint64_t moe_shrink_last_qpc_ = 0;
+    uint64_t moe_released_bytes_ = 0;
+
     std::vector<float> moe_spec_norm_;
     // Replay buffers during deferred-commit verification
     std::vector<float> replay_conv_backup_;

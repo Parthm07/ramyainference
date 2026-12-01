@@ -24,6 +24,8 @@ struct MoECacheConfig {
     uint32_t cache_slots = 0;   // 0 = Auto
     uint64_t reserved_hot_bytes = 0;
     uint64_t dense_bytes = 0;
+    // Elastic (auto mode only): give cache memory back with shrink() when Windows runs low on available RAM.
+    bool     elastic = true;
 };
 
 struct MoERunCallbacks {
@@ -42,6 +44,13 @@ public:
     void shutdown(MemoryGovernor& gov, IoEngine& io, Arena& arena);
 
     bool enabled() const { return enabled_; }
+    bool elastic() const { return elastic_; }
+
+    // Releases about `bytes` of cache memory to Windows (decommit): unused capacity first, then the coldest
+    // slots (probation, then protected tails), never below a minimum working set. Call between tokens only.
+    // Returns the bytes released.
+    uint64_t shrink(uint64_t bytes);
+    uint64_t live_bytes() const;
     bool has_spec_pending() const { return spec_pending_layer_ >= 0; }
     int32_t spec_pending_layer() const { return spec_pending_layer_; }
 
@@ -72,6 +81,7 @@ private:
         size_t  cap_prot = 0;
         size_t  size_prob = 0;
         size_t  size_prot = 0;
+        size_t  retired = 0;
         int32_t prob_head = -1;
         int32_t prob_tail = -1;
         int32_t prot_head = -1;
@@ -94,6 +104,8 @@ private:
     };
 
     bool     enabled_ = false;
+    bool     elastic_ = false;
+    size_t   min_live_slots_ = 0;
     uint32_t n_pieces_ = 3;
     uint32_t n_classes_ = 1;
     size_t   n_layers_ = 0;

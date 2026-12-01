@@ -650,6 +650,37 @@ bool test_synthetic_moe(GGMLType expert_type) {
         mc.shutdown();
     }
 
+    // Elastic cache: shrink the expert cache to its minimum in the middle of 1-by-1 decoding (as the
+    // low-memory hook does between tokens); tokens must not change.
+    {
+        Qwen35RunConfig ccfg = cfg;
+        ccfg.mem_mode = Qwen35MemMode::HybridMap;
+        ccfg.moe_cache_slots = 16; // every expert resident before the shrink
+        Qwen35Model mc;
+        auto clr = mc.load(gguf_path, ccfg);
+        CHECK(static_cast<bool>(clr), clr ? "" : clr.error().message.c_str());
+        mc.reset_state();
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            CHECK(static_cast<bool>(mc.eval_tokens(&prompt[i], 1, static_cast<uint32_t>(i), i + 1 == prompt.size())), "shrink eval");
+        }
+        std::vector<int32_t> toks_shrunk;
+        int32_t cur2 = static_cast<int32_t>(mc.sample_greedy());
+        toks_shrunk.push_back(cur2);
+        const uint64_t before = mc.moe_cache_bytes();
+        uint64_t released = 0;
+        for (int step = 0; step < 15; ++step) {
+            if (step == 4) released = mc.release_moe_cache(~0ull);
+            CHECK(static_cast<bool>(mc.eval_tokens(&cur2, 1, static_cast<uint32_t>(prompt.size() + step), true)), "shrink decode");
+            cur2 = static_cast<int32_t>(mc.sample_greedy());
+            toks_shrunk.push_back(cur2);
+        }
+        CHECK(released > 0 && mc.moe_cache_bytes() < before, "MoE cache did not shrink");
+        CHECK(toks_shrunk == seq_ref, "Shrinking the MoE cache changed the generated tokens");
+        std::printf("    [MoE cache shrink type=%s] %.2f -> %.2f MiB mid-decode, tokens unchanged\n",
+                    ggml_type_name(expert_type), before / 1048576.0, mc.moe_cache_bytes() / 1048576.0);
+        mc.shutdown();
+    }
+
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
     std::printf("  PASS (prefill + spec ON/OFF + MoEExpertCache forced-evict == 1-by-1, %zu tokens)\n", seq_ref.size());

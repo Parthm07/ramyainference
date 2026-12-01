@@ -113,8 +113,11 @@ Result<void> MoEExpertCache::init(MemoryGovernor& gov, const MoECacheConfig& cfg
         }
     } else {
         auto s3 = gov.sample();
-        const uint64_t avail_room = (s3.avail_phys > s3.headroom_ram + (256ull << 20))
-            ? (s3.avail_phys - s3.headroom_ram - (256ull << 20)) : 0;
+        // Keep the full desktop headroom: a smaller reserve was measured to push Windows into memory pressure
+        // (slower attention, less standby cache for buffered misses). Under real pressure shrink() gives memory back.
+        const uint64_t reserve = s3.headroom_ram;
+        const uint64_t avail_room = (s3.avail_phys > reserve + (256ull << 20))
+            ? (s3.avail_phys - reserve - (256ull << 20)) : 0;
         const uint64_t commit_room = (s3.commit_limit > s3.commit_total + (256ull << 20))
             ? (s3.commit_limit - s3.commit_total - (256ull << 20)) : 0;
         const uint64_t budget = (std::min)(avail_room, commit_room);
@@ -185,6 +188,8 @@ Result<void> MoEExpertCache::init(MemoryGovernor& gov, const MoECacheConfig& cfg
     expert_to_slot_.assign(total_experts_, -1);
     ghost_freq_.assign(total_experts_, 0);
     enabled_ = true;
+    elastic_ = cfg.elastic && cfg.cache_mb == 0 && cfg.cache_slots == 0;
+    min_live_slots_ = (std::max)(size_t(2) * cfg.n_expert_used, size_t(8));
     out_cache_slots = static_cast<uint32_t>(n_cache_slots_);
     return {};
 }
@@ -474,6 +479,58 @@ Result<void> MoEExpertCache::dispatch_layer(IoEngine& io, int io_fd, uint32_t il
         cb.compute(cb.ctx, run_wave.data(), run_wave.size(), exp_ptrs_buf_.data());
     }
     return {};
+}
+
+uint64_t MoEExpertCache::live_bytes() const {
+    uint64_t b = 0;
+    for (uint32_t c = 0; c < n_classes_; ++c) b += static_cast<uint64_t>(pools_[c].slot_count - pools_[c].retired) * pools_[c].slot_bytes;
+    return b;
+}
+
+uint64_t MoEExpertCache::shrink(uint64_t bytes) {
+    if (!enabled_ || bytes == 0 || spec_pending_layer_ >= 0) return 0;
+    uint64_t released = 0;
+    auto decommit = [&](uint8_t* base, size_t len) {
+        if (VirtualFree(base, len, MEM_DECOMMIT)) released += len;
+    };
+    // 1. never-used capacity at the end of each pool
+    for (uint32_t c = 0; c < n_classes_ && released < bytes; ++c) {
+        PoolSLRU& P = pools_[c];
+        while (P.slot_count > P.free_cursor && released < bytes &&
+               (P.slot_count - P.retired) > min_live_slots_) {
+            --P.slot_count;
+            decommit(slots_[P.slot_begin + P.slot_count].base, P.slot_bytes);
+        }
+    }
+    // 2. coldest cached slots, taken from the pool with the most live slots
+    while (released < bytes) {
+        int best = -1;
+        size_t best_live = 0;
+        for (uint32_t c = 0; c < n_classes_; ++c) {
+            const size_t live = pools_[c].slot_count - pools_[c].retired;
+            if (live > min_live_slots_ && live > best_live) { best = static_cast<int>(c); best_live = live; }
+        }
+        if (best < 0) break;
+        PoolSLRU& P = pools_[best];
+        int32_t idx = (P.prob_tail >= 0) ? P.prob_tail : P.prot_tail;
+        if (idx < 0) break; // nothing resident to drop in this pool
+        Slot& sl = slots_[static_cast<size_t>(idx)];
+        if (sl.expert_id != UINT32_MAX && expert_to_slot_[sl.expert_id] == idx) expert_to_slot_[sl.expert_id] = -1;
+        unlink_slot(idx);
+        sl.expert_id = UINT32_MAX;
+        sl.tier = 3; // retired: in no list, never handed out again
+        ++P.retired;
+        decommit(sl.base, P.slot_bytes);
+    }
+    // keep the protected/probation split proportional to the remaining live slots
+    for (uint32_t c = 0; c < n_classes_; ++c) {
+        PoolSLRU& P = pools_[c];
+        const size_t live = P.slot_count - P.retired;
+        P.cap_prot = (live > 1) ? (std::max)(size_t(1), (live * 3) / 4) : live;
+        P.cap_prob = live - P.cap_prot;
+        trim_prot(static_cast<uint8_t>(c));
+    }
+    return released;
 }
 
 } // namespace winfer

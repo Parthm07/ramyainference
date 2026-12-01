@@ -232,6 +232,11 @@ private:
     std::vector<uint32_t> slot_seq_pos_; // not needed if ring uses logical pos0..pos0+valid_len
 
     MoEExpertCache moe_cache_;
+    // Elastic expert cache: between tokens, if Windows is low on available RAM, give cache memory back.
+    void maybe_shrink_moe_cache();
+    uint64_t moe_shrink_last_qpc_ = 0;
+    uint64_t moe_released_bytes_ = 0;
+
 
     // Working buffers
     std::vector<float> cur_, residual_, inp_sa_;

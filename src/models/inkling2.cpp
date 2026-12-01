@@ -1593,8 +1593,29 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
     return {};
 }
 
+void Inkling2Model::maybe_shrink_moe_cache() {
+    if (!moe_cache_.enabled() || !moe_cache_.elastic()) return;
+    LARGE_INTEGER now{}, fq{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&fq);
+    const uint64_t t = static_cast<uint64_t>(now.QuadPart);
+    if (moe_shrink_last_qpc_ != 0 && t - moe_shrink_last_qpc_ < static_cast<uint64_t>(fq.QuadPart) / 4) return; // 250 ms
+    moe_shrink_last_qpc_ = t;
+    const auto s = gov_.sample();
+    const uint64_t floor_b = (std::max)(uint64_t(512) << 20, s.total_phys / 32);
+    if (s.avail_phys >= floor_b) return;
+    const uint64_t want = floor_b + (256ull << 20) - s.avail_phys;
+    const uint64_t got = moe_cache_.shrink(want);
+    if (got > 0) {
+        moe_released_bytes_ += got;
+        std::fprintf(stderr, "[moe cache] low memory: released %.0f MiB to Windows (cache now %.0f MiB)\n",
+                     got / 1048576.0, moe_cache_.live_bytes() / 1048576.0);
+    }
+}
+
 Result<void> Inkling2Model::eval_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0, bool compute_logits) {
     if (!loaded_) return fail("Model not loaded");
+    maybe_shrink_moe_cache();
     if (n_tokens == 0) return {};
     if (!gpu_init_attempted_ && n_tokens >= 32) {
         gpu_init_attempted_ = true;
