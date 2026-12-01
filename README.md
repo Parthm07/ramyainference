@@ -121,7 +121,13 @@ cmake --build build
 RI_MODELS_DIR=$PWD/models ./build/test_slice2      # tests look for models in $RI_MODELS_DIR (default ./models)
 ```
 
-Status: all 7 test suites pass on Linux (Ubuntu 26.04, GCC 15, under WSL2), including byte-identical greedy output vs llama.cpp for Qwen3-0.6B and the Ternary-Bonsai 27B models, and Inkling-2-Mini synthetic parity. Expert reads use `pread` workers (O_DIRECT where the filesystem allows it); `io_uring` is not used yet. GPU offload on Linux is not implemented yet (the Vulkan backend loads `libvulkan.so.1` and passes its tests; a CUDA backend is planned).
+Status: all 7 test suites pass on Linux (Ubuntu 26.04, GCC 15, under WSL2), including byte-identical greedy output vs llama.cpp for Qwen3-0.6B and the Ternary-Bonsai 27B models, and Inkling-2-Mini synthetic parity. Expert reads use `pread` workers (O_DIRECT where the filesystem allows it); `io_uring` is not used yet. The Vulkan backend loads `libvulkan.so.1` and passes its tests.
+
+### NVIDIA GPUs (CUDA backend, Windows + Linux) — first stage, awaiting hardware validation
+
+`--gpu cuda` (and `--gpu auto` when an NVIDIA driver is present) routes prefill matmuls to a CUDA backend. No CUDA toolkit is needed to build or run it: the kernels (`src/gpu_cuda/kernels/*.cu`) are compiled to PTX by `scripts/gen_cuda_ptx.py` (NVRTC from pip), embedded in the binary, and JIT-compiled by the installed driver for the GPU it finds — Turing (T4) through Blackwell (RTX 50) from one binary. Machines without an NVIDIA driver report it as unavailable and use Vulkan or the CPU.
+
+Status: the PTX assembles for sm_75/80/86/89/90/120; **the kernels have not yet run on NVIDIA hardware** (the dev machine has none). `test_cuda` checks them against a CPU reference and reports achieved GB/s vs the GPU's peak — run `notebooks/colab_ramyainference.ipynb` on a Colab T4 to do that. This stage covers prefill offload only (Q8_0 and F32 matmuls, like the Vulkan backend); whole-model GPU decode and a VRAM expert cache come next.
 
 ---
 

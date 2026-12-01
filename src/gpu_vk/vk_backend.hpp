@@ -12,6 +12,10 @@
 #include <string_view>
 #include <unordered_map>
 
+namespace winfer::cuda {
+class CudaBackend;
+} // namespace winfer::cuda
+
 namespace winfer {
 class ComputePool;
 struct JitKernels;
@@ -24,7 +28,8 @@ namespace winfer::vk {
 enum class GpuMode {
     Auto = 0, // Use GPU only when discrete or calibrated faster than CPU for prefill
     Vk   = 1, // Force Vulkan compute backend when available
-    Off  = 2, // Pure CPU execution (never loads vulkan-1.dll)
+    Off  = 2, // Pure CPU execution (never loads vulkan-1.dll / CUDA)
+    Cuda = 3, // Force the CUDA backend (NVIDIA); Auto tries CUDA first, then Vulkan
 };
 
 inline const char* gpu_mode_name(GpuMode m) {
@@ -32,6 +37,7 @@ inline const char* gpu_mode_name(GpuMode m) {
     case GpuMode::Auto: return "auto";
     case GpuMode::Vk:   return "vk";
     case GpuMode::Off:  return "off";
+    case GpuMode::Cuda: return "cuda";
     }
     return "auto";
 }
@@ -40,6 +46,7 @@ inline bool parse_gpu_mode(std::string_view s, GpuMode& out) {
     if (s == "auto") { out = GpuMode::Auto; return true; }
     if (s == "vk" || s == "vulkan") { out = GpuMode::Vk; return true; }
     if (s == "off" || s == "cpu" || s == "none") { out = GpuMode::Off; return true; }
+    if (s == "cuda" || s == "nvidia") { out = GpuMode::Cuda; return true; }
     return false;
 }
 
@@ -61,7 +68,7 @@ struct VkDeviceInfo {
 // Zero-SDK Vulkan compute backend (dynamically loads vulkan-1.dll, emits in-memory SPIR-V).
 class GpuVkBackend {
 public:
-    GpuVkBackend() = default;
+    GpuVkBackend();
     ~GpuVkBackend();
 
     GpuVkBackend(const GpuVkBackend&) = delete;
@@ -85,7 +92,7 @@ public:
     bool should_dispatch_q8(size_t M, size_t N, size_t K) const {
         if (!ready_ || mode_ == GpuMode::Off) return false;
         if ((K & 31) != 0 || M == 0 || N == 0 || K == 0) return false;
-        if (mode_ == GpuMode::Vk) return M >= 16;
+        if (mode_ == GpuMode::Vk || mode_ == GpuMode::Cuda) return M >= 16;
         // Auto: only offload meaningful prefill batches when discrete or calibrated faster
         return auto_q8_enabled_ && M >= 32;
     }
@@ -105,7 +112,10 @@ public:
     // Clears cached device weight buffers (e.g. if model weights are unloaded/reused).
     void clear_weight_cache();
 
-    uint64_t dispatch_count() const { return dispatch_count_; }
+    uint64_t dispatch_count() const;
+
+    // True when matmuls run on the CUDA backend (NVIDIA) instead of Vulkan.
+    bool using_cuda() const { return cuda_ != nullptr; }
 
 private:
     struct BufferSlot {
@@ -156,6 +166,7 @@ private:
                                   uint32_t gx, uint32_t gy);
 
     void* dll_ = nullptr; // HMODULE
+    std::unique_ptr<cuda::CudaBackend> cuda_; // set when an NVIDIA GPU took over (GpuMode Auto/Cuda)
     bool ready_ = false;
     GpuMode mode_ = GpuMode::Auto;
     bool auto_q8_enabled_ = false;

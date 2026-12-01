@@ -12,6 +12,7 @@
 #include "models/qwen35.hpp"
 #include "app/server.hpp"
 #include "win32_io/io_engine.hpp"
+#include "gpu_cuda/cuda_backend.hpp"
 #include "gpu_vk/vk_backend.hpp"
 
 #include "platform/os.hpp"
@@ -78,7 +79,17 @@ int cmd_probe() {
                     s.budget_vram / (1024.0 * 1024 * 1024));
     }
 
+    {
+        cuda::CudaBackend cb;
+        if (auto cr = cb.init(); cr) {
+            std::printf("CUDA GPU  : %s\n", cb.describe().c_str());
+        } else {
+            std::printf("CUDA GPU  : unavailable (%s)\n", cr.error().message.c_str());
+        }
+    }
+
     vk::GpuVkBackend vkb;
+    vkb.set_mode(vk::GpuMode::Vk); // report the Vulkan device itself (Auto would hand an NVIDIA GPU to CUDA)
     if (vkb.init()) {
         const auto& vi = vkb.info();
         std::printf("Vulkan GPU: %s (vendor=0x%04x, dev=0x%04x, api=%u.%u.%u, discrete=%d, uma=%d, vram=%llu MiB, max_ssbo=%llu MiB)\n",
@@ -229,7 +240,7 @@ Qwen35MemMode parse_mem_mode_flag(std::string_view s) {
 vk::GpuMode parse_gpu_flag(std::string_view s) {
     vk::GpuMode m = vk::GpuMode::Auto;
     if (!vk::parse_gpu_mode(s, m)) {
-        std::fprintf(stderr, "Unknown --gpu mode '%.*s' (expected auto|vk|off), using auto\n",
+        std::fprintf(stderr, "Unknown --gpu mode '%.*s' (expected auto|cuda|vk|off), using auto\n",
                      static_cast<int>(s.size()), s.data());
         return vk::GpuMode::Auto;
     }
@@ -317,7 +328,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--speculate") speculate = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
         return 1;
     }
 
@@ -651,7 +662,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--profile") profile = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--moe-spec] [--mtp] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--moe-cache-mb N] [--moe-spec] [--mtp] [--profile]\n");
         return 1;
     }
 
@@ -1309,8 +1320,8 @@ int main(int argc, char** argv) {
                     "  unpack <model.packed> <out.gguf>\n"
                     "  bench-io <large_file>\n"
                     "  bench-hw\n"
-                    "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--speculate] [--no-mtp] [--profile]\n"
-                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--mtp] [--profile]\n");
+                    "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--speculate] [--no-mtp] [--profile]\n"
+                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|cuda|vk|off] [--mtp] [--profile]\n");
         return 0;
     }
     std::string cmd = argv[1];

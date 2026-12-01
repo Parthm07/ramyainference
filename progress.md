@@ -333,3 +333,13 @@ Results under WSL2 (Ubuntu 26.04, GCC 15.2, 7 GB RAM): all 7 suites pass. Highli
 
 Finding: Qwen3.5-0.8B's greedy text is not stable across platforms even for llama.cpp b12669 itself (Windows/MSVC and Linux/GCC+glibc print different continuations from the same prompt), because the model sits on near-ties that flip with last-bit libm/compiler differences. On Linux, test 1b therefore teacher-forces llama.cpp's own Linux output: 61/64 tokens are our argmax and the other 3 are near-ties (worst logit gap 0.14). Tried and dropped: double-precision "deterministic" exp/tanh/log1p — it made Windows and Linux agree with each other but broke the byte-exact Windows parity with llama.cpp (which uses the platform libm).
 
+### 2026-12-01 (night) — CUDA backend, stage 1 (unvalidated on hardware)
+
+- `src/gpu_cuda/cuda_driver.*`: CUDA driver API loaded at run time (`nvcuda.dll` / `libcuda.so.1`); no toolkit dependency.
+- `src/gpu_cuda/kernels/matmul.cu` → `kernels_ptx.inc` via `scripts/gen_cuda_ptx.py` (NVRTC + ptxas from pip wheels): `q8p8_gemm` (64x64 tiles over the P_ROWPANEL8 Q8_0 layout, dequantize-on-load), `q8p8_gemv` (warp per row, up to 8 activation rows), `f32_gemm`. compute_75 PTX; ptxas OK for sm_75/80/86/89/90/120 (32–79 registers, 17 KB smem).
+- `src/gpu_cuda/cuda_backend.*`: best-device pick, PTX JIT, VRAM-budgeted LRU weight cache, pinned staging. Wired in behind the existing GPU front-end: `GpuMode::Cuda` (`--gpu cuda`); `auto` tries CUDA first, then Vulkan. `probe` reports CUDA and Vulkan separately.
+- `tests/test_cuda.cpp`: all kernels vs a CPU reference (partial panels, odd M, M = 1..8 GEMV, K % 32 != 0 for F32) + GB/s vs theoretical peak; skips without an NVIDIA GPU.
+- `notebooks/colab_ramyainference.ipynb`: build, `test_cuda`, Linux correctness gates, CPU vs CUDA benchmarks, optional llama.cpp CUDA comparison.
+
+Not yet verified: kernel correctness and speed on a real NVIDIA GPU (none on the dev machine). Both builds skip CUDA cleanly; all 7 suites still pass on Windows and Linux.
+

@@ -1,4 +1,5 @@
 #include "gpu_vk/vk_backend.hpp"
+#include "gpu_cuda/cuda_backend.hpp"
 #include "gpu_vk/spirv_emit.hpp"
 #include "core/packed_format.hpp"
 #include "core/thread_pool.hpp"
@@ -65,6 +66,8 @@ uint64_t largest_device_local_mb(const VkPhysicalDeviceMemoryProperties& mp) {
 
 } // namespace
 
+GpuVkBackend::GpuVkBackend() = default;
+
 GpuVkBackend::~GpuVkBackend() {
     shutdown();
 }
@@ -103,6 +106,25 @@ int32_t GpuVkBackend::find_memory_type(uint32_t type_bits,
 Result<void> GpuVkBackend::init() {
     std::lock_guard<std::mutex> lk(mu_);
     if (ready_) return Result<void>();
+
+    // NVIDIA: prefer the CUDA backend (Auto or forced); fall back to Vulkan only in Auto.
+    if (mode_ == GpuMode::Auto || mode_ == GpuMode::Cuda) {
+        auto cb = std::make_unique<cuda::CudaBackend>();
+        auto cr = cb->init();
+        if (cr) {
+            const auto& ci = cb->info();
+            info_ = VkDeviceInfo{};
+            info_.device_name = cb->describe();
+            info_.vendor_id = 0x10DE;
+            info_.is_discrete = !ci.integrated;
+            info_.is_uma = ci.integrated;
+            info_.device_local_mb = ci.vram_bytes >> 20;
+            cuda_ = std::move(cb);
+            ready_ = true;
+            return Result<void>();
+        }
+        if (mode_ == GpuMode::Cuda) return cr;
+    }
 
 #ifdef _WIN32
     HMODULE mod = LoadLibraryW(L"vulkan-1.dll");
@@ -451,6 +473,7 @@ Result<void> GpuVkBackend::init() {
 void GpuVkBackend::shutdown() {
     ready_ = false;
     auto_q8_enabled_ = false;
+    cuda_.reset();
 
     for (auto& kv : w_cache_) {
         free_buffer(kv.second.dev);
@@ -837,6 +860,7 @@ Result<void> GpuVkBackend::matmul_f32(const float* X, const float* W, float* Y,
     std::lock_guard<std::mutex> lk(mu_);
     if (!ready_) return fail("vulkan: backend not initialized");
     if (M == 0 || N == 0 || K == 0) return Result<void>();
+    if (cuda_) return cuda_->matmul_f32(X, W, Y, M, N, K, static_weight);
 
     const uint64_t x_bytes = uint64_t(M) * K * sizeof(float);
     if (auto r = ensure_io_buffer(buf_x_, x_bytes, false); !r) return r;
@@ -892,6 +916,7 @@ Result<void> GpuVkBackend::matmul_q8_0_panel8(const float* X, const uint8_t* W_p
     if (!ready_) return fail("vulkan: backend not initialized");
     if ((K & 31u) != 0) return fail("vulkan: Q8_0 matmul requires K multiple of 32");
     if (M == 0 || N == 0 || K == 0) return Result<void>();
+    if (cuda_) return cuda_->matmul_q8_0_panel8(X, W_panel8, Y, M, N, K, static_weight);
 
     const uint32_t n_kb = K / 32u;
     const uint64_t full_panel_bytes = uint64_t(n_kb) * 8ull * 34ull;
@@ -949,8 +974,13 @@ Result<void> GpuVkBackend::matmul_q8_0_panel8(const float* X, const uint8_t* W_p
     return Result<void>();
 }
 
+uint64_t GpuVkBackend::dispatch_count() const {
+    return cuda_ ? cuda_->dispatch_count() : dispatch_count_;
+}
+
 void GpuVkBackend::clear_weight_cache() {
     std::lock_guard<std::mutex> lk(mu_);
+    if (cuda_) cuda_->clear_weight_cache();
     for (auto& kv : w_cache_) {
         free_buffer(kv.second.dev);
     }
@@ -1061,7 +1091,7 @@ bool calibrate_gpu_for_q8(GpuVkBackend& gpu, const JitKernels& jk, ComputePool& 
     if (di.is_discrete) {
         gpu.set_auto_q8_enabled(true);
         if (status_out) {
-            *status_out = di.device_name + " (discrete, vk prefill ON)";
+            *status_out = di.device_name + (gpu.using_cuda() ? " (discrete, cuda prefill ON)" : " (discrete, vk prefill ON)");
         }
         return true;
     }
@@ -1139,10 +1169,10 @@ Result<void> init_gpu_backend(std::unique_ptr<GpuVkBackend>& slot, GpuMode mode,
             return r;
         }
     }
-    if (mode == GpuMode::Vk) {
+    if (mode == GpuMode::Vk || mode == GpuMode::Cuda) {
         slot->set_auto_q8_enabled(true);
         if (status_out) {
-            *status_out = slot->info().device_name + " (vk forced)";
+            *status_out = slot->info().device_name + (mode == GpuMode::Cuda ? " (cuda forced)" : " (vk forced)");
         }
     } else {
         if (!calibrate_gpu_for_q8(*slot, jk, pool, status_out)) {

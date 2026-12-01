@@ -1184,7 +1184,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         if (auto mr = init_moe_runtime(cfg, total_hot_weights + kv_bytes + state_bytes); !mr) return mr.error();
     }
 
-    if (cfg.gpu_mode == vk::GpuMode::Vk) {
+    if (cfg.gpu_mode == vk::GpuMode::Vk || cfg.gpu_mode == vk::GpuMode::Cuda) {
         gpu_init_attempted_ = true;
         (void)vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
     } else if (cfg.gpu_mode == vk::GpuMode::Off) {

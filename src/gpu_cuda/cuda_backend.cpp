@@ -1,0 +1,249 @@
+#include "gpu_cuda/cuda_backend.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace winfer::cuda {
+
+namespace {
+#include "gpu_cuda/kernels_ptx.inc"
+} // namespace
+
+CudaBackend::~CudaBackend() {
+    shutdown();
+}
+
+Result<void> CudaBackend::check(CUresult r, const char* what) const {
+    if (r == CUDA_SUCCESS) return {};
+    return fail(std::string("cuda: ") + what + " failed: " + error_string(*api_, r));
+}
+
+Result<void> CudaBackend::make_current() const {
+    return check(api_->cuCtxSetCurrent(ctx_), "cuCtxSetCurrent");
+}
+
+Result<void> CudaBackend::init() {
+    shutdown();
+    std::string why;
+    api_ = load_driver(&why);
+    if (!api_) return fail("cuda: " + why);
+
+    int n = 0;
+    if (auto r = check(api_->cuDeviceGetCount(&n), "cuDeviceGetCount"); !r) return r;
+    if (n <= 0) return fail("cuda: no NVIDIA GPU found");
+
+    // Pick the GPU with the most memory bandwidth x SMs (discrete over integrated).
+    double best_score = -1.0;
+    for (int i = 0; i < n; ++i) {
+        CUdevice d = 0;
+        if (api_->cuDeviceGet(&d, i) != CUDA_SUCCESS) continue;
+        CudaDeviceInfo di;
+        di.ordinal = i;
+        char name[256]{};
+        api_->cuDeviceGetName(name, sizeof(name) - 1, d);
+        di.name = name;
+        auto attr = [&](int a) { int v = 0; api_->cuDeviceGetAttribute(&v, a, d); return v; };
+        di.cc_major = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
+        di.cc_minor = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
+        di.sm_count = attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
+        di.integrated = attr(CU_DEVICE_ATTRIBUTE_INTEGRATED) != 0;
+        di.l2_bytes = static_cast<uint64_t>(attr(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE));
+        const double mem_khz = attr(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE);
+        const double bus_bits = attr(CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH);
+        di.peak_dram_gbps = 2.0 * mem_khz * 1e3 * (bus_bits / 8.0) / 1e9; // DDR: 2 transfers per clock
+        size_t vram = 0;
+        api_->cuDeviceTotalMem(&vram, d);
+        di.vram_bytes = vram;
+        if (di.cc_major < 7 || (di.cc_major == 7 && di.cc_minor < 5)) continue; // PTX targets compute_75+
+        const double score = (di.integrated ? 0.25 : 1.0) * (di.peak_dram_gbps + 1.0) * (di.sm_count + 1);
+        if (score > best_score) {
+            best_score = score;
+            info_ = di;
+            dev_ = d;
+        }
+    }
+    if (best_score < 0) return fail("cuda: no NVIDIA GPU with compute capability >= 7.5 (Turing)");
+    api_->cuDriverGetVersion(&info_.driver_version);
+
+    if (auto r = check(api_->cuDevicePrimaryCtxRetain(&ctx_, dev_), "cuDevicePrimaryCtxRetain"); !r) return r;
+    if (auto r = make_current(); !r) return r;
+
+    // JIT the embedded PTX for this GPU (the driver caches the result on disk between runs).
+    std::vector<char> err_log(8192, 0);
+    int opts[2] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
+    void* vals[2] = {err_log.data(), reinterpret_cast<void*>(static_cast<uintptr_t>(err_log.size()))};
+    const CUresult lr = api_->cuModuleLoadDataEx(&mod_, kPtx_matmul, 2, opts, vals);
+    if (lr != CUDA_SUCCESS) {
+        const std::string msg = "cuda: PTX JIT failed: " + error_string(*api_, lr) + " " + err_log.data();
+        shutdown();
+        return fail(msg);
+    }
+    if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemm_, mod_, "q8p8_gemm"), "get q8p8_gemm"); !r) return r;
+    if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemv_, mod_, "q8p8_gemv"), "get q8p8_gemv"); !r) return r;
+    if (auto r = check(api_->cuModuleGetFunction(&fn_f32_gemm_, mod_, "f32_gemm"), "get f32_gemm"); !r) return r;
+    if (auto r = check(api_->cuStreamCreate(&stream_, 1 /*non-blocking*/), "cuStreamCreate"); !r) return r;
+
+    size_t free_b = 0, total_b = 0;
+    api_->cuMemGetInfo(&free_b, &total_b);
+    // Weight cache may use free VRAM minus a reserve for activations, the display and other processes.
+    const uint64_t reserve = std::max<uint64_t>(512ull << 20, total_b / 10);
+    cache_budget_ = free_b > reserve ? free_b - reserve : 0;
+    ready_ = true;
+    return {};
+}
+
+void CudaBackend::shutdown() {
+    if (!api_) return;
+    if (ctx_) api_->cuCtxSetCurrent(ctx_);
+    clear_weight_cache();
+    for (DevBuf* b : {&x_buf_, &y_buf_, &w_scratch_}) {
+        if (b->ptr) api_->cuMemFree(b->ptr);
+        *b = DevBuf{};
+    }
+    if (host_stage_) api_->cuMemFreeHost(host_stage_);
+    host_stage_ = nullptr;
+    host_stage_bytes_ = 0;
+    if (stream_) api_->cuStreamDestroy(stream_);
+    stream_ = nullptr;
+    if (mod_) api_->cuModuleUnload(mod_);
+    mod_ = nullptr;
+    if (ctx_) api_->cuDevicePrimaryCtxRelease(dev_);
+    ctx_ = nullptr;
+    ready_ = false;
+}
+
+std::string CudaBackend::describe() const {
+    char buf[384];
+    std::snprintf(buf, sizeof(buf), "%s (CUDA sm_%d%d, %d SMs, %.1f GiB, ~%.0f GB/s, driver %d.%d)",
+                  info_.name.c_str(), info_.cc_major, info_.cc_minor, info_.sm_count,
+                  info_.vram_bytes / (1024.0 * 1024.0 * 1024.0), info_.peak_dram_gbps,
+                  info_.driver_version / 1000, (info_.driver_version % 1000) / 10);
+    return buf;
+}
+
+Result<void> CudaBackend::ensure(DevBuf& b, size_t bytes) {
+    if (b.bytes >= bytes) return {};
+    if (b.ptr) api_->cuMemFree(b.ptr);
+    b = DevBuf{};
+    const size_t want = std::max<size_t>(bytes, 1u << 20);
+    if (auto r = check(api_->cuMemAlloc(&b.ptr, want), "cuMemAlloc"); !r) return r;
+    b.bytes = want;
+    return {};
+}
+
+Result<void> CudaBackend::ensure_host(size_t bytes) {
+    if (host_stage_bytes_ >= bytes) return {};
+    if (host_stage_) api_->cuMemFreeHost(host_stage_);
+    host_stage_ = nullptr;
+    const size_t want = std::max<size_t>(bytes, 4u << 20);
+    if (auto r = check(api_->cuMemAllocHost(&host_stage_, want), "cuMemAllocHost"); !r) return r;
+    host_stage_bytes_ = want;
+    return {};
+}
+
+void CudaBackend::clear_weight_cache() {
+    if (!api_) return;
+    for (auto& kv : cache_) api_->cuMemFree(kv.second.buf.ptr);
+    cache_.clear();
+    lru_.clear();
+    cache_bytes_ = 0;
+}
+
+Result<CUdeviceptr> CudaBackend::weight_on_device(const void* host, size_t bytes, bool static_weight) {
+    if (static_weight) {
+        auto it = cache_.find(host);
+        if (it != cache_.end() && it->second.buf.bytes == bytes) {
+            lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+            return it->second.buf.ptr;
+        }
+        if (bytes <= cache_budget_) {
+            while (cache_bytes_ + bytes > cache_budget_ && !lru_.empty()) { // evict least recently used
+                const void* victim = lru_.back();
+                auto vit = cache_.find(victim);
+                cache_bytes_ -= vit->second.buf.bytes;
+                api_->cuMemFree(vit->second.buf.ptr);
+                cache_.erase(vit);
+                lru_.pop_back();
+            }
+            CUdeviceptr p = 0;
+            if (api_->cuMemAlloc(&p, bytes) == CUDA_SUCCESS) {
+                if (auto r = check(api_->cuMemcpyHtoDAsync(p, host, bytes, stream_), "upload weight"); !r) {
+                    api_->cuMemFree(p);
+                    return r.error();
+                }
+                lru_.push_front(host);
+                cache_[host] = CachedWeight{DevBuf{p, bytes}, lru_.begin()};
+                cache_bytes_ += bytes;
+                return p;
+            }
+        }
+    }
+    // Uncached (dynamic or over budget): stream through a scratch buffer.
+    if (auto r = ensure(w_scratch_, bytes); !r) return r.error();
+    if (auto r = check(api_->cuMemcpyHtoDAsync(w_scratch_.ptr, host, bytes, stream_), "upload weight"); !r) {
+        return r.error();
+    }
+    return w_scratch_.ptr;
+}
+
+Result<void> CudaBackend::run_matmul(CUfunction gemm, CUfunction gemv, const float* X, CUdeviceptr w, float* Y,
+                                     uint32_t M, uint32_t N, uint32_t K) {
+    const size_t x_bytes = size_t(M) * K * sizeof(float);
+    const size_t y_bytes = size_t(M) * N * sizeof(float);
+    if (auto r = ensure(x_buf_, x_bytes); !r) return r;
+    if (auto r = ensure(y_buf_, y_bytes); !r) return r;
+    if (auto r = ensure_host(std::max(x_bytes, y_bytes)); !r) return r;
+    std::memcpy(host_stage_, X, x_bytes);
+    if (auto r = check(api_->cuMemcpyHtoDAsync(x_buf_.ptr, host_stage_, x_bytes, stream_), "upload X"); !r) return r;
+
+    if (M >= 4 || !gemv) {
+        CUdeviceptr xp = x_buf_.ptr, yp = y_buf_.ptr;
+        void* args[] = {&xp, &w, &yp, &M, &N, &K};
+        const unsigned gx = (N + 63) / 64, gy = (M + 63) / 64;
+        if (auto r = check(api_->cuLaunchKernel(gemm, gx, gy, 1, 256, 1, 1, 0, stream_, args, nullptr), "launch gemm"); !r) {
+            return r;
+        }
+    } else {
+        // One warp per output row, up to 8 activation rows per launch.
+        for (uint32_t m0 = 0; m0 < M; m0 += 8) {
+            uint32_t mc = std::min<uint32_t>(8, M - m0);
+            CUdeviceptr xp = x_buf_.ptr + size_t(m0) * K * sizeof(float);
+            CUdeviceptr yp = y_buf_.ptr + size_t(m0) * N * sizeof(float);
+            void* args[] = {&xp, &w, &yp, &mc, &N, &K};
+            const unsigned blocks = (N + 7) / 8; // 8 warps per 256-thread block
+            if (auto r = check(api_->cuLaunchKernel(gemv, blocks, 1, 1, 256, 1, 1, 0, stream_, args, nullptr), "launch gemv"); !r) {
+                return r;
+            }
+        }
+    }
+    if (auto r = check(api_->cuMemcpyDtoHAsync(host_stage_, y_buf_.ptr, y_bytes, stream_), "download Y"); !r) return r;
+    if (auto r = check(api_->cuStreamSynchronize(stream_), "cuStreamSynchronize"); !r) return r;
+    std::memcpy(Y, host_stage_, y_bytes);
+    ++dispatches_;
+    return {};
+}
+
+Result<void> CudaBackend::matmul_q8_0_panel8(const float* X, const uint8_t* W_panel8, float* Y, uint32_t M,
+                                             uint32_t N, uint32_t K, bool static_weight) {
+    if (!ready_) return fail("cuda: backend not ready");
+    if ((K & 31u) != 0 || M == 0 || N == 0) return fail("cuda: q8 matmul needs K % 32 == 0 and M, N > 0");
+    if (auto r = make_current(); !r) return r;
+    const size_t w_bytes = size_t(N) * (K / 32) * 34;
+    auto w = weight_on_device(W_panel8, w_bytes, static_weight);
+    if (!w) return w.error();
+    return run_matmul(fn_q8p8_gemm_, fn_q8p8_gemv_, X, *w, Y, M, N, K);
+}
+
+Result<void> CudaBackend::matmul_f32(const float* X, const float* W, float* Y, uint32_t M, uint32_t N, uint32_t K,
+                                     bool static_weight) {
+    if (!ready_) return fail("cuda: backend not ready");
+    if (M == 0 || N == 0 || K == 0) return fail("cuda: empty matmul");
+    if (auto r = make_current(); !r) return r;
+    auto w = weight_on_device(W, size_t(N) * K * sizeof(float), static_weight);
+    if (!w) return w.error();
+    return run_matmul(fn_f32_gemm_, nullptr, X, *w, Y, M, N, K);
+}
+
+} // namespace winfer::cuda

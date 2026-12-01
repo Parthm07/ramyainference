@@ -611,7 +611,7 @@ Result<void> Inkling2Model::load(const std::wstring& model_path, const Inkling2R
 
     logits_buf_.resize(cfg_.vocab_unpadded);
     last_h_.resize(cfg_.n_embd);
-    if (cfg.gpu_mode == vk::GpuMode::Vk) {
+    if (cfg.gpu_mode == vk::GpuMode::Vk || cfg.gpu_mode == vk::GpuMode::Cuda) {
         gpu_init_attempted_ = true;
         (void)vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
     } else if (cfg.gpu_mode == vk::GpuMode::Off) {
