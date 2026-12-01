@@ -23,7 +23,7 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 | **Qwen3.5-0.8B** | `qwen35` / Q4_K_M | `pp512` / `tg128` | **514.87** / **67.47 t/s** | 350.06 / 57.45 t/s | **+47% / +17%** |
 | **Qwen3.5-0.8B** | `qwen35` / `Q8_0` | `pp512` / `tg128` | **394.09** / **51.70 t/s** | 238.80 / 41.69 t/s | **+65% / +24%** |
 | **Qwen3.5-0.8B** (long context) | `qwen35` / Q4_K_M | `pp512` / `tg32` `@ d4096` | **315–354** / **49.34 t/s** | 220–233 / 40.46 t/s | **+35–50% / +22%** |
-| **Qwen3-8B** (long context) | `qwen3` / Q4_K_M | `pp512` / `tg32` `@ d2048` | **28.83** / **6.24 t/s** | 25.31 / 5.51 t/s | **+14% / +13%** |
+| **Qwen3-8B** (long context) | `qwen3` / Q4_K_M | `pp512` / `tg32` `@ d2048` | **28.83–32.21** / **6.24–7.37 t/s** | 23.28–25.31 / 5.51–5.56 t/s | **+14–38% / +13–33%** |
 
 - **Quality & Correctness Gates (7/7 test binaries passed):** Bonsai 27B (`PQ2_0` and `PTQ1_0`), `Qwen3-8B-Q4_K_M`, `Qwen3.5-0.8B-Q8_0`, `Qwen3-0.6B-Q8_0`, and `Inkling-2-Mini` (`24/24` tok) greedy outputs match reference engines, and Vulkan `--gpu vk` is 20/20 token-identical to CPU `--gpu off`.
 - **Supported Formats:** `Q8_0`, `Q4_0`, `PQ2_0`, `PTQ1_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, `F32`/`BF16`.
