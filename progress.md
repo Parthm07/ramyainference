@@ -361,3 +361,9 @@ GSM8K-style x6 (greedy, thinking): 6/6 at T=1, 2, 3; mean thinking tokens 139 / 
 - Bonsai 27B PTQ1_0, 200-token reasoning decode, one run each: T=2 + Bonsai MTP 127/257 accepted; tuned head 118/281 (pre-norm) and 121/275 (post-norm), 4.74 / 4.81 t/s; T=1 + tuned head 117/290 vs Bonsai MTP 127/264. The tuned head (calibrated on full-precision Qwen3.8 states) is worse than Bonsai's own ternary head on Bonsai, and each draft step reads 451 MB instead of a ternary layer, so it stays opt-in.
 - Repeated alternating runs (Bonsai MTP): T=2 MTP 4.76 / 4.79 t/s, T=2 no-spec 3.58 / 3.81, T=1 MTP 7.11 / 5.59 (thermal variance on this laptop is +-15%; an earlier single T=2 MTP reading of 6.21 t/s was an outlier).
 
+### 2026-12-02 — Native PTQ1_0 (base-3) CPU kernel: measured, rejected
+
+Bonsai decode profile (PTQ1_0 repacked to 2-bit PQ2 panels, 6.9 GB read per token): 179 ms/token = FFN 109 + DeltaNet 51 + attention 13 + LM head 7 ms; ~38 GB/s effective, ~70% of this laptop's ~54 GB/s (ceiling ~8 t/s for the 2-bit layout). Pinned vs memory-mapped layers cost the same once the file is cached (2.70 vs 2.75 ms/layer), so pinning more of the model does not help.
+
+Research decision D3 asked whether decoding PTQ1_0 natively (1.75 bpw, 5.70 GB/token, 21% fewer bytes) beats the lossless 2-bit repack. Micro-benchmark on the Bonsai FFN shape (17408 x 5120, M = 1, AVX-VNNI intrinsics, 2 rows per 256-bit op, trit = (v > 85) + (v > 170) with v = q * 3^n mod 256): correct (rel err 1.8e-7) but 1.06-1.48 ms (13-18 GB/s) vs 0.46-0.69 ms (35-52 GB/s) for the current PQ2 panels — 1.8-2.3x slower; one thread decodes only 4.3 GB/s of base-3 data, so decode would become compute-bound on 4P+4E AVX2 cores. Rejected for the CPU. Base-3 decoding is cheap on GPUs, where the 21% smaller layout also saves VRAM (5.7 vs 6.9 GB for Bonsai), so the native layout is a candidate for the CUDA path.
+
