@@ -286,7 +286,7 @@ int cmd_run(int argc, char** argv) {
     bool force_generic = false;
     uint32_t moe_cache_mb = 0;
     uint32_t moe_cache_slots = 0;
-    bool moe_spec = true;
+    bool moe_spec = false; // look-ahead expert prefetch is opt-in: measured net loss (see progress.md)
     vk::GpuMode gpu_mode = vk::GpuMode::Auto;
 
     for (int i = 2; i < argc; ++i) {
@@ -308,13 +308,14 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--moe-cache-mb" && i + 1 < argc) moe_cache_mb = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--moe-cache-slots" && i + 1 < argc) moe_cache_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-moe-spec") moe_spec = false;
+        else if (a == "--moe-spec") moe_spec = true;
         else if (a == "--mtp-steps" && i + 1 < argc) mtp_steps = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-mtp") use_mtp = false;
         else if (a == "--profile") profile = true;
         else if (a == "--speculate") speculate = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--no-moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
         return 1;
     }
 
@@ -596,7 +597,7 @@ int cmd_bench(int argc, char** argv) {
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
     uint32_t moe_cache_mb = 0;
     uint32_t moe_cache_slots = 0;
-    bool moe_spec = true;
+    bool moe_spec = false; // look-ahead expert prefetch is opt-in: measured net loss (see progress.md)
     vk::GpuMode gpu_mode = vk::GpuMode::Auto;
 
     for (int i = 2; i < argc; ++i) {
@@ -613,12 +614,13 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--moe-cache-mb" && i + 1 < argc) moe_cache_mb = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--moe-cache-slots" && i + 1 < argc) moe_cache_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-moe-spec") moe_spec = false;
+        else if (a == "--moe-spec") moe_spec = true;
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--generic") force_generic = true;
         else if (a == "--profile") profile = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--no-moe-spec] [--mtp] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--moe-spec] [--mtp] [--profile]\n");
         return 1;
     }
 

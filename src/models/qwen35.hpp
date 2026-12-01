@@ -83,7 +83,7 @@ struct Qwen35RunConfig {
     uint32_t      prefill_chunk = 512; // prompt tokens per prefill pass (bounds scratch memory)
     uint32_t      moe_cache_mb = 0;    // 0 = Auto (MemoryGovernor); >0 overrides MoE expert cache budget in MiB
     uint32_t      moe_cache_slots = 0; // 0 = Auto from moe_cache_mb; >0 forces exact slot count (testing)
-    bool          moe_spec_prefetch = true; // P2 speculative look-ahead expert prefetch before next layer attn
+    bool          moe_spec_prefetch = false; // P2 look-ahead expert prefetch; opt-in (--moe-spec), measured net loss by default
     bool          profile = false;
     vk::GpuMode   gpu_mode = vk::GpuMode::Auto;
 };

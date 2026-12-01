@@ -69,7 +69,7 @@ struct Inkling2RunConfig {
     bool         enable_timing = false;
     uint32_t     moe_cache_mb = 0;
     uint32_t     moe_cache_slots = 0;
-    bool         moe_spec_prefetch = true;
+    bool         moe_spec_prefetch = false; // opt-in (--moe-spec): mispredicted reads cost more than hits save
     std::wstring packed_override;
     vk::GpuMode  gpu_mode = vk::GpuMode::Auto;
 };

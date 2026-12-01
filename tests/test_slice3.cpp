@@ -628,6 +628,7 @@ bool test_synthetic_moe(GGMLType expert_type) {
         Qwen35RunConfig ccfg = cfg;
         ccfg.mem_mode = Qwen35MemMode::HybridMap;
         ccfg.moe_cache_slots = 4;
+        ccfg.moe_spec_prefetch = true; // keep covering the (opt-in) look-ahead prefetch path
         ccfg.profile = true;
         Qwen35Model mc;
         auto clr = mc.load(gguf_path, ccfg);
@@ -819,6 +820,7 @@ bool test_synthetic_qwen35moe() {
         Qwen35RunConfig ccfg = cfg;
         ccfg.mem_mode = Qwen35MemMode::HybridMap;
         ccfg.moe_cache_slots = 4;
+        ccfg.moe_spec_prefetch = true; // keep covering the (opt-in) look-ahead prefetch path
         ccfg.profile = true;
         Qwen35Model mc;
         CHECK(static_cast<bool>(mc.load(gguf_path, ccfg)), "qwen35moe cached load");
