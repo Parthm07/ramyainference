@@ -78,6 +78,30 @@ inline void store_bf16_row_avx2(const float* src, uint16_t* dst, size_t n) {
     for (; i < n; ++i) dst[i] = fp32_to_bf16(src[i]);
 }
 
+inline void vec_fmadd_scalar_avx2(float* dst, const float* src, float w, size_t n) {
+    const __m256 vw = _mm256_set1_ps(w);
+    size_t c = 0;
+    for (; c + 8 <= n; c += 8) {
+        const __m256 vd = _mm256_loadu_ps(dst + c);
+        const __m256 vs = _mm256_loadu_ps(src + c);
+        _mm256_storeu_ps(dst + c, _mm256_fmadd_ps(vs, vw, vd));
+    }
+    for (; c < n; ++c) dst[c] = std::fmaf(src[c], w, dst[c]);
+}
+
+template <typename Fn>
+void for_each_dense_moe_tensor(Qwen35LayerWeights& lw, Fn&& fn) {
+    for (Qwen35TensorRef* r : {
+            &lw.attn_norm, &lw.post_attention_norm, &lw.ffn_gate, &lw.ffn_up, &lw.ffn_down,
+            &lw.attn_qkv, &lw.attn_gate, &lw.ssm_a, &lw.ssm_dt_bias, &lw.ssm_alpha, &lw.ssm_beta,
+            &lw.ssm_conv1d, &lw.ssm_norm, &lw.ssm_out,
+            &lw.attn_q, &lw.attn_k, &lw.attn_v, &lw.attn_output, &lw.attn_q_norm, &lw.attn_k_norm,
+            &lw.nextn_enorm, &lw.nextn_hnorm, &lw.nextn_eh_proj, &lw.nextn_shared_head_norm, &lw.nextn_shared_head,
+            &lw.ffn_gate_inp, &lw.ffn_gate_inp_shexp, &lw.ffn_gate_shexp, &lw.ffn_up_shexp, &lw.ffn_down_shexp}) {
+        if (r->bytes > 0) fn(*r);
+    }
+}
+
 inline void add_inplace_avx2(ComputePool* pool, float* dst, const float* src, size_t n) {
     auto do_range = [&](size_t b, size_t e) {
         size_t i = b;
@@ -443,6 +467,7 @@ Qwen35Model::~Qwen35Model() {
 }
 
 void Qwen35Model::shutdown() {
+    moe_cache_.shutdown(gov_, io_, moe_cache_arena_);
     if (io_fd_ >= 0) {
         io_.close_file(io_fd_);
         io_fd_ = -1;
@@ -460,6 +485,8 @@ void Qwen35Model::shutdown() {
         file_h_ = nullptr;
     }
     if (!loaded_) {
+        gov_.free_arena(moe_cache_arena_);
+        gov_.free_arena(moe_dense_arena_);
         gov_.free_arena(stream_slab_[0]);
         gov_.free_arena(stream_slab_[1]);
         gov_.free_arena(state_work_arena_);
@@ -473,6 +500,8 @@ void Qwen35Model::shutdown() {
         return;
     }
     pool_.shutdown();
+    gov_.free_arena(moe_cache_arena_);
+    gov_.free_arena(moe_dense_arena_);
     gov_.free_arena(stream_slab_[0]);
     gov_.free_arena(stream_slab_[1]);
     gov_.free_arena(state_work_arena_);
@@ -536,25 +565,30 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     const GGUFFile& gf = *gf_r;
 
     const std::string arch = gf.get_str("general.architecture").value_or("");
-    if (arch != "qwen35" && arch != "qwen3" && arch != "qwen3moe") {
-        return fail("Expected general.architecture=qwen35, got '" + arch + "'");
+    if (arch != "qwen35" && arch != "qwen3" && arch != "qwen3moe" && arch != "qwen35moe") {
+        return fail("Expected general.architecture=qwen35|qwen35moe|qwen3moe|qwen3, got '" + arch + "'");
     }
 
     if (auto r = tokenizer_.load_from_gguf(gf); !r) return r.error();
 
+    cfg_.arch               = arch;
     cfg_.vocab_size         = static_cast<uint32_t>(tokenizer_.vocab_size());
     const bool dense = (arch == "qwen3" || arch == "qwen3moe");
     auto ak = [&](const char* key) { return arch + "." + key; };
-    cfg_.moe           = (arch == "qwen3moe");
-    cfg_.n_expert      = static_cast<uint32_t>(gf.get_u64(ak("expert_count")).value_or(0));
-    cfg_.n_expert_used = static_cast<uint32_t>(gf.get_u64(ak("expert_used_count")).value_or(0));
-    cfg_.n_ff_exp      = static_cast<uint32_t>(gf.get_u64(ak("expert_feed_forward_length")).value_or(0));
-    cfg_.n_layer_all        = static_cast<uint32_t>(gf.get_u64(ak("block_count")).value_or(65));
+    cfg_.moe                  = (arch == "qwen3moe" || arch == "qwen35moe");
+    cfg_.n_expert             = static_cast<uint32_t>(gf.get_u64(ak("expert_count")).value_or(0));
+    cfg_.n_expert_used        = static_cast<uint32_t>(gf.get_u64(ak("expert_used_count")).value_or(0));
+    cfg_.n_ff_exp             = static_cast<uint32_t>(gf.get_u64(ak("expert_feed_forward_length")).value_or(0));
+    cfg_.expert_weights_scale = static_cast<float>(gf.get_f64(ak("expert_weights_scale")).value_or(0.0));
+    cfg_.n_layer_all          = static_cast<uint32_t>(gf.get_u64(ak("block_count")).value_or(65));
     const uint32_t n_nextn  = static_cast<uint32_t>(gf.get_u64(ak("nextn_predict_layers")).value_or(0));
     cfg_.has_mtp            = (n_nextn > 0 && cfg_.n_layer_all > n_nextn);
     cfg_.n_layer            = cfg_.has_mtp ? (cfg_.n_layer_all - n_nextn) : cfg_.n_layer_all;
     cfg_.n_embd             = static_cast<uint32_t>(gf.get_u64(ak("embedding_length")).value_or(5120));
     cfg_.n_ff               = static_cast<uint32_t>(gf.get_u64(ak("feed_forward_length")).value_or(17408));
+    if (cfg_.moe && cfg_.n_ff_exp == 0 && cfg_.n_expert_used > 0) {
+        cfg_.n_ff_exp = cfg_.n_ff / cfg_.n_expert_used;
+    }
     cfg_.n_head             = static_cast<uint32_t>(gf.get_u64(ak("attention.head_count")).value_or(24));
     cfg_.n_head_kv          = static_cast<uint32_t>(gf.get_u64(ak("attention.head_count_kv")).value_or(4));
     cfg_.head_dim           = static_cast<uint32_t>(gf.get_u64(ak("attention.key_length")).value_or(dense ? cfg_.n_embd / cfg_.n_head : 256));
@@ -757,7 +791,8 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     // experts that are actually used (selected experts are prefetched right after routing).
     uint64_t all_layer_bytes = 0;
     for (uint32_t il = 0; il < cfg_.n_layer; ++il) all_layer_bytes += layer_groups_[il].aligned_bytes;
-    const bool moe_map_all = cfg_.moe && cfg.mem_mode != Qwen35MemMode::RamOnly && all_layer_bytes > layer_pin_budget;
+    const bool moe_map_all = cfg_.moe && cfg.mem_mode != Qwen35MemMode::RamOnly &&
+                             (all_layer_bytes > layer_pin_budget || cfg.moe_cache_mb > 0 || cfg.moe_cache_slots > 0);
     for (uint32_t il = 0; il < cfg_.n_layer && !moe_map_all; ++il) {
         const uint64_t need = layer_groups_[il].aligned_bytes;
         if (cfg.mem_mode == Qwen35MemMode::RamOnly || pinned_layer_bytes + need <= layer_pin_budget) {
@@ -772,7 +807,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     // Re-check live commit headroom and adaptively trim tail trunk pins if background commit shifted (except RamOnly)
     auto snap2 = gov_.sample();
     bool has_unpinned = (pinned_trunk < cfg_.n_layer) || (use_mtp && !mtp_pinned);
-    bool use_stream_ioring = has_unpinned && prefer_stream;
+    bool use_stream_ioring = has_unpinned && prefer_stream && !moe_map_all;
     size_t extra_stream_bytes = use_stream_ioring ? (2 * max_layer_bytes) : 0;
     if (cfg.mem_mode != Qwen35MemMode::RamOnly) {
         while (!pinned_layer_ids.empty() &&
@@ -783,7 +818,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             if (drop_il == cfg_.n_layer) mtp_pinned = false;
             else --pinned_trunk;
             has_unpinned = (pinned_trunk < cfg_.n_layer) || (use_mtp && !mtp_pinned);
-            use_stream_ioring = has_unpinned && prefer_stream;
+            use_stream_ioring = has_unpinned && prefer_stream && !moe_map_all;
             extra_stream_bytes = use_stream_ioring ? (2 * max_layer_bytes) : 0;
         }
     }
@@ -988,14 +1023,27 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             if (auto r = load_t(lw.post_attention_norm, "ffn_norm.weight"); !r) return r.error();
         }
         lw.is_moe = cfg_.moe && !is_mtp;
+        if (cfg_.moe && is_mtp) {
+            if (auto r = load_t(lw.ffn_gate_exps, "ffn_gate_exps.weight", false); !r) return r.error();
+            lw.is_moe = (lw.ffn_gate_exps.bytes > 0);
+        }
         if (lw.is_moe) {
             if (auto r = load_t(lw.ffn_gate_inp, "ffn_gate_inp.weight"); !r) return r.error();
-            if (auto r = load_t(lw.ffn_gate_exps, "ffn_gate_exps.weight"); !r) return r.error();
+            if (lw.ffn_gate_exps.bytes == 0) {
+                if (auto r = load_t(lw.ffn_gate_exps, "ffn_gate_exps.weight"); !r) return r.error();
+            }
             if (auto r = load_t(lw.ffn_up_exps, "ffn_up_exps.weight"); !r) return r.error();
             if (auto r = load_t(lw.ffn_down_exps, "ffn_down_exps.weight"); !r) return r.error();
             if (lw.ffn_gate_inp.type != GGMLType::F32 || lw.ffn_gate_exps.n_expert != cfg_.n_expert ||
                 lw.ffn_gate_exps.expert_stride == 0) {
                 return fail("Unsupported MoE layout (expect F32 router and RowPanel8-packed 3-D experts)");
+            }
+            if (auto r = load_t(lw.ffn_gate_inp_shexp, "ffn_gate_inp_shexp.weight", false); !r) return r.error();
+            if (auto r = load_t(lw.ffn_gate_shexp, "ffn_gate_shexp.weight", false); !r) return r.error();
+            if (auto r = load_t(lw.ffn_up_shexp, "ffn_up_shexp.weight", false); !r) return r.error();
+            if (auto r = load_t(lw.ffn_down_shexp, "ffn_down_shexp.weight", false); !r) return r.error();
+            if (lw.ffn_gate_shexp.bytes > 0) {
+                cfg_.n_ff_shexp = (std::max)(cfg_.n_ff_shexp, static_cast<uint32_t>(lw.ffn_gate_shexp.rows));
             }
         } else {
             if (auto r = load_t(lw.ffn_gate, "ffn_gate.weight"); !r) return r.error();
@@ -1050,7 +1098,8 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             for (const Qwen35TensorRef* r : {&lw.ffn_gate, &lw.ffn_up, &lw.ffn_down, &lw.attn_qkv, &lw.attn_gate,
                                              &lw.ssm_alpha, &lw.ssm_beta, &lw.ssm_out, &lw.attn_q, &lw.attn_k,
                                              &lw.attn_v, &lw.attn_output, &lw.nextn_eh_proj, &lw.nextn_shared_head,
-                                             &lw.ffn_gate_exps, &lw.ffn_up_exps, &lw.ffn_down_exps}) {
+                                             &lw.ffn_gate_exps, &lw.ffn_up_exps, &lw.ffn_down_exps,
+                                             &lw.ffn_gate_shexp, &lw.ffn_up_shexp, &lw.ffn_down_shexp}) {
                 chk(*r);
             }
         }
@@ -1067,7 +1116,8 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             for (const Qwen35TensorRef* r : {&lw.ffn_gate, &lw.ffn_up, &lw.ffn_down, &lw.attn_qkv, &lw.attn_gate,
                                              &lw.ssm_out, &lw.attn_q, &lw.attn_k, &lw.attn_v, &lw.attn_output,
                                              &lw.nextn_eh_proj, &lw.nextn_shared_head,
-                                             &lw.ffn_gate_exps, &lw.ffn_up_exps, &lw.ffn_down_exps}) {
+                                             &lw.ffn_gate_exps, &lw.ffn_up_exps, &lw.ffn_down_exps,
+                                             &lw.ffn_gate_shexp, &lw.ffn_up_shexp, &lw.ffn_down_shexp}) {
                 q80(*r);
             }
         }
@@ -1102,6 +1152,10 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     gdn_conv_out_.resize(cfg_.ssm_conv_channels);
     gdn_out_.resize(cfg_.ssm_d_inner);
 
+    if (moe_map_all) {
+        if (auto mr = init_moe_runtime(cfg, total_hot_weights + kv_bytes + state_bytes); !mr) return mr.error();
+    }
+
     loaded_ = true;
     load_stats_.load_ms = qpc_now_ms(qpf) - t_load0;
     return {};
@@ -1115,6 +1169,7 @@ void Qwen35Model::rebind_layer_pointers(uint32_t il, const uint8_t* group_base, 
     bind(lw.attn_norm); bind(lw.post_attention_norm);
     bind(lw.ffn_gate);  bind(lw.ffn_up); bind(lw.ffn_down);
     bind(lw.ffn_gate_inp); bind(lw.ffn_gate_exps); bind(lw.ffn_up_exps); bind(lw.ffn_down_exps);
+    bind(lw.ffn_gate_inp_shexp); bind(lw.ffn_gate_shexp); bind(lw.ffn_up_shexp); bind(lw.ffn_down_shexp);
     if (lw.is_recr) {
         bind(lw.attn_qkv); bind(lw.attn_gate); bind(lw.ssm_a); bind(lw.ssm_dt_bias);
         bind(lw.ssm_alpha); bind(lw.ssm_beta); bind(lw.ssm_conv1d);
@@ -1162,6 +1217,7 @@ Result<void> Qwen35Model::ensure_stream_layer_loaded(uint32_t il, int slab_idx, 
 }
 
 void Qwen35Model::reset_state() {
+    if (moe_cache_.has_spec_pending()) (void)moe_cache_.finish_spec(io_, UINT32_MAX, nullptr, timing_.moe_spec_hits);
     state_tokens_.clear();
     if (recr_s_curr_) std::memset(recr_s_curr_, 0, static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_ * sizeof(float));
     if (recr_conv_)   std::memset(recr_conv_, 0, static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_ * sizeof(float));
@@ -1465,12 +1521,173 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
 // Mixture-of-experts FFN (qwen3moe): softmax router -> top-k -> renormalised weights; tokens are grouped
 // per expert so each expert's matmuls run once per batch. Each token sums its experts in ascending expert
 // order, so the result per token does not depend on the batch (decode == batched verify, bit for bit).
-void Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
+Result<void> Qwen35Model::init_moe_runtime(const Qwen35RunConfig& cfg, uint64_t reserved_hot_bytes) {
+    if (!cfg_.moe || cfg_.n_layer == 0 || cfg_.n_expert == 0) return {};
+    if (io_fd_ < 0) {
+        auto fd_r = io_.open_file(packed_path_, false);
+        if (!fd_r) return fd_r.error();
+        io_fd_ = *fd_r;
+    }
+
+    // 1. Pin all dense non-expert trunk (+ optional MoE MTP) weights (attention, norms, router, shared expert)
+    //    into moe_dense_arena_ via unbuffered aligned reads so cold expert streaming never evicts dense weights.
+    struct DenseRefEntry { Qwen35TensorRef* ref; size_t arena_off; };
+    std::vector<DenseRefEntry> dense_refs;
+    size_t dense_total = 0;
+    for (uint32_t il = 0; il < cfg_.n_layer_all; ++il) {
+        if (il >= cfg_.n_layer && !load_stats_.mtp_loaded) continue;
+        if (layer_groups_[il].residency == LayerResidency::PinnedHot) continue;
+        for_each_dense_moe_tensor(layers_[il], [&](Qwen35TensorRef& r) {
+            dense_refs.push_back({&r, dense_total});
+            dense_total += static_cast<size_t>(align_up_u64(r.bytes, 64));
+        });
+    }
+    dense_total = static_cast<size_t>(align_up_u64(dense_total, 4096));
+
+    auto snap = gov_.sample();
+    if (dense_total > 0 &&
+        dense_total + (512ull << 20) <= (std::min)(snap.avail_phys, snap.budget_ram) &&
+        gov_.check_commit_safe(snap, dense_total + (512ull << 20))) {
+        auto da_r = gov_.alloc_hot_arena(dense_total, false);
+        if (da_r) {
+            moe_dense_arena_ = *da_r;
+            uint8_t* dense_base = static_cast<uint8_t*>(moe_dense_arena_.base);
+            constexpr uint64_t kScratch = 8ull * 1024 * 1024;
+            uint8_t* scratch = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, static_cast<SIZE_T>(kScratch), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (scratch) {
+                std::sort(dense_refs.begin(), dense_refs.end(), [](const DenseRefEntry& a, const DenseRefEntry& b) {
+                    return a.ref->packed_off < b.ref->packed_off;
+                });
+                size_t i = 0;
+                bool ok = true;
+                while (i < dense_refs.size() && ok) {
+                    const uint64_t off0 = dense_refs[i].ref->packed_off & ~4095ull;
+                    uint64_t end0 = align_up_u64(dense_refs[i].ref->packed_off + dense_refs[i].ref->bytes, 4096);
+                    if (end0 - off0 > kScratch) {
+                        uint64_t copied = 0;
+                        const uint64_t raw_off = dense_refs[i].ref->packed_off;
+                        const uint64_t total_b = dense_refs[i].ref->bytes;
+                        uint8_t* dst_base = dense_base + dense_refs[i].arena_off;
+                        while (copied < total_b) {
+                            const uint64_t cur = raw_off + copied;
+                            const uint64_t aoff = cur & ~4095ull;
+                            const uint64_t head = cur - aoff;
+                            const uint64_t take = (std::min)(total_b - copied, kScratch - head);
+                            const uint32_t ab = static_cast<uint32_t>(align_up_u64(head + take, 4096));
+                            if (!io_.read_aligned(io_fd_, aoff, ab, scratch)) { ok = false; break; }
+                            std::memcpy(dst_base + copied, scratch + head, static_cast<size_t>(take));
+                            copied += take;
+                        }
+                        if (ok) dense_refs[i].ref->ptr = dst_base;
+                        ++i;
+                        continue;
+                    }
+                    size_t j = i + 1;
+                    while (j < dense_refs.size()) {
+                        const uint64_t n_off0 = dense_refs[j].ref->packed_off & ~4095ull;
+                        const uint64_t n_end0 = align_up_u64(dense_refs[j].ref->packed_off + dense_refs[j].ref->bytes, 4096);
+                        if (n_off0 <= end0 + 65536 && (std::max)(end0, n_end0) - off0 <= kScratch) {
+                            end0 = (std::max)(end0, n_end0);
+                            ++j;
+                        } else {
+                            break;
+                        }
+                    }
+                    const uint32_t rbytes = static_cast<uint32_t>(end0 - off0);
+                    if (!io_.read_aligned(io_fd_, off0, rbytes, scratch)) { ok = false; break; }
+                    for (size_t k = i; k < j; ++k) {
+                        uint8_t* dst_p = dense_base + dense_refs[k].arena_off;
+                        std::memcpy(dst_p, scratch + (dense_refs[k].ref->packed_off - off0),
+                                    static_cast<size_t>(dense_refs[k].ref->bytes));
+                        dense_refs[k].ref->ptr = dst_p;
+                    }
+                    i = j;
+                }
+                VirtualFree(scratch, 0, MEM_RELEASE);
+                if (ok) {
+                    load_stats_.moe_dense_pinned = true;
+                    load_stats_.hot_bytes += dense_total;
+                    load_stats_.bytes_read += dense_total;
+                } else {
+                    for (auto& dr : dense_refs) {
+                        if (map_base_) dr.ref->ptr = map_base_ + dr.ref->packed_off;
+                    }
+                    gov_.free_arena(moe_dense_arena_);
+                }
+            }
+        }
+    }
+
+    // 2. Plan & allocate Strata++ Frequency-Protected unbuffered MoE expert cache + staging waves
+    std::vector<MoELayerSpec> specs(cfg_.n_layer_all);
+    for (uint32_t il = 0; il < cfg_.n_layer_all; ++il) {
+        if (il >= cfg_.n_layer && !load_stats_.mtp_loaded) continue;
+        const auto& L = layers_[il];
+        if (!L.is_moe) continue;
+        const Qwen35TensorRef* refs[3] = {&L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps};
+        for (int p = 0; p < 3; ++p) {
+            specs[il].off[p] = refs[p]->packed_off;
+            specs[il].stride[p] = refs[p]->expert_stride;
+        }
+    }
+    MoECacheConfig mcfg;
+    mcfg.n_layers = cfg_.n_layer_all;
+    mcfg.n_experts = cfg_.n_expert;
+    mcfg.n_expert_used = cfg_.n_expert_used;
+    mcfg.n_pieces = 3;
+    mcfg.cache_mb = cfg.moe_cache_mb;
+    mcfg.cache_slots = cfg.moe_cache_slots;
+    mcfg.reserved_hot_bytes = reserved_hot_bytes;
+    mcfg.dense_bytes = dense_total;
+
+    uint32_t n_cache = 0;
+    if (auto r = moe_cache_.init(gov_, mcfg, std::move(specs), moe_cache_arena_, n_cache); !r) return r.error();
+    if (!moe_cache_.enabled()) return {};
+
+    load_stats_.moe_cache_slots = n_cache;
+    load_stats_.moe_cache_bytes = moe_cache_arena_.size;
+    load_stats_.hot_bytes += moe_cache_arena_.size;
+    load_stats_.used_ioring = io_.capabilities().ioring_available;
+    load_stats_.active_mem_mode = "MOE_STRATA_CACHE";
+    return {};
+}
+
+void Qwen35Model::moe_spec_prefetch_next(uint32_t next_il) {
+    if (!moe_cache_.enabled() || !run_cfg_.moe_spec_prefetch || next_il >= cfg_.n_layer) return;
+    if (moe_cache_.has_spec_pending() || layer_groups_[next_il].residency == LayerResidency::PinnedHot) return;
+    const auto& L = layers_[next_il];
+    if (!L.is_moe) return;
+
+    const size_t E = cfg_.n_embd;
+    const size_t NE = cfg_.n_expert;
+    const size_t K = cfg_.n_expert_used;
+    moe_spec_norm_.resize(E);
+    rmsnorm_f32_avx2(hidden_.data(), reinterpret_cast<const float*>(L.post_attention_norm.ptr),
+                     moe_spec_norm_.data(), E, cfg_.rms_eps);
+    moe_logits_.resize(NE);
+    matmul_f32_weight(pool_, L.ffn_gate_inp, moe_spec_norm_.data(), moe_logits_.data(), 1);
+
+    std::vector<std::pair<float, int32_t>> pr(NE);
+    for (size_t e = 0; e < NE; ++e) pr[e] = {moe_logits_[e], static_cast<int32_t>(e)};
+    const size_t topk = (std::min)(K, NE);
+    std::partial_sort(pr.begin(), pr.begin() + static_cast<ptrdiff_t>(topk), pr.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    std::vector<uint32_t> top_e(topk);
+    for (size_t k = 0; k < topk; ++k) top_e[k] = static_cast<uint32_t>(pr[k].second);
+    moe_cache_.issue_spec(io_, io_fd_, next_il, top_e.data(), topk, timing_.moe_spec_issued);
+}
+
+Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
     const auto& L = layers_[il];
     const size_t E = cfg_.n_embd;
     const size_t NE = cfg_.n_expert;
     const size_t K = cfg_.n_expert_used;
     const size_t F = cfg_.n_ff_exp;
+    const bool prof = run_cfg_.profile;
+    LARGE_INTEGER fq{};
+    uint64_t qpf = 10000000ull;
+    if (prof) { QueryPerformanceFrequency(&fq); if (fq.QuadPart) qpf = static_cast<uint64_t>(fq.QuadPart); }
 
     rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(L.post_attention_norm.ptr),
                       norm_buf_.data(), M, E, cfg_.rms_eps);
@@ -1480,6 +1697,7 @@ void Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
     moe_sel_.resize(M * K);
     moe_w_.resize(M * K);
     std::vector<std::pair<float, int32_t>> pr(NE);
+    std::vector<uint8_t> used(NE, 0);
     for (size_t t = 0; t < M; ++t) {
         const float* lg = moe_logits_.data() + t * NE;
         float mx = lg[0];
@@ -1491,114 +1709,255 @@ void Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
                           [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
         float wsum = 0.0f;
         for (size_t k = 0; k < K; ++k) wsum += pr[k].first;
+        const float w_scale = (cfg_.expert_weights_scale != 0.0f && cfg_.expert_weights_scale != 1.0f)
+            ? cfg_.expert_weights_scale : 1.0f;
         for (size_t k = 0; k < K; ++k) {
             moe_sel_[t * K + k] = pr[k].second;
-            moe_w_[t * K + k] = pr[k].first / wsum;
+            moe_w_[t * K + k] = (pr[k].first / wsum) * w_scale;
+            used[static_cast<size_t>(pr[k].second)] = 1;
         }
     }
 
-    if (layer_groups_[il].residency == LayerResidency::MappedFile) {
-        std::vector<uint8_t> used(NE, 0);
-        for (size_t i = 0; i < M * K; ++i) used[static_cast<size_t>(moe_sel_[i])] = 1;
-        for (size_t e = 0; e < NE; ++e) {
-            if (!used[e]) continue;
-            for (const Qwen35TensorRef* w : {&L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps}) {
-                prefetch_va_range(w->ptr + e * w->expert_stride, static_cast<size_t>(w->expert_stride));
-            }
-        }
+    if (moe_cache_.has_spec_pending()) {
+        const double tio0 = prof ? qpc_now_ms(qpf) : 0.0;
+        if (auto r = moe_cache_.finish_spec(io_, il, &used, timing_.moe_spec_hits); !r) return r.error();
+        if (prof) timing_.moe_io_ms += qpc_now_ms(qpf) - tio0;
     }
 
-    residual_.assign(M * E, 0.0f);
-    const bool all_kq = is_kquant(L.ffn_gate_exps.type) && is_kquant(L.ffn_up_exps.type) && is_kquant(L.ffn_down_exps.type);
-    if (all_kq) {
-        // Gather tokens per routed expert (ascending expert id), then run every expert's gate+up in one
-        // parallel dispatch and every down projection in a second one.
-        struct Grp { size_t e; size_t off; size_t m; };
-        std::vector<Grp> grps;
-        moe_tok_.clear();
-        std::vector<float> wts;
-        for (size_t e = 0; e < NE; ++e) {
-            const size_t off = moe_tok_.size();
-            for (size_t t = 0; t < M; ++t)
-                for (size_t k = 0; k < K; ++k)
-                    if (moe_sel_[t * K + k] == static_cast<int32_t>(e)) { moe_tok_.push_back(static_cast<int32_t>(t)); wts.push_back(moe_w_[t * K + k]); }
-            if (moe_tok_.size() > off) grps.push_back({e, off, moe_tok_.size() - off});
-        }
-        const size_t R = moe_tok_.size(); // total (token, expert) rows
-        moe_x_.resize(R * E);
-        for (size_t j = 0; j < R; ++j) std::memcpy(moe_x_.data() + j * E, norm_buf_.data() + moe_tok_[j] * E, E * sizeof(float));
-        moe_g_.resize(R * F);
-        moe_u_.resize(R * F);
-        moe_y_.resize(R * E);
-        if (moe_acts_.size() < grps.size()) moe_acts_.resize(grps.size());
-        std::vector<KqTarget> tg;
-        tg.reserve(2 * grps.size());
-        for (size_t gi = 0; gi < grps.size(); ++gi) {
-            const Grp& g = grps[gi];
-            prepare_act_kq(act_mode_, pool_, moe_x_.data() + g.off * E, moe_acts_[gi], g.m, E, false, cfg_.hdmd_block_size, nullptr);
-            tg.push_back({L.ffn_gate_exps.ptr + g.e * L.ffn_gate_exps.expert_stride, &moe_acts_[gi], moe_g_.data() + g.off * F, E, F, L.ffn_gate_exps.type});
-            tg.push_back({L.ffn_up_exps.ptr + g.e * L.ffn_up_exps.expert_stride, &moe_acts_[gi], moe_u_.data() + g.off * F, E, F, L.ffn_up_exps.type});
-        }
-        matmul_kq_multi(pool_, jit_, tg.data(), tg.size());
-        for (size_t i2 = 0; i2 < R * F; ++i2) moe_g_[i2] = (moe_g_[i2] / (1.0f + std::exp(-moe_g_[i2]))) * moe_u_[i2];
-        tg.clear();
-        for (size_t gi = 0; gi < grps.size(); ++gi) {
-            const Grp& g = grps[gi];
-            prepare_act_kq(act_mode_, pool_, moe_g_.data() + g.off * F, moe_acts_[gi], g.m, F, false, cfg_.hdmd_block_size, nullptr);
-            tg.push_back({L.ffn_down_exps.ptr + g.e * L.ffn_down_exps.expert_stride, &moe_acts_[gi], moe_y_.data() + g.off * E, F, E, L.ffn_down_exps.type});
-        }
-        matmul_kq_multi(pool_, jit_, tg.data(), tg.size());
-        for (size_t j = 0; j < R; ++j) { // rows are in ascending expert order => fixed per-token summation order
-            float* dst = residual_.data() + moe_tok_[j] * E;
-            const float* src = moe_y_.data() + j * E;
-            const float w = wts[j];
-            for (size_t c = 0; c < E; ++c) dst[c] += w * src[c];
-        }
-        add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
-        return;
-    }
+    struct Grp { size_t e, off, m; };
+    std::vector<Grp> grps;
+    grps.reserve(M * K);
+    moe_tok_.clear();
+    std::vector<float> wts;
+    wts.reserve(M * K);
     for (size_t e = 0; e < NE; ++e) {
-        moe_tok_.clear();
-        std::vector<float> wts;
+        if (!used[e]) continue;
+        const size_t off = moe_tok_.size();
         for (size_t t = 0; t < M; ++t) {
             for (size_t k = 0; k < K; ++k) {
-                if (moe_sel_[t * K + k] == static_cast<int32_t>(e)) { moe_tok_.push_back(static_cast<int32_t>(t)); wts.push_back(moe_w_[t * K + k]); }
+                if (moe_sel_[t * K + k] == static_cast<int32_t>(e)) {
+                    moe_tok_.push_back(static_cast<int32_t>(t));
+                    wts.push_back(moe_w_[t * K + k]);
+                }
             }
         }
-        const size_t m = moe_tok_.size();
-        if (m == 0) continue;
-        moe_x_.resize(m * E);
-        for (size_t j = 0; j < m; ++j) std::memcpy(moe_x_.data() + j * E, norm_buf_.data() + moe_tok_[j] * E, E * sizeof(float));
-        prepare_act_kq(act_mode_, pool_, moe_x_.data(), moe_act_, m, E, false, cfg_.hdmd_block_size, nullptr);
+        if (moe_tok_.size() > off) grps.push_back({e, off, moe_tok_.size() - off});
+    }
+    const size_t R = moe_tok_.size();
+    const size_t n_grps = grps.size();
+    residual_.assign(M * E, 0.0f);
+    moe_g_.resize(R * F);
+    moe_u_.resize(R * F);
+    moe_y_.resize(R * E);
 
-        auto view = [&](const Qwen35TensorRef& w) {
-            Qwen35TensorRef v = w;
-            v.ptr = w.ptr + e * w.expert_stride;
-            return v;
+    const bool all_kq = is_kquant(L.ffn_gate_exps.type) && is_kquant(L.ffn_up_exps.type) && is_kquant(L.ffn_down_exps.type);
+
+    std::vector<const Q8ActBatch*> grp_in_acts(n_grps, nullptr);
+    if (all_kq) {
+        prepare_act_kq(act_mode_, pool_, norm_buf_.data(), moe_norm_q8_, M, E, false, cfg_.hdmd_block_size, nullptr);
+        if (M == 1) {
+            if (jit_.kq_nt_max > 0) ensure_kq_rl(pool_, moe_norm_q8_, jit_.kq_nt_max);
+            for (size_t gi = 0; gi < n_grps; ++gi) grp_in_acts[gi] = &moe_norm_q8_;
+        } else {
+            if (moe_acts_.size() < n_grps) moe_acts_.resize(n_grps);
+            std::vector<KqGatherGroup> gg(n_grps);
+            for (size_t gi = 0; gi < n_grps; ++gi) {
+                gg[gi] = {moe_tok_.data() + grps[gi].off, 0, grps[gi].m, &moe_acts_[gi]};
+                grp_in_acts[gi] = &moe_acts_[gi];
+            }
+            gather_q8k_groups_rl(pool_, moe_norm_q8_, jit_.kq_nt_max, gg.data(), n_grps);
+        }
+    } else {
+        prepare_act_kq(act_mode_, pool_, norm_buf_.data(), moe_act_, M, E, false, cfg_.hdmd_block_size, nullptr);
+    }
+
+    const bool has_shexp = (L.ffn_up_shexp.bytes > 0 && L.ffn_gate_shexp.bytes > 0 && L.ffn_down_shexp.bytes > 0);
+    bool shexp_done = false;
+    auto run_shared_expert = [&]() {
+        if (!has_shexp || shexp_done) return;
+        shexp_done = true;
+        moe_shexp_g_.resize(M);
+        if (L.ffn_gate_inp_shexp.bytes > 0) {
+            for (size_t t = 0; t < M; ++t) {
+                const float* x = norm_buf_.data() + t * E;
+                float dot = 0.0f;
+                if (L.ffn_gate_inp_shexp.type == GGMLType::F32) {
+                    const float* w = reinterpret_cast<const float*>(L.ffn_gate_inp_shexp.ptr);
+                    __m256 acc = _mm256_setzero_ps();
+                    size_t c = 0;
+                    for (; c + 8 <= E; c += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(w + c), _mm256_loadu_ps(x + c), acc);
+                    dot = hsum256_local(acc);
+                    for (; c < E; ++c) dot = std::fmaf(w[c], x[c], dot);
+                } else if (L.ffn_gate_inp_shexp.type == GGMLType::BF16) {
+                    const uint16_t* w = reinterpret_cast<const uint16_t*>(L.ffn_gate_inp_shexp.ptr);
+                    for (size_t c = 0; c < E; ++c) {
+                        uint32_t u = static_cast<uint32_t>(w[c]) << 16;
+                        float wf; std::memcpy(&wf, &u, 4);
+                        dot = std::fmaf(wf, x[c], dot);
+                    }
+                } else {
+                    const uint16_t* w = reinterpret_cast<const uint16_t*>(L.ffn_gate_inp_shexp.ptr);
+                    for (size_t c = 0; c < E; ++c) dot = std::fmaf(fp16_to_fp32(w[c]), x[c], dot);
+                }
+                moe_shexp_g_[t] = 1.0f / (1.0f + std::exp(-dot));
+            }
+        } else {
+            std::fill(moe_shexp_g_.begin(), moe_shexp_g_.end(), 1.0f);
+        }
+        const size_t F_sh = static_cast<size_t>(L.ffn_gate_shexp.rows);
+        const bool reuse_moe_norm = (all_kq && M == 1 && is_kquant(L.ffn_gate_shexp.type) && is_kquant(L.ffn_up_shexp.type));
+        const Q8ActBatch* sh_in = nullptr;
+        if (reuse_moe_norm) {
+            sh_in = &moe_norm_q8_;
+        } else {
+            prepare_act_kq(act_mode_, pool_, norm_buf_.data(), q8_act_, M, E, L.ffn_gate_shexp.hadamard,
+                           cfg_.hdmd_block_size, signs_for(E));
+            sh_in = &q8_act_;
+        }
+        ffn_buf_.resize((std::max)(ffn_buf_.size(), M * F_sh));
+        ffn_swiglu_qweight(jit_, pool_, L.ffn_gate_shexp, L.ffn_up_shexp, *sh_in, ffn_buf_.data());
+        prepare_act_kq(act_mode_, pool_, ffn_buf_.data(), q8_act_, M, F_sh, L.ffn_down_shexp.hadamard,
+                       cfg_.hdmd_block_size, signs_for(F_sh));
+        moe_shexp_y_.resize(M * E);
+        matmul_qweight(jit_, pool_, L.ffn_down_shexp, q8_act_, moe_shexp_y_.data());
+    };
+
+    if (moe_down_acts_.size() < n_grps) moe_down_acts_.resize(n_grps);
+
+    auto compute_subset = [&](const size_t* sub_idx, size_t n_sub, const uint8_t* const* exp_ptrs) {
+        if (n_sub == 0) return;
+        const double tc0 = prof ? qpc_now_ms(qpf) : 0.0;
+        auto ep = [&](size_t gi, int p) { return exp_ptrs[gi * 3 + p]; };
+        if (all_kq) {
+            std::vector<KqTarget> tg;
+            tg.reserve(n_sub * 2);
+            for (size_t k = 0; k < n_sub; ++k) {
+                const size_t gi = sub_idx[k];
+                const Grp& g = grps[gi];
+                tg.push_back({ep(gi, 0), grp_in_acts[gi], moe_g_.data() + g.off * F, E, F, L.ffn_gate_exps.type});
+                tg.push_back({ep(gi, 1), grp_in_acts[gi], moe_u_.data() + g.off * F, E, F, L.ffn_up_exps.type});
+            }
+            matmul_kq_multi(pool_, jit_, tg.data(), tg.size());
+            for (size_t k = 0; k < n_sub; ++k) {
+                const size_t gi = sub_idx[k];
+                const Grp& g = grps[gi];
+                vec_mul_silu_f32_avx2(moe_u_.data() + g.off * F, moe_g_.data() + g.off * F, g.m * F);
+            }
+            tg.clear();
+            if (n_sub == 1) {
+                const size_t gi = sub_idx[0];
+                const Grp& g = grps[gi];
+                prepare_act_kq(act_mode_, pool_, moe_u_.data() + g.off * F, moe_down_acts_[gi], g.m, F, false, cfg_.hdmd_block_size, nullptr);
+                tg.push_back({ep(gi, 2), &moe_down_acts_[gi], moe_y_.data() + g.off * E, F, E, L.ffn_down_exps.type});
+            } else if (n_sub == n_grps) {
+                prepare_act_kq(act_mode_, pool_, moe_u_.data(), moe_down_q8_, R, F, false, cfg_.hdmd_block_size, nullptr);
+                std::vector<KqGatherGroup> gg(n_grps);
+                for (size_t gi = 0; gi < n_grps; ++gi) {
+                    gg[gi] = {nullptr, grps[gi].off, grps[gi].m, &moe_down_acts_[gi]};
+                    tg.push_back({ep(gi, 2), &moe_down_acts_[gi], moe_y_.data() + grps[gi].off * E, F, E, L.ffn_down_exps.type});
+                }
+                gather_q8k_groups_rl(pool_, moe_down_q8_, jit_.kq_nt_max, gg.data(), n_grps);
+            } else {
+                size_t sub_rows = 0;
+                for (size_t k = 0; k < n_sub; ++k) sub_rows += grps[sub_idx[k]].m;
+                moe_sub_u_.resize(sub_rows * F);
+                std::vector<KqGatherGroup> gg;
+                gg.reserve(n_sub);
+                size_t cur_off = 0;
+                for (size_t k = 0; k < n_sub; ++k) {
+                    const size_t gi = sub_idx[k];
+                    const Grp& g = grps[gi];
+                    std::memcpy(moe_sub_u_.data() + cur_off * F, moe_u_.data() + g.off * F, g.m * F * sizeof(float));
+                    gg.push_back({nullptr, cur_off, g.m, &moe_down_acts_[gi]});
+                    tg.push_back({ep(gi, 2), &moe_down_acts_[gi], moe_y_.data() + g.off * E, F, E, L.ffn_down_exps.type});
+                    cur_off += g.m;
+                }
+                prepare_act_kq(act_mode_, pool_, moe_sub_u_.data(), moe_down_q8_, sub_rows, F, false, cfg_.hdmd_block_size, nullptr);
+                gather_q8k_groups_rl(pool_, moe_down_q8_, jit_.kq_nt_max, gg.data(), gg.size());
+            }
+            matmul_kq_multi(pool_, jit_, tg.data(), tg.size());
+        } else {
+            for (size_t k = 0; k < n_sub; ++k) {
+                const size_t gi = sub_idx[k];
+                const Grp& g = grps[gi];
+                auto view = [&](const Qwen35TensorRef& ref, const uint8_t* p) {
+                    Qwen35TensorRef v = ref; v.ptr = p; return v;
+                };
+                if (M == 1) {
+                    matmul_qweight(jit_, pool_, view(L.ffn_gate_exps, ep(gi, 0)), moe_act_, moe_g_.data() + g.off * F);
+                    matmul_qweight(jit_, pool_, view(L.ffn_up_exps,   ep(gi, 1)), moe_act_, moe_u_.data() + g.off * F);
+                    vec_mul_silu_f32_avx2(moe_u_.data() + g.off * F, moe_g_.data() + g.off * F, g.m * F);
+                    prepare_act_kq(act_mode_, pool_, moe_u_.data() + g.off * F, moe_down_acts_[gi], g.m, F, false, cfg_.hdmd_block_size, nullptr);
+                    matmul_qweight(jit_, pool_, view(L.ffn_down_exps, ep(gi, 2)), moe_down_acts_[gi], moe_y_.data() + g.off * E);
+                } else {
+                    moe_x_.resize(g.m * E);
+                    for (size_t j = 0; j < g.m; ++j) {
+                        std::memcpy(moe_x_.data() + j * E, norm_buf_.data() + moe_tok_[g.off + j] * E, E * sizeof(float));
+                    }
+                    prepare_act_kq(act_mode_, pool_, moe_x_.data(), moe_down_acts_[gi], g.m, E, false, cfg_.hdmd_block_size, nullptr);
+                    matmul_qweight(jit_, pool_, view(L.ffn_gate_exps, ep(gi, 0)), moe_down_acts_[gi], moe_g_.data() + g.off * F);
+                    matmul_qweight(jit_, pool_, view(L.ffn_up_exps,   ep(gi, 1)), moe_down_acts_[gi], moe_u_.data() + g.off * F);
+                    vec_mul_silu_f32_avx2(moe_u_.data() + g.off * F, moe_g_.data() + g.off * F, g.m * F);
+                    prepare_act_kq(act_mode_, pool_, moe_u_.data() + g.off * F, moe_down_acts_[gi], g.m, F, false, cfg_.hdmd_block_size, nullptr);
+                    matmul_qweight(jit_, pool_, view(L.ffn_down_exps, ep(gi, 2)), moe_down_acts_[gi], moe_y_.data() + g.off * E);
+                }
+            }
+        }
+        if (prof) timing_.moe_compute_ms += qpc_now_ms(qpf) - tc0;
+    };
+
+    if (!moe_cache_.enabled() || layer_groups_[il].residency == LayerResidency::PinnedHot) {
+        if (layer_groups_[il].residency == LayerResidency::MappedFile) {
+            for (const Grp& g : grps) {
+                for (const Qwen35TensorRef* w : {&L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps}) {
+                    prefetch_va_range(w->ptr + g.e * w->expert_stride, static_cast<size_t>(w->expert_stride));
+                }
+            }
+        }
+        std::vector<size_t> all_idx(n_grps);
+        std::vector<const uint8_t*> ptrs(n_grps * 3, nullptr);
+        for (size_t gi = 0; gi < n_grps; ++gi) {
+            const size_t e = grps[gi].e;
+            ptrs[gi * 3 + 0] = L.ffn_gate_exps.ptr + e * L.ffn_gate_exps.expert_stride;
+            ptrs[gi * 3 + 1] = L.ffn_up_exps.ptr   + e * L.ffn_up_exps.expert_stride;
+            ptrs[gi * 3 + 2] = L.ffn_down_exps.ptr + e * L.ffn_down_exps.expert_stride;
+            all_idx[gi] = gi;
+        }
+        compute_subset(all_idx.data(), all_idx.size(), ptrs.data());
+    } else {
+        struct CbCtx { decltype(compute_subset)* cmp; decltype(run_shared_expert)* sh; };
+        CbCtx cctx{&compute_subset, &run_shared_expert};
+        MoERunCallbacks cb{
+            [](void* ctx, const size_t* gi, size_t n, const uint8_t* const* ptrs) {
+                (*static_cast<CbCtx*>(ctx)->cmp)(gi, n, ptrs);
+            },
+            [](void* ctx) { (*static_cast<CbCtx*>(ctx)->sh)(); },
+            &cctx
         };
-        moe_g_.resize(m * F);
-        moe_u_.resize(m * F);
-        matmul_qweight(jit_, pool_, view(L.ffn_gate_exps), moe_act_, moe_g_.data());
-        matmul_qweight(jit_, pool_, view(L.ffn_up_exps), moe_act_, moe_u_.data());
-        for (size_t i = 0; i < m * F; ++i) moe_g_[i] = (moe_g_[i] / (1.0f + std::exp(-moe_g_[i]))) * moe_u_[i];
+        std::vector<uint32_t> grp_experts(n_grps);
+        for (size_t gi = 0; gi < n_grps; ++gi) grp_experts[gi] = static_cast<uint32_t>(grps[gi].e);
+        if (auto r = moe_cache_.dispatch_layer(io_, io_fd_, il, M, grp_experts.data(), n_grps, cb,
+                                               prof, qpf, timing_.moe_hits, timing_.moe_misses, timing_.moe_io_ms); !r) {
+            return r.error();
+        }
+    }
 
-        prepare_act_kq(act_mode_, pool_, moe_g_.data(), moe_act_, m, F, false, cfg_.hdmd_block_size, nullptr);
-        moe_y_.resize(m * E);
-        matmul_qweight(jit_, pool_, view(L.ffn_down_exps), moe_act_, moe_y_.data());
-        for (size_t j = 0; j < m; ++j) {
-            float* dst = residual_.data() + moe_tok_[j] * E;
-            const float* src = moe_y_.data() + j * E;
-            const float w = wts[j];
-            for (size_t c = 0; c < E; ++c) dst[c] += w * src[c];
+    run_shared_expert();
+    for (size_t j = 0; j < R; ++j) {
+        vec_fmadd_scalar_avx2(residual_.data() + moe_tok_[j] * E, moe_y_.data() + j * E, wts[j], E);
+    }
+    if (has_shexp) {
+        for (size_t t = 0; t < M; ++t) {
+            vec_fmadd_scalar_avx2(residual_.data() + t * E, moe_shexp_y_.data() + t * E, moe_shexp_g_[t], E);
         }
     }
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
+    return {};
 }
 
-void Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
+Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
     if (layers_[il].is_moe) {
-        run_moe_ffn(il, M);
-        return;
+        return run_moe_ffn(il, M);
     }
     const auto& L = layers_[il];
     const size_t E = cfg_.n_embd;
@@ -1615,6 +1974,7 @@ void Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
                                cfg_.hdmd_block_size, signs_for(F));
     matmul_qweight(jit_, pool_, L.ffn_down, q8_act_, residual_.data());
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
+    return {};
 }
 
 void Qwen35Model::run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits) {
@@ -1649,6 +2009,9 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     residual_.resize(n_tokens * E);
     norm_buf_.resize(n_tokens * E);
 
+    if (moe_cache_.has_spec_pending()) {
+        if (auto sr = moe_cache_.finish_spec(io_, UINT32_MAX, nullptr, timing_.moe_spec_hits); !sr) return sr.error();
+    }
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
 
     for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
@@ -1670,7 +2033,10 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
             if (prof) timing_.decode_attn_ms += qpc_now_ms(qpf) - ta0;
         }
         const double tf0 = prof ? qpc_now_ms(qpf) : 0.0;
-        run_ffn_layer(il, n_tokens);
+        if (auto fr = run_ffn_layer(il, n_tokens); !fr) return fr.error();
+        if (n_tokens == 1 && cfg_.moe && il + 1 < cfg_.n_layer) {
+            moe_spec_prefetch_next(il + 1);
+        }
         if (prof) {
             const double dt_now = qpc_now_ms(qpf);
             timing_.decode_ffn_ms += dt_now - tf0;
@@ -1777,7 +2143,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
                               norm_buf_.data(), n_tokens, E, cfg_.rms_eps);
             run_full_attn_layer(il, n_tokens, pos0, false);
         }
-        run_ffn_layer(il, n_tokens);
+        if (auto fr = run_ffn_layer(il, n_tokens); !fr) return fr.error();
     }
 
     // Normalize all n_tokens final hidden states & compare argmax predictions for 0..n_tokens-1
@@ -1914,7 +2280,7 @@ Result<void> Qwen35Model::mtp_catchup_and_step(const int32_t* tokens, const floa
     }
 
     run_full_attn_layer(il, n_rows, start_pos, false);
-    run_ffn_layer(il, n_rows);
+    if (auto fr = run_ffn_layer(il, n_rows); !fr) return fr.error();
 
     const float* shnorm_w = reinterpret_cast<const float*>(
         L.nextn_shared_head_norm.ptr ? L.nextn_shared_head_norm.ptr : output_norm_.ptr);

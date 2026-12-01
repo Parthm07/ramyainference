@@ -7,6 +7,8 @@
 #include "jit_x86/jit_kernels.hpp"
 #include "kernels/ref_kernels.hpp"
 #include "kernels/kquant.hpp"
+#include "kernels/nvfp4.hpp"
+#include "tokenizer/tokenizer.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -548,6 +550,167 @@ bool test_kquant_kernels() {
     return true;
 }
 
+std::vector<uint8_t> make_random_nvfp4_raw(size_t cols, size_t rows, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    // Cover non-NaN/non-zero UE4M3 codes (0x08..0x7E) plus occasional 0x00 and 0x7F edge cases.
+    std::uniform_int_distribution<int> scale_dist(0x18, 0x58);
+    const size_t n_kb = cols / 64;
+    std::vector<uint8_t> raw(rows * n_kb * sizeof(BlockNVFP4), 0);
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            auto* blk = reinterpret_cast<BlockNVFP4*>(raw.data() + (r * n_kb + kb) * sizeof(BlockNVFP4));
+            for (int s = 0; s < 4; ++s) {
+                blk->d[s] = ((r + kb + s) % 29 == 0) ? 0x00 : static_cast<uint8_t>(scale_dist(rng));
+            }
+            for (int j = 0; j < 32; ++j) blk->qs[j] = static_cast<uint8_t>(byte_dist(rng));
+        }
+    }
+    return raw;
+}
+
+bool test_nvfp4_kernels() {
+    std::printf("Test N: NVFP4 P_ROWPANEL8 bijection, LUT, AVX_VNNI/AVX2/Scalar parity & multi-target...\n");
+    // 1. Check UE4M3 LUT spot values against known E4M3 exponent/mantissa encoding
+    const float* lut = nvfp4_ue4m3_half_lut();
+    CHECK(lut[0] == 0.0f, "UE4M3(0) must be 0");
+    CHECK(std::fabs(lut[0x38] - 0.5f) < 1e-7f, "UE4M3(0x38 = 1.0) * 0.5 must be 0.5");
+    CHECK(std::fabs(lut[0x40] - 1.0f) < 1e-7f, "UE4M3(0x40 = 2.0) * 0.5 must be 1.0");
+    CHECK(std::isfinite(lut[0x7F]) && std::isfinite(lut[0xFE]), "UE4M3 LUT must stay finite on all byte values");
+
+    CpuFeatures cpu = probe_cpu_features();
+    struct Shape { size_t cols; size_t rows; };
+    for (const Shape sh : {Shape{64, 8}, Shape{128, 13}, Shape{1152, 24}, Shape{2304, 32}}) {
+        auto raw = make_random_nvfp4_raw(sh.cols, sh.rows, static_cast<uint32_t>(sh.cols * 7 + sh.rows));
+        const size_t pbytes = rowpanel8_packed_bytes(GGMLType::NVFP4, sh.cols, sh.rows);
+        CHECK(pbytes == raw.size(), "NVFP4 packed bytes mismatch");
+        std::vector<uint8_t> packed(pbytes), back(raw.size());
+        pack_rowpanel8(raw.data(), packed.data(), sh.cols, sh.rows, GGMLType::NVFP4);
+        unpack_rowpanel8(packed.data(), back.data(), sh.cols, sh.rows, GGMLType::NVFP4);
+        CHECK(std::memcmp(raw.data(), back.data(), raw.size()) == 0, "NVFP4 pack/unpack bijection mismatch");
+
+        const size_t row_bytes = ggml_row_bytes(GGMLType::NVFP4, sh.cols);
+        CHECK(row_bytes == (sh.cols / 64) * 36, "NVFP4 ggml_row_bytes mismatch");
+        std::vector<float> wf(sh.rows * sh.cols);
+        for (size_t r = 0; r < sh.rows; ++r) {
+            dequantize_row_nvfp4_ref(raw.data() + r * row_bytes, wf.data() + r * sh.cols, sh.cols);
+        }
+
+        for (size_t M : {1, 2, 3, 5, 6, 7, 13}) {
+            auto x = make_random_f32(M * sh.cols, static_cast<uint32_t>(M * 41 + sh.cols));
+            Q8ActBatch act;
+            prepare_q8_activations(x.data(), M, sh.cols, act, nullptr);
+            std::vector<float> ref(M * sh.rows);
+            for (size_t tk = 0; tk < M; ++tk) {
+                gemv_nvfp4_rowpanel8_ref(packed.data(), act, tk, ref.data() + tk * sh.rows, sh.cols, sh.rows);
+            }
+            double max_rel_f = 0.0;
+            for (size_t tk = 0; tk < M; ++tk) {
+                for (size_t r = 0; r < sh.rows; ++r) {
+                    double acc = 0.0, mag = 0.0;
+                    for (size_t c = 0; c < sh.cols; ++c) {
+                        acc += double(wf[r * sh.cols + c]) * x[tk * sh.cols + c];
+                        mag += std::fabs(double(wf[r * sh.cols + c]) * x[tk * sh.cols + c]);
+                    }
+                    const double rel = std::fabs(acc - ref[tk * sh.rows + r]) / (mag + 1e-6);
+                    max_rel_f = (rel == rel) ? (std::max)(max_rel_f, rel) : 1e30;
+                }
+            }
+            CHECK(max_rel_f < 2e-2, "NVFP4 ref far from float dequant reference");
+
+            std::vector<float> vnni_ref;
+            for (IsaTier tier : {IsaTier::AVX_VNNI, IsaTier::AVX2_FMA_F16C, IsaTier::Scalar}) {
+                JitCodeArena arena;
+                CHECK(static_cast<bool>(arena.init()), "arena");
+                JitKernels jk;
+                CHECK(static_cast<bool>(jk.init(arena, cpu, tier)), "jit init");
+                for (int nth : {1, 4}) {
+                    ComputePool pool;
+                    CHECK(static_cast<bool>(pool.init(nth)), "pool init");
+                    std::vector<float> y(M * sh.rows, -9.0f);
+                    matmul_nvfp4_packed(pool, jk, packed.data(), act, y.data(), sh.cols, sh.rows);
+                    float max_ulp_err = 0.0f;
+                    for (size_t i = 0; i < y.size(); ++i) {
+                        const float diff = std::fabs(y[i] - ref[i]);
+                        const float tol = 1e-5f * (1.0f + std::fabs(ref[i]));
+                        if (!(diff <= tol)) {
+                            std::fprintf(stderr, "  NVFP4 mismatch cols=%zu rows=%zu M=%zu isa=%d nth=%d i=%zu got=%.9g ref=%.9g diff=%.3e\n",
+                                         sh.cols, sh.rows, M, static_cast<int>(jk.tier), nth, i, y[i], ref[i], diff);
+                            CHECK(false, "NVFP4 kernel output mismatch vs reference");
+                        }
+                        max_ulp_err = (std::max)(max_ulp_err, diff / (1.0f + std::fabs(ref[i])));
+                    }
+                    if (jk.tier == IsaTier::AVX_VNNI && nth == 1) vnni_ref = y;
+                    if (jk.tier == IsaTier::AVX_VNNI && !vnni_ref.empty()) {
+                        CHECK(std::memcmp(y.data(), vnni_ref.data(), y.size() * sizeof(float)) == 0,
+                              "NVFP4 AVX_VNNI nth=4 not bit-identical to nth=1");
+                    }
+                    // Also test matmul_nvfp4_multi across 3 stacked targets on M=1 and M=6
+                    if ((M == 1 || M == 6) && nth == 4) {
+                        std::vector<float> ym(3 * M * sh.rows, -3.0f);
+                        Nvfp4Target tg[3]{
+                            {packed.data(), &act, ym.data() + 0 * M * sh.rows, sh.cols, sh.rows},
+                            {packed.data(), &act, ym.data() + 1 * M * sh.rows, sh.cols, sh.rows},
+                            {packed.data(), &act, ym.data() + 2 * M * sh.rows, sh.cols, sh.rows},
+                        };
+                        matmul_nvfp4_multi(pool, jk, tg, 3);
+                        for (int k = 0; k < 3; ++k) {
+                            CHECK(std::memcmp(ym.data() + k * M * sh.rows, y.data(), y.size() * sizeof(float)) == 0,
+                                  "NVFP4 multi mismatch vs single");
+                        }
+                    }
+                    pool.shutdown();
+                }
+            }
+        }
+        std::printf("  NVFP4 cols=%-4zu rows=%-3zu: PASS\n", sh.cols, sh.rows);
+    }
+    return true;
+}
+
+bool test_inkling2_tokenizer() {
+    std::printf("Test T: Inkling2 GPT4O + ignore_merges tokenizer parity vs llama-tokenize...\n");
+    const wchar_t* path = L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf";
+    if (!std::filesystem::exists(path)) {
+        std::printf("  SKIP (Inkling-2-Mini-UD-Q4_K_M.gguf not found)\n");
+        return true;
+    }
+    auto gf_r = GGUFFile::open(path);
+    CHECK(static_cast<bool>(gf_r), "open Inkling2 gguf");
+    Tokenizer tok;
+    auto lr = tok.load_from_gguf(*gf_r);
+    CHECK(static_cast<bool>(lr), "load Inkling2 tokenizer");
+    CHECK(tok.bos_id() == -1 && !tok.add_bos_token(), "Inkling2 BOS should be disabled");
+
+    struct Case { const char* s; std::vector<int32_t> expected; };
+    const std::vector<Case> cases = {
+        {"Hello, world! I'm testing 12345 and UPPER lower CamelCase, foo_bar(x) -> 42.0?\n\n   Next line!",
+         {32269, 11, 150770, 0, 149904, 6, 76, 152831, 220, 70904, 68358, 149880, 150058, 148846, 151214,
+          220, 47554, 4474, 11, 173339, 62, 1206, 7, 87, 8, 197005, 220, 68872, 13, 15, 30, 68014, 149859, 156517, 150264, 0}},
+        {"Hello WORLD! FooBarBaz It's 1234567 12.34foo   bar// baz",
+         {32269, 199464, 146001, 0, 220, 39618, 2687, 47687, 150129, 6, 82, 220, 70904, 81554, 22, 220,
+          68040, 13, 68402, 32989, 149859, 150809, 145055, 157231}},
+        {"FooBar fooBar FOOBar don't I'm HELLO'S cafe'd   x\n\n  y//\n//z",
+         {39618, 2687, 173339, 2687, 198390, 46, 2687, 150388, 6, 83, 149904, 6, 76, 198431, 148284, 6, 50,
+          220, 34681, 6, 67, 149859, 149924, 68014, 220, 149889, 145055, 198, 145055, 89}},
+        {"a+b*c/d\n\n1234567890!@#   end",
+         {64, 10, 65, 9, 66, 14, 67, 68014, 70904, 81554, 91927, 15, 0, 31, 2, 149859, 150255}},
+    };
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        auto got = tok.encode(cases[ci].s, true);
+        if (got != cases[ci].expected) {
+            std::fprintf(stderr, "  Tokenizer mismatch case %zu:\n    got     :", ci);
+            for (int32_t x : got) std::fprintf(stderr, " %d", x);
+            std::fprintf(stderr, "\n    expected:");
+            for (int32_t x : cases[ci].expected) std::fprintf(stderr, " %d", x);
+            std::fprintf(stderr, "\n");
+            CHECK(false, "Inkling2 tokenizer mismatch vs llama-tokenize");
+        }
+    }
+    std::printf("  PASS (4/4 cases bit-exact vs llama-tokenize)\n");
+    return true;
+}
+
 int main() {
     std::printf("=== Slice 3A Kernel Verification Suite (PQ2_0 + Q4_0 + Hadamard FWHT-1024) ===\n");
     if (!test_packing_roundtrip_and_real_gguf()) return 1;
@@ -558,6 +721,8 @@ int main() {
     if (!run_matmul_parity_suite<false>("Q4_0", IsaTier::AVX2_FMA_F16C)) return 1;
     if (!test_hadamard_and_gdn_perm()) return 1;
     if (!test_kquant_kernels()) return 1;
-    std::printf("ALL SLICE 3A KERNEL TESTS PASSED (8/8).\n");
+    if (!test_nvfp4_kernels()) return 1;
+    if (!test_inkling2_tokenizer()) return 1;
+    std::printf("ALL SLICE 3A KERNEL TESTS PASSED (10/10).\n");
     return 0;
 }

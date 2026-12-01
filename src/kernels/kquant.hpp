@@ -52,6 +52,20 @@ void gemv_kq_rowpanel8_ref(const uint8_t* packed_w, const Q8ActBatch& act, size_
 void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* packed_w, const Q8ActBatch& act,
                       float* out, size_t cols, size_t rows, GGMLType t);
 
+// Interleave Q8_K activations into NT-token tiles (idempotent for a given nt).
+void ensure_kq_rl(ComputePool& pool, const Q8ActBatch& act, size_t nt);
+
+// Build per-expert token-interleaved Q8_K batches from one shared quantized batch in ONE barrier.
+// If tok_idx != nullptr, gathers src tokens tok_idx[0..n_tokens-1]; otherwise slices [src_off .. src_off+n_tokens).
+struct KqGatherGroup {
+    const int32_t* tok_idx = nullptr;
+    size_t         src_off = 0;
+    size_t         n_tokens = 0;
+    Q8ActBatch*    dst = nullptr;
+};
+void gather_q8k_groups_rl(ComputePool& pool, const Q8ActBatch& src, size_t nt,
+                          const KqGatherGroup* groups, size_t n_groups);
+
 // Several K-quant matmuls (each with its own activations, shape and type) in ONE parallel dispatch over
 // their concatenated panels; used for the routed experts of a MoE layer. Same kernels => same bits.
 struct KqTarget {

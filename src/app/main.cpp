@@ -7,6 +7,7 @@
 #include "jit_x86/cpu_probe.hpp"
 #include "jit_x86/jit_arena.hpp"
 #include "memory_gov/memory_gov.hpp"
+#include "models/inkling2.hpp"
 #include "models/qwen3.hpp"
 #include "models/qwen35.hpp"
 #include "app/server.hpp"
@@ -225,10 +226,14 @@ std::string detect_model_arch(const std::wstring& path) {
     return "qwen3";
 }
 
+bool is_inkling2_arch(const std::string& arch) {
+    return arch == "inkling2" || arch == "inkling2_loop";
+}
+
 // qwen35 always runs on Qwen35Model. Dense qwen3 uses the Q8_0-specialised Qwen3Model unless its
 // weights are another format (e.g. Q4_K_M) or --generic is given, then the general Qwen35Model.
 bool use_generic_engine(const std::wstring& path, const std::string& arch, bool force_generic) {
-    if (arch == "qwen35" || arch == "qwen3moe") return true;
+    if (arch == "qwen35" || arch == "qwen3moe" || arch == "qwen35moe") return true;
     if (arch != "qwen3") return false;
     if (force_generic) return true;
     uint32_t t = static_cast<uint32_t>(GGMLType::Q8_0);
@@ -255,6 +260,9 @@ int cmd_run(int argc, char** argv) {
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
     SamplerParams sampling;
     bool force_generic = false;
+    uint32_t moe_cache_mb = 0;
+    uint32_t moe_cache_slots = 0;
+    bool moe_spec = true;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -271,18 +279,66 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
         else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
+        else if (a == "--moe-cache-mb" && i + 1 < argc) moe_cache_mb = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--moe-cache-slots" && i + 1 < argc) moe_cache_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--no-moe-spec") moe_spec = false;
         else if (a == "--mtp-steps" && i + 1 < argc) mtp_steps = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-mtp") use_mtp = false;
         else if (a == "--profile") profile = true;
         else if (a == "--speculate") speculate = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer run -m <model.packed|gguf> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--moe-cache-mb N] [--no-moe-spec] [--speculate] [--no-mtp] [--temp T --top-k K --top-p P --min-p M --seed S] [--profile]\n");
         return 1;
     }
 
     const std::wstring wpath = utf8_to_wide(model_path);
-    if (use_generic_engine(wpath, detect_model_arch(wpath), force_generic)) {
+    const std::string arch = detect_model_arch(wpath);
+    if (is_inkling2_arch(arch)) {
+        Inkling2RunConfig rcfg;
+        rcfg.max_context = max_ctx;
+        rcfg.threads = threads;
+        rcfg.max_isa = max_isa;
+        rcfg.moe_cache_mb = moe_cache_mb;
+        rcfg.moe_cache_slots = moe_cache_slots;
+        rcfg.moe_spec_prefetch = moe_spec;
+        rcfg.enable_timing = profile;
+
+        Inkling2Model model;
+        auto lr = model.load(wpath, rcfg);
+        if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
+        std::vector<int32_t> prompt_ids = model.tokenizer().encode(prompt, true);
+        if (prompt_ids.empty()) { std::fprintf(stderr, "Empty prompt tokens\n"); return 1; }
+        auto gr = model.generate(prompt_ids, static_cast<size_t>(n_predict), sampling,
+                                 [&](int32_t tid) {
+            std::string piece = model.tokenizer().decode_token(tid);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+        });
+        if (!gr) { std::fprintf(stderr, "\nRun failed: %s\n", gr.error().message.c_str()); return 1; }
+        std::printf("\n");
+        const auto& ls = model.load_stats();
+        const auto& gs = *gr;
+        std::fprintf(stderr,
+            "[stats] arch=%s mode=%s phys=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, kv=%.1f MiB, slots=%u, ioring=%d) | threads=%u\n"
+            "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",
+            model.config().arch.c_str(), ls.active_mem_mode.c_str(),
+            ls.n_phys_pinned, model.config().n_phys, ls.load_ms, ls.io_ms,
+            ls.hot_bytes / (1024.0 * 1024.0), ls.kv_bytes / (1024.0 * 1024.0),
+            ls.moe_cache_slots, ls.used_ioring ? 1 : 0, model.pool().num_threads(),
+            gs.prompt_tokens, gs.prefill_ms, gs.prefill_tps,
+            gs.generated_tokens, gs.decode_ms, gs.decode_tps);
+        if (profile) {
+            const auto& tm = model.timing();
+            std::fprintf(stderr,
+                "[prof ] embd=%.1f | attn=%.1f | ffn=%.1f (cmp=%.1f io=%.1f) | lm=%.1f ms | moe hits=%llu misses=%llu spec=%llu/%llu\n",
+                tm.embd_ms, tm.attn_ms, tm.ffn_ms, tm.moe_compute_ms, tm.moe_io_ms, tm.lm_head_ms,
+                static_cast<unsigned long long>(tm.moe_hits), static_cast<unsigned long long>(tm.moe_misses),
+                static_cast<unsigned long long>(tm.moe_spec_hits), static_cast<unsigned long long>(tm.moe_spec_issued));
+        }
+        return 0;
+    }
+    if (use_generic_engine(wpath, arch, force_generic)) {
         Qwen35RunConfig rcfg;
         rcfg.max_context = max_ctx;
         rcfg.threads = threads;
@@ -290,6 +346,9 @@ int cmd_run(int argc, char** argv) {
         rcfg.mem_mode = mem_mode;
         rcfg.use_mtp = use_mtp;
         rcfg.mtp_draft_steps = mtp_steps;
+        rcfg.moe_cache_mb = moe_cache_mb;
+        rcfg.moe_cache_slots = moe_cache_slots;
+        rcfg.moe_spec_prefetch = moe_spec;
         rcfg.profile = profile;
 
         Qwen35Model model;
@@ -310,7 +369,8 @@ int cmd_run(int argc, char** argv) {
         std::fprintf(stderr,
             "[stats] arch=%s mode=%s pin=%u/%u load=%.1f ms (io=%.1f ms, hot=%.1f MiB, map=%.1f MiB, ioring=%d, mtp=%d) | threads=%u | spec=%s (%llu/%llu acc)\n"
             "[perf ] pp%zu=%.2f ms (%.2f t/s) | tg%zu=%.2f ms (%.2f t/s)\n",
-            model.config().moe ? "qwen3moe" : (model.config().full_attn_interval == 1 ? "qwen3" : "qwen35"),
+            !model.config().arch.empty() ? model.config().arch.c_str()
+                : (model.config().moe ? "qwen3moe" : (model.config().full_attn_interval == 1 ? "qwen3" : "qwen35")),
             ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
             ls.load_ms, ls.io_ms, ls.hot_bytes / (1024.0 * 1024.0), ls.mapped_bytes / (1024.0 * 1024.0),
             ls.used_ioring ? 1 : 0, ls.mtp_loaded ? 1 : 0,
@@ -386,13 +446,18 @@ int cmd_run(int argc, char** argv) {
 template <typename MeanFn>
 int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int reps,
                      uint32_t threads, uint32_t max_ctx, IsaTier max_isa,
-                     Qwen35MemMode mem_mode, bool use_mtp, bool profile, MeanFn&& mean_std) {
+                     Qwen35MemMode mem_mode, bool use_mtp, bool profile,
+                     uint32_t moe_cache_mb, uint32_t moe_cache_slots, bool moe_spec,
+                     MeanFn&& mean_std) {
     Qwen35RunConfig rcfg;
     rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_prompt + n_gen + 64));
     rcfg.threads = threads;
     rcfg.max_isa = max_isa;
     rcfg.mem_mode = mem_mode;
     rcfg.use_mtp = use_mtp;
+    rcfg.moe_cache_mb = moe_cache_mb;
+    rcfg.moe_cache_slots = moe_cache_slots;
+    rcfg.moe_spec_prefetch = moe_spec;
     rcfg.profile = profile;
 
     Qwen35Model model;
@@ -400,9 +465,15 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
     if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
     const auto& ls = model.load_stats();
     std::printf("ramyainfer bench | arch=%s | mode=%s | pin=%u/%u | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms)\n",
-                model.config().moe ? "qwen3moe" : (model.config().full_attn_interval == 1 ? "qwen3" : "qwen35"),
+                !model.config().arch.empty() ? model.config().arch.c_str()
+                : (model.config().moe ? "qwen3moe" : (model.config().full_attn_interval == 1 ? "qwen3" : "qwen35")),
                 ls.active_mem_mode.c_str(), ls.pinned_layers, model.config().n_layer,
                 isa_tier_name(model.jit().tier), model.pool().num_threads(), ls.load_ms, ls.io_ms);
+    if (ls.moe_cache_slots > 0) {
+        std::printf("  [moe cache] slots=%u (%.1f MiB) | dense_pinned=%d | ioring=%d | spec_prefetch=%d\n",
+                    ls.moe_cache_slots, ls.moe_cache_bytes / (1024.0 * 1024.0),
+                    ls.moe_dense_pinned ? 1 : 0, ls.used_ioring ? 1 : 0, moe_spec ? 1 : 0);
+    }
 
     if (n_prompt > 0) {
         std::vector<int32_t> pp_toks(static_cast<size_t>(n_prompt));
@@ -421,10 +492,17 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
         std::printf("  pp%-5d : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, m, sd, 1000.0 * n_prompt / m);
         if (profile) {
             const auto& tm = model.timing();
-            std::printf("    [pp prof/run] gdn=%.1f | attn=%.1f | ffn=%.1f | lm=%.1f | pin_L=%.1f | map_L=%.1f ms | pf=%llu\n",
+            std::printf("    [pp prof/run] gdn=%.1f | attn=%.1f | ffn=%.1f (cmp=%.1f io=%.1f) | lm=%.1f | pin_L=%.1f | map_L=%.1f ms | pf=%llu\n",
                         tm.decode_gdn_ms / reps, tm.decode_attn_ms / reps, tm.decode_ffn_ms / reps,
+                        tm.moe_compute_ms / reps, tm.moe_io_ms / reps,
                         tm.decode_lm_head_ms / reps, tm.pin_layers_ms / reps, tm.map_layers_ms / reps,
                         static_cast<unsigned long long>(tm.eval_page_faults / reps));
+            if (tm.moe_hits + tm.moe_misses > 0) {
+                const double hr = 100.0 * static_cast<double>(tm.moe_hits) / static_cast<double>(tm.moe_hits + tm.moe_misses);
+                std::printf("    [pp moe] hits=%llu misses=%llu (hit=%.1f%%)\n",
+                            static_cast<unsigned long long>(tm.moe_hits),
+                            static_cast<unsigned long long>(tm.moe_misses), hr);
+            }
         }
     }
     if (n_gen > 0) {
@@ -450,10 +528,21 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
         if (profile) {
             const auto& tm = model.timing();
             const double d = static_cast<double>(reps * n_gen);
-            std::printf("    [tg prof/tok] gdn=%.2f | attn=%.2f | ffn=%.2f | lm=%.2f | pin_L=%.2f | map_L=%.2f ms/tok | pf=%.0f/tok\n",
+            std::printf("    [tg prof/tok] gdn=%.2f | attn=%.2f | ffn=%.2f (cmp=%.2f io=%.2f) | lm=%.2f | pin_L=%.2f | map_L=%.2f ms/tok | pf=%.0f/tok\n",
                         tm.decode_gdn_ms / d, tm.decode_attn_ms / d, tm.decode_ffn_ms / d,
+                        tm.moe_compute_ms / d, tm.moe_io_ms / d,
                         tm.decode_lm_head_ms / d, tm.pin_layers_ms / d, tm.map_layers_ms / d,
                         static_cast<double>(tm.eval_page_faults) / d);
+            if (tm.moe_hits + tm.moe_misses > 0) {
+                const double hr = 100.0 * static_cast<double>(tm.moe_hits) / static_cast<double>(tm.moe_hits + tm.moe_misses);
+                const double shr = tm.moe_spec_issued > 0
+                    ? (100.0 * static_cast<double>(tm.moe_spec_hits) / static_cast<double>(tm.moe_spec_issued)) : 0.0;
+                std::printf("    [tg moe] hits=%llu misses=%llu (hit=%.1f%%) | spec=%llu/%llu (%.1f%%)\n",
+                            static_cast<unsigned long long>(tm.moe_hits),
+                            static_cast<unsigned long long>(tm.moe_misses), hr,
+                            static_cast<unsigned long long>(tm.moe_spec_hits),
+                            static_cast<unsigned long long>(tm.moe_spec_issued), shr);
+            }
         }
     }
     return 0;
@@ -471,6 +560,9 @@ int cmd_bench(int argc, char** argv) {
     bool force_generic = false;
     IsaTier max_isa = IsaTier::AVX10_2;
     Qwen35MemMode mem_mode = Qwen35MemMode::Auto;
+    uint32_t moe_cache_mb = 0;
+    uint32_t moe_cache_slots = 0;
+    bool moe_spec = true;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -482,12 +574,15 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
         else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
+        else if (a == "--moe-cache-mb" && i + 1 < argc) moe_cache_mb = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--moe-cache-slots" && i + 1 < argc) moe_cache_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--no-moe-spec") moe_spec = false;
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--generic") force_generic = true;
         else if (a == "--profile") profile = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--mtp] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--moe-cache-mb N] [--no-moe-spec] [--mtp] [--profile]\n");
         return 1;
     }
 
@@ -502,8 +597,97 @@ int cmd_bench(int argc, char** argv) {
     };
 
     const std::wstring wpath = utf8_to_wide(model_path);
-    if (use_generic_engine(wpath, detect_model_arch(wpath), force_generic)) {
-        return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, use_mtp, profile, mean_std);
+    const std::string arch = detect_model_arch(wpath);
+    if (is_inkling2_arch(arch)) {
+        Inkling2RunConfig rcfg;
+        rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_prompt + n_gen + 64));
+        rcfg.threads = threads;
+        rcfg.max_isa = max_isa;
+        rcfg.moe_cache_mb = moe_cache_mb;
+        rcfg.moe_cache_slots = moe_cache_slots;
+        rcfg.moe_spec_prefetch = moe_spec;
+        rcfg.enable_timing = profile;
+
+        Inkling2Model model;
+        auto lr = model.load(wpath, rcfg);
+        if (!lr) { std::fprintf(stderr, "Load failed: %s\n", lr.error().message.c_str()); return 1; }
+        const auto& ls = model.load_stats();
+        std::printf("ramyainfer bench | arch=%s | mode=%s | phys=%u/%u | isa=%s | threads=%u | load=%.1f ms (io=%.1f ms)\n",
+                    model.config().arch.c_str(), ls.active_mem_mode.c_str(),
+                    ls.n_phys_pinned, model.config().n_phys, isa_tier_name(model.jit().tier),
+                    model.pool().num_threads(), ls.load_ms, ls.io_ms);
+        if (ls.moe_cache_slots > 0) {
+            std::printf("  [moe cache] slots=%u (%.1f MiB) | ioring=%d | spec_prefetch=%d\n",
+                        ls.moe_cache_slots, ls.moe_cache_bytes / (1024.0 * 1024.0),
+                        ls.used_ioring ? 1 : 0, moe_spec ? 1 : 0);
+        }
+        const uint32_t vocab_mod = (std::max)(1u, model.config().vocab_unpadded);
+        if (n_prompt > 0) {
+            std::vector<int32_t> pp_toks(static_cast<size_t>(n_prompt));
+            for (int i = 0; i < n_prompt; ++i) pp_toks[static_cast<size_t>(i)] = static_cast<int32_t>((100 + i) % vocab_mod);
+            model.reset_kv();
+            if (auto wr = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true); !wr) return 1;
+            std::vector<double> tps_list;
+            model.reset_timing();
+            for (int r = 0; r < reps; ++r) {
+                model.reset_kv();
+                double t0 = now_ms();
+                if (auto er = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true); !er) return 1;
+                tps_list.push_back(1000.0 * n_prompt / (now_ms() - t0));
+            }
+            auto [m, sd] = mean_std(tps_list);
+            std::printf("  pp%-5d : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, m, sd, 1000.0 * n_prompt / m);
+            if (profile) {
+                const auto& tm = model.timing();
+                std::printf("    [pp prof/run] embd=%.1f | attn=%.1f | ffn=%.1f (cmp=%.1f io=%.1f) | lm=%.1f ms\n",
+                            tm.embd_ms / reps, tm.attn_ms / reps, tm.ffn_ms / reps,
+                            tm.moe_compute_ms / reps, tm.moe_io_ms / reps, tm.lm_head_ms / reps);
+                if (tm.moe_hits + tm.moe_misses > 0) {
+                    const double hr = 100.0 * static_cast<double>(tm.moe_hits) / static_cast<double>(tm.moe_hits + tm.moe_misses);
+                    std::printf("    [pp moe] hits=%llu misses=%llu (hit=%.1f%%)\n",
+                                static_cast<unsigned long long>(tm.moe_hits),
+                                static_cast<unsigned long long>(tm.moe_misses), hr);
+                }
+            }
+        }
+        if (n_gen > 0) {
+            int32_t seed_tok = static_cast<int32_t>(9707 % vocab_mod);
+            model.reset_kv();
+            if (auto wr = model.eval_tokens(&seed_tok, 1, 0, true); !wr) return 1;
+            model.reset_timing();
+            std::vector<double> tps_list;
+            for (int r = 0; r < reps; ++r) {
+                model.reset_kv();
+                int32_t cur = seed_tok;
+                double t0 = now_ms();
+                for (int step = 0; step < n_gen; ++step) {
+                    if (auto er = model.eval_tokens(&cur, 1, static_cast<uint32_t>(step), true); !er) return 1;
+                    cur = static_cast<int32_t>(model.sample_greedy());
+                }
+                tps_list.push_back(1000.0 * n_gen / (now_ms() - t0));
+            }
+            auto [m, sd] = mean_std(tps_list);
+            std::printf("  tg%-5d : %8.2f +- %5.2f t/s  (%.2f ms/tok) [runs:", n_gen, m, sd, 1000.0 / m);
+            for (double v : tps_list) std::printf(" %.1f", v);
+            std::printf("]\n");
+            if (profile) {
+                const auto& tm = model.timing();
+                const double d = static_cast<double>(reps * n_gen);
+                const double hr = (tm.moe_hits + tm.moe_misses) > 0
+                    ? (100.0 * static_cast<double>(tm.moe_hits) / static_cast<double>(tm.moe_hits + tm.moe_misses)) : 0.0;
+                const double shr = tm.moe_spec_issued > 0
+                    ? (100.0 * static_cast<double>(tm.moe_spec_hits) / static_cast<double>(tm.moe_spec_issued)) : 0.0;
+                std::printf("    [tg prof/tok] attn=%.2f | ffn=%.2f (cmp=%.2f io=%.2f) | lm=%.2f ms/tok | moe hit=%.1f%% (%llu/%llu) spec=%.1f%% (%llu/%llu)\n",
+                            tm.attn_ms / d, tm.ffn_ms / d, tm.moe_compute_ms / d, tm.moe_io_ms / d, tm.lm_head_ms / d,
+                            hr, static_cast<unsigned long long>(tm.moe_hits), static_cast<unsigned long long>(tm.moe_hits + tm.moe_misses),
+                            shr, static_cast<unsigned long long>(tm.moe_spec_hits), static_cast<unsigned long long>(tm.moe_spec_issued));
+            }
+        }
+        return 0;
+    }
+    if (use_generic_engine(wpath, arch, force_generic)) {
+        return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, use_mtp, profile,
+                                moe_cache_mb, moe_cache_slots, moe_spec, mean_std);
     }
 
     Qwen3RunConfig rcfg;

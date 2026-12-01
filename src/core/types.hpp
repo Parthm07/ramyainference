@@ -88,17 +88,25 @@ struct BlockQ4_0 {
     uint16_t d;
     uint8_t  qs[16];
 };
+
+struct BlockNVFP4 {
+    uint8_t d[4];   // UE4M3 scales (1 per 16 elements)
+    uint8_t qs[32]; // 64 packed 4-bit E2M1 weights
+};
 #pragma pack(pop)
 
 static_assert(sizeof(BlockPTQ1_0) == 28, "BlockPTQ1_0 must be 28 bytes");
 static_assert(sizeof(BlockPQ2_0)  == 34, "BlockPQ2_0 must be 34 bytes");
 static_assert(sizeof(BlockQ8_0)   == 34, "BlockQ8_0 must be 34 bytes");
 static_assert(sizeof(BlockQ4_0)   == 18, "BlockQ4_0 must be 18 bytes");
+static_assert(sizeof(BlockNVFP4)  == 36, "BlockNVFP4 must be 36 bytes");
 
 float fp16_to_fp32(uint16_t h);
 uint16_t fp32_to_fp16(float f);
 float bf16_to_fp32(uint16_t b);
 uint16_t fp32_to_bf16(float f);
+// Converts NVIDIA UE4M3 scale byte to FP32 * 0.5f (matching ggml_ue4m3_to_fp32 / kvalues_mxfp4 convention).
+float ue4m3_to_fp32_half(uint8_t x);
 
 enum class NumericsMode {
     FormatReference,

@@ -41,6 +41,23 @@ struct IoReadRequest {
     uint64_t user_tag = 0;
 };
 
+struct AsyncReadBatch {
+    int fd = -1;
+    uint32_t max_qd = 24;
+    bool active = false;
+    bool using_ioring = false;
+    std::vector<IoReadRequest> sorted;
+    size_t next_idx = 0;
+    size_t inflight = 0;
+    struct OvState;
+    OvState* ov = nullptr;
+
+    AsyncReadBatch() = default;
+    ~AsyncReadBatch();
+    AsyncReadBatch(const AsyncReadBatch&) = delete;
+    AsyncReadBatch& operator=(const AsyncReadBatch&) = delete;
+};
+
 class IoEngine {
 public:
     static constexpr size_t kAlign = 4096;
@@ -66,6 +83,12 @@ public:
     // Executes a batch of aligned reads sorted by priority (P0 -> P3) with QD control.
     // All offsets, sizes, and destinations must be 4 KiB-aligned for unbuffered I/O.
     Result<void> read_batch(int fd, const std::vector<IoReadRequest>& requests, uint32_t max_qd = 16);
+
+    // Non-blocking split async batch: begin_read_batch starts DMA immediately with wait_entries=0
+    // (overlapping NVMe I/O with CPU compute); finish_read_batch waits for completion.
+    Result<void> begin_read_batch(int fd, const std::vector<IoReadRequest>& requests,
+                                  AsyncReadBatch& out, uint32_t max_qd = 24);
+    Result<void> finish_read_batch(AsyncReadBatch& batch);
 
     // Convenience aligned single read (can handle unaligned tail via scratch aligned slab).
     Result<void> read_aligned(int fd, uint64_t offset, uint32_t bytes, void* aligned_dst);

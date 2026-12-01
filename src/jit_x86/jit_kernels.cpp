@@ -947,6 +947,286 @@ struct GenGemmQ4Tile4x3Gen : Xbyak::CodeGenerator {
     }
 };
 
+alignas(32) const int8_t kNvfp4Consts[96] = {
+    // +0: kFp4Values x 2 (low/high 128-bit lanes)
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+    // +32: 0x0F mask (32 bytes)
+    15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,
+    15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,
+    // +64: 16 x int16(1) for AVX2 vpmaddwd
+    1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,
+    1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,
+};
+
+// Emit NVFP4 nibble-decode + 2-subblock dot for one row:
+// Input: Ymm(8) = x_q8[32], Ymm(14) = kFp4Values, Xmm(15) = [dy,dy,...], r14 = kNvfp4Consts, r9 = ue4m3_lut
+// Clobbers: ymm9..ymm13, eax, r15d; updates Xmm(acc_xmm)[0..1] += [sub0*s0*dy, sub1*s1*dy]
+inline void emit_nvfp4_row_half(Xbyak::CodeGenerator& g, bool use_vnni, int acc_xmm, int blk_off, int d_off, int qs_off) {
+    using namespace Xbyak;
+    g.vmovdqu(g.xmm9, g.ptr[g.rcx + blk_off + qs_off]);
+    g.vmovdqu(g.xmm13, g.ptr[g.r14 + 32]); // 0x0F mask
+    g.vpsrlw(g.xmm10, g.xmm9, 4);
+    g.vpand(g.xmm9, g.xmm9, g.xmm13);
+    g.vpand(g.xmm10, g.xmm10, g.xmm13);
+    g.vpunpcklqdq(g.xmm11, g.xmm9, g.xmm10);
+    g.vpunpckhqdq(g.xmm12, g.xmm9, g.xmm10);
+    g.vinserti128(g.ymm9, g.ymm11, g.xmm12, 1);
+    g.vpshufb(g.ymm9, g.ymm14, g.ymm9);         // 32 signed E2M1x2 weights
+
+    g.vpabsb(g.ymm10, g.ymm9);
+    g.vpsignb(g.ymm11, g.ymm8, g.ymm9);
+    if (use_vnni) {
+        g.vxorps(g.ymm12, g.ymm12, g.ymm12);
+        g.vpdpbusd(g.ymm12, g.ymm10, g.ymm11);
+    } else {
+        g.vpmaddubsw(g.ymm10, g.ymm10, g.ymm11);
+        g.vmovdqu(g.ymm13, g.ptr[g.r14 + 64]);
+        g.vpmaddwd(g.ymm12, g.ymm10, g.ymm13);
+    }
+    g.vextracti128(g.xmm11, g.ymm12, 1);
+    g.vphaddd(g.xmm12, g.xmm12, g.xmm11);
+    g.vphaddd(g.xmm12, g.xmm12, g.xmm12);       // [sum_s0, sum_s1, sum_s0, sum_s1]
+    g.vcvtdq2ps(g.xmm12, g.xmm12);
+
+    g.movzx(g.eax,  g.byte[g.rcx + blk_off + d_off + 0]);
+    g.movzx(g.r15d, g.byte[g.rcx + blk_off + d_off + 1]);
+    g.vmovss(g.xmm10, g.ptr[g.r9 + g.rax * 4]);
+    g.vinsertps(g.xmm10, g.xmm10, g.ptr[g.r9 + g.r15 * 4], 0x1C);
+    g.vmulps(g.xmm10, g.xmm10, g.xmm15);
+    g.vfmadd231ps(Xmm(acc_xmm), g.xmm12, g.xmm10);
+}
+
+// K1/K1_multi NVFP4: 8 rows x 1 token over P_ROWPANEL8 (288 B per 64-col K-block).
+struct GenGemvNvfp4Panel8Gen : Xbyak::CodeGenerator {
+    GenGemvNvfp4Panel8Gen(bool use_vnni, bool multi) : Xbyak::CodeGenerator(16384) {
+        using namespace Xbyak;
+        if (use_vnni) setDefaultEncoding(VexEncoding);
+
+        mov(r10, ptr[rsp + 40]); // out
+        mov(r11, ptr[rsp + 48]); // n_kb
+        if (multi) mov(rax, ptr[rsp + 56]); // n_panels
+
+        if (multi) {
+            push(rbx); push(rsi); push(rdi); push(r12);
+        }
+        push(r14); push(r15);
+        sub(rsp, 168);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        test(r11, r11); jz("done_all", T_NEAR);
+        if (multi) {
+            test(rax, rax); jz("done_all", T_NEAR);
+            mov(rbx, rdx); mov(rsi, r8); mov(rdi, r11); mov(r12, rax);
+        }
+        mov(r14, reinterpret_cast<uintptr_t>(kNvfp4Consts));
+        vmovdqu(ymm14, ptr[r14 + 0]);
+
+        if (multi) {
+            L("panel_loop");
+            mov(rdx, rbx); mov(r8, rsi); mov(r11, rdi);
+        }
+        for (int r = 0; r < 8; ++r) vxorps(Xmm(r), Xmm(r), Xmm(r));
+
+        L("kb_loop");
+        prefetcht0(ptr[rcx + 576]);
+        // Half 0 (cols 0..31: subblocks 0 & 1)
+        vmovdqu(ymm8, ptr[rdx + 0]);
+        vbroadcastss(xmm15, ptr[r8 + 0]);
+        for (int r = 0; r < 8; ++r) {
+            emit_nvfp4_row_half(*this, use_vnni, r, r * 36, 0, 4);
+        }
+        // Half 1 (cols 32..63: subblocks 2 & 3)
+        vmovdqu(ymm8, ptr[rdx + 32]);
+        vbroadcastss(xmm15, ptr[r8 + 4]);
+        for (int r = 0; r < 8; ++r) {
+            emit_nvfp4_row_half(*this, use_vnni, r, r * 36, 2, 20);
+        }
+
+        add(rcx, 288);
+        add(rdx, 64);
+        add(r8, 8);
+        dec(r11);
+        jnz("kb_loop", T_NEAR);
+
+        vpunpcklqdq(xmm0, xmm0, xmm1);
+        vpunpcklqdq(xmm2, xmm2, xmm3);
+        vhaddps(xmm0, xmm0, xmm2);
+        vmovups(ptr[r10 + 0], xmm0);
+
+        vpunpcklqdq(xmm4, xmm4, xmm5);
+        vpunpcklqdq(xmm6, xmm6, xmm7);
+        vhaddps(xmm4, xmm4, xmm6);
+        vmovups(ptr[r10 + 16], xmm4);
+
+        if (multi) {
+            add(r10, 32);
+            dec(r12);
+            jnz("panel_loop", T_NEAR);
+        }
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 168);
+        pop(r15); pop(r14);
+        if (multi) {
+            pop(r12); pop(rdi); pop(rsi); pop(rbx);
+        }
+        ret();
+    }
+};
+
+// K2 NVFP4: 4 rows (half-panel) x 3 tokens reusing unpacked NVFP4 weights across tokens.
+struct GenGemmNvfp4Tile4x3Gen : Xbyak::CodeGenerator {
+    explicit GenGemmNvfp4Tile4x3Gen(bool use_vnni) : Xbyak::CodeGenerator(16384) {
+        using namespace Xbyak;
+        if (use_vnni) setDefaultEncoding(VexEncoding);
+
+        push(rbx); push(rsi); push(rdi); push(rbp);
+        push(r12); push(r13); push(r14); push(r15);
+        sub(rsp, 248);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        mov(rbp, rcx);
+        mov(rax, ptr[rbp + 40]); test(rax, rax); jz("done_all", T_NEAR);
+        mov(rax, ptr[rbp + 56]); test(rax, rax); jz("done_all", T_NEAR);
+        mov(ptr[rsp + 216], rax); // n_triplets
+
+        mov(rax, ptr[rbp + 32]); // out
+        mov(rdx, ptr[rbp + 48]); // half_idx
+        test(rdx, rdx);
+        jz("half0");
+        add(rax, 16);
+        mov(qword[rsp + 224], 4 * 36);
+        jmp("half_ready");
+        L("half0");
+        mov(qword[rsp + 224], 0);
+        L("half_ready");
+        mov(ptr[rsp + 208], rax); // out cursor
+
+        mov(r9,  ptr[rbp + 24]); // ue4m3_lut
+        mov(r14, reinterpret_cast<uintptr_t>(kNvfp4Consts));
+        mov(rbx, ptr[rbp + 8]);  // x_qs_t0
+        mov(r12, ptr[rbp + 16]); // x_dx_t0
+
+        L("triplet_loop");
+        mov(rcx, ptr[rbp + 0]);
+        add(rcx, ptr[rsp + 224]);
+        mov(rax, ptr[rbp + 64]); // qs_tok_stride
+        lea(rsi, ptr[rbx + rax]);
+        lea(rdi, ptr[rsi + rax]);
+        mov(rax, ptr[rbp + 72]); // dx_tok_stride
+        lea(r13, ptr[r12 + rax]);
+        lea(r15, ptr[r13 + rax]);
+        mov(r10, ptr[rbp + 40]); // n_kb
+
+        for (int r = 0; r < 4; ++r) vxorps(Xmm(4 + r), Xmm(4 + r), Xmm(4 + r));
+
+        L("kb_loop");
+        prefetcht0(ptr[rcx + 576]);
+        for (int half = 0; half < 2; ++half) {
+            const int x_off = half * 32;
+            const int dx_off = half * 4;
+            const int d_off = half * 2;
+            const int qs_off = 4 + half * 16;
+
+            vmovdqu(ymm0, ptr[rbx + x_off]);
+            vmovdqu(ymm1, ptr[rsi + x_off]);
+            vmovdqu(ymm2, ptr[rdi + x_off]);
+            vmovss(xmm3, ptr[r12 + dx_off]);
+            vinsertps(xmm3, xmm3, ptr[r13 + dx_off], 0x10);
+            vinsertps(xmm3, xmm3, ptr[r15 + dx_off], 0x28); // [dy_t0, dy_t1, dy_t2, 0]
+
+            for (int r = 0; r < 4; ++r) {
+                vmovdqu(xmm8, ptr[rcx + r * 36 + qs_off]);
+                vmovdqu(xmm14, ptr[r14 + 32]);
+                vpsrlw(xmm9, xmm8, 4);
+                vpand(xmm8, xmm8, xmm14);
+                vpand(xmm9, xmm9, xmm14);
+                vpunpcklqdq(xmm10, xmm8, xmm9);
+                vpunpckhqdq(xmm11, xmm8, xmm9);
+                vinserti128(ymm8, ymm10, xmm11, 1);
+                vmovdqu(ymm14, ptr[r14 + 0]);
+                vpshufb(ymm8, ymm14, ymm8); // signed fp4 weights
+                vpabsb(ymm9, ymm8);         // |w| reused 3x
+
+                auto dot_tok = [&](int y_x, int y_dst) {
+                    vpsignb(ymm10, Ymm(y_x), ymm8);
+                    if (use_vnni) {
+                        vxorps(Ymm(y_dst), Ymm(y_dst), Ymm(y_dst));
+                        vpdpbusd(Ymm(y_dst), ymm9, ymm10);
+                    } else {
+                        vpmaddubsw(ymm10, ymm9, ymm10);
+                        vmovdqu(ymm14, ptr[r14 + 64]);
+                        vpmaddwd(Ymm(y_dst), ymm10, ymm14);
+                    }
+                    vextracti128(xmm14, Ymm(y_dst), 1);
+                    vphaddd(Xmm(y_dst), Xmm(y_dst), xmm14);
+                    vphaddd(Xmm(y_dst), Xmm(y_dst), Xmm(y_dst)); // [sub_even, sub_odd, ...]
+                };
+                dot_tok(0, 11);
+                dot_tok(1, 12);
+                dot_tok(2, 13);
+
+                vpunpckldq(xmm14, xmm11, xmm12);     // [s0_t0, s0_t1, s1_t0, s1_t1]
+                vshufps(xmm11, xmm14, xmm13, 0x44); // [s0_t0, s0_t1, s0_t2, *]
+                vshufps(xmm12, xmm14, xmm13, 0xDE); // [s1_t0, s1_t1, s1_t2, *]
+                vcvtdq2ps(xmm11, xmm11);
+                vcvtdq2ps(xmm12, xmm12);
+
+                movzx(eax, byte[rcx + r * 36 + d_off + 0]);
+                movzx(edx, byte[rcx + r * 36 + d_off + 1]);
+                vmovss(xmm15, ptr[r9 + rax * 4]);
+                vpshufd(xmm15, xmm15, 0xC0); // [u0, u0, u0, 0]
+                vmulps(xmm14, xmm3, xmm15);
+                vfmadd231ps(Xmm(4 + r), xmm11, xmm14);
+
+                vmovss(xmm15, ptr[r9 + rdx * 4]);
+                vpshufd(xmm15, xmm15, 0xC0); // [u1, u1, u1, 0]
+                vmulps(xmm14, xmm3, xmm15);
+                vfmadd231ps(Xmm(4 + r), xmm12, xmm14);
+            }
+        }
+
+        add(rcx, 288);
+        add(rbx, 64); add(rsi, 64); add(rdi, 64);
+        add(r12, 8);  add(r13, 8);  add(r15, 8);
+        dec(r10);
+        jnz("kb_loop", T_NEAR);
+
+        // Transpose 4 rows (xmm4..7) x 3 tokens -> 3 4-float stores
+        vunpcklps(xmm8, xmm4, xmm5);
+        vunpcklps(xmm9, xmm6, xmm7);
+        vunpckhps(xmm10, xmm4, xmm5);
+        vunpckhps(xmm11, xmm6, xmm7);
+        vmovlhps(xmm0, xmm8, xmm9);  // tok0 [r0..r3]
+        vmovhlps(xmm1, xmm9, xmm8);  // tok1 [r0..r3]
+        vmovlhps(xmm2, xmm10, xmm11);// tok2 [r0..r3]
+
+        mov(rax, ptr[rsp + 208]);
+        mov(rdx, ptr[rbp + 80]); // out_tok_stride
+        vmovups(ptr[rax], xmm0); add(rax, rdx);
+        vmovups(ptr[rax], xmm1); add(rax, rdx);
+        vmovups(ptr[rax], xmm2); add(rax, rdx);
+        mov(ptr[rsp + 208], rax);
+
+        mov(rbx, rdi); mov(r12, r15);
+        mov(rax, ptr[rsp + 216]);
+        dec(rax);
+        mov(ptr[rsp + 216], rax);
+        jnz("triplet_loop", T_NEAR);
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 248);
+        pop(r15); pop(r14); pop(r13); pop(r12);
+        pop(rbp); pop(rdi); pop(rsi); pop(rbx);
+        ret();
+    }
+};
+
 struct GenGemmPq2Tile4x3Gen : Xbyak::CodeGenerator {
     explicit GenGemmPq2Tile4x3Gen(bool use_vnni) : Xbyak::CodeGenerator(32768) {
         using namespace Xbyak;
@@ -1850,6 +2130,10 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         if (auto r = emit_jit_fn(arena, GenGemvQ4Panel8Gen(use_vnni, true),  gemv_q4_panel8_multi); !r) return r.error();
         if (auto r = emit_jit_fn(arena, GenGemmQ4Tile4x3Gen(use_vnni),      gemm_q4_tile4x3); !r) return r.error();
 
+        if (auto r = emit_jit_fn(arena, GenGemvNvfp4Panel8Gen(use_vnni, false), gemv_nvfp4_panel8); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemvNvfp4Panel8Gen(use_vnni, true),  gemv_nvfp4_panel8_multi); !r) return r.error();
+        if (auto r = emit_jit_fn(arena, GenGemmNvfp4Tile4x3Gen(use_vnni),      gemm_nvfp4_tile4x3); !r) return r.error();
+
         if (auto r = emit_jit_fn(arena, GenGemvPq2Panel8Gen(use_vnni, false), gemv_pq2_panel8); !r) return r.error();
         if (auto r = emit_jit_fn(arena, GenGemvPq2Panel8Gen(use_vnni, true),  gemv_pq2_panel8_multi); !r) return r.error();
         if (auto r = emit_jit_fn(arena, GenGemmPq2Tile4x3Gen(use_vnni),      gemm_pq2_tile4x3); !r) return r.error();
@@ -1871,6 +2155,7 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         gemv_panel8 = nullptr; gemv_panel8_multi = nullptr;
         gemm_panel4x3 = nullptr; gemm_tile4x3 = nullptr;
         gemv_q4_panel8 = nullptr; gemv_q4_panel8_multi = nullptr; gemm_q4_tile4x3 = nullptr;
+        gemv_nvfp4_panel8 = nullptr; gemv_nvfp4_panel8_multi = nullptr; gemm_nvfp4_tile4x3 = nullptr;
         gemv_pq2_panel8 = nullptr; gemv_pq2_panel8_multi = nullptr; gemm_pq2_tile4x3 = nullptr;
         unpack_pq2_kblk = nullptr; gemm_u8_tile4x3 = nullptr; gemv_pq2_panel8_pair = nullptr;
         pq2_rl_nt_max = 0;
@@ -3676,6 +3961,61 @@ void vec_mul_sigmoid_f32_avx2(float* dst, const float* gate, size_t n) {
     }
     for (; i < n; ++i) {
         dst[i] /= (1.0f + std::exp(-gate[i]));
+    }
+}
+
+namespace {
+
+inline __m256 vtanh8_ps(__m256 x) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 v_one     = _mm256_set1_ps(1.0f);
+    const __m256 v_m2      = _mm256_set1_ps(-2.0f);
+    const __m256 v_sgn     = _mm256_and_ps(x, sign_mask);
+    const __m256 ax        = _mm256_andnot_ps(sign_mask, x);
+    const __m256 e         = vexp8_ps(_mm256_mul_ps(v_m2, ax));
+    const __m256 mag       = _mm256_div_ps(_mm256_sub_ps(v_one, e), _mm256_add_ps(v_one, e));
+    return _mm256_or_ps(mag, v_sgn);
+}
+
+} // namespace
+
+void vec_tanh_f32_avx2(float* x, size_t n, float in_scale, float out_scale) {
+    const __m256 v_is = _mm256_set1_ps(in_scale);
+    const __m256 v_os = _mm256_set1_ps(out_scale);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 vx = _mm256_mul_ps(_mm256_loadu_ps(x + i), v_is);
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(vtanh8_ps(vx), v_os));
+    }
+    for (; i < n; ++i) {
+        x[i] = std::tanh(x[i] * in_scale) * out_scale;
+    }
+}
+
+void vec_situ_f32_avx2(const float* gate, const float* up, float* out, size_t n, float beta, float lb) {
+    const __m256 v_zero     = _mm256_setzero_ps();
+    const __m256 v_one      = _mm256_set1_ps(1.0f);
+    const __m256 v_inv_beta = _mm256_set1_ps(1.0f / beta);
+    const __m256 v_beta     = _mm256_set1_ps(beta);
+    const bool use_lb       = lb > 0.0f;
+    const __m256 v_inv_lb   = _mm256_set1_ps(use_lb ? (1.0f / lb) : 1.0f);
+    const __m256 v_lb       = _mm256_set1_ps(lb);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 vg = _mm256_loadu_ps(gate + i);
+        const __m256 vu = _mm256_loadu_ps(up + i);
+        const __m256 sig = _mm256_div_ps(v_one, _mm256_add_ps(v_one, vexp8_ps(_mm256_sub_ps(v_zero, vg))));
+        const __m256 t_g = _mm256_mul_ps(vtanh8_ps(_mm256_mul_ps(vg, v_inv_beta)), v_beta);
+        const __m256 act = _mm256_mul_ps(t_g, sig);
+        const __m256 lin = use_lb ? _mm256_mul_ps(vtanh8_ps(_mm256_mul_ps(vu, v_inv_lb)), v_lb) : vu;
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(act, lin));
+    }
+    for (; i < n; ++i) {
+        const float g = gate[i];
+        const float u = up[i];
+        const float act = (beta * std::tanh(g / beta)) / (1.0f + std::exp(-g));
+        const float lin = use_lb ? (lb * std::tanh(u / lb)) : u;
+        out[i] = act * lin;
     }
 }
 

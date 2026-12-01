@@ -23,9 +23,12 @@ public:
     int32_t pad_id() const { return pad_id_; }
     int32_t im_start_id() const { return im_start_id_; }
     int32_t im_end_id() const { return im_end_id_; }
+    bool    add_bos_token() const { return add_bos_token_; }
     size_t  vocab_size() const { return id_to_token_.size(); }
 
 private:
+    enum class PreFlavor { Qwen2, Gpt4o };
+
     std::vector<std::string> id_to_token_;
     std::vector<uint8_t>     token_types_; // 1=normal, 3=control, 4=user_defined
     std::unordered_map<std::string, int32_t> token_to_id_;
@@ -35,14 +38,17 @@ private:
     std::string byte_to_utf8_[256];
     std::unordered_map<std::string, uint8_t> utf8_to_byte_;
 
-    int32_t eos_id_ = 151645;
-    int32_t bos_id_ = 151643;
-    int32_t pad_id_ = 151643;
-    int32_t im_start_id_ = 151644;
-    int32_t im_end_id_ = 151645;
+    int32_t   eos_id_ = 151645;
+    int32_t   bos_id_ = 151643;
+    int32_t   pad_id_ = 151643;
+    int32_t   im_start_id_ = 151644;
+    int32_t   im_end_id_ = 151645;
+    PreFlavor pre_flavor_ = PreFlavor::Qwen2;
+    bool      ignore_merges_ = false;
+    bool      add_bos_token_ = false;
 
     void init_byte_tables();
-    std::vector<std::string> pretokenize_qwen2(std::string_view text) const;
+    std::vector<std::string> pretokenize(std::string_view text) const;
     void bpe_encode_chunk(std::string_view piece, std::vector<int32_t>& out) const;
 };
 

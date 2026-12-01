@@ -191,9 +191,32 @@ Result<void> IoEngine::register_buffers(const std::vector<std::pair<void*, uint3
     return {};
 }
 
-Result<void> IoEngine::read_batch(int fd, const std::vector<IoReadRequest>& requests, uint32_t max_qd) {
+struct AsyncReadBatch::OvState {
+    struct Slot {
+        OVERLAPPED ov{};
+        HANDLE evt = nullptr;
+        bool active = false;
+    };
+    HANDLE file_h = INVALID_HANDLE_VALUE;
+    std::vector<Slot> slots;
+    ~OvState() {
+        for (auto& s : slots) {
+            if (s.active && file_h != INVALID_HANDLE_VALUE) CancelIoEx(file_h, &s.ov);
+            if (s.evt) CloseHandle(s.evt);
+        }
+    }
+};
+
+AsyncReadBatch::~AsyncReadBatch() {
+    delete ov;
+    ov = nullptr;
+}
+
+Result<void> IoEngine::begin_read_batch(int fd, const std::vector<IoReadRequest>& requests,
+                                        AsyncReadBatch& out, uint32_t max_qd) {
+    if (out.active) return fail("AsyncReadBatch is already active");
     if (fd < 0 || static_cast<size_t>(fd) >= files_.size() || files_[fd].h == INVALID_HANDLE_VALUE) {
-        return fail("Invalid fd in read_batch");
+        return fail("Invalid fd in begin_read_batch");
     }
     if (requests.empty()) return {};
     for (const auto& r : requests) {
@@ -202,61 +225,206 @@ Result<void> IoEngine::read_batch(int fd, const std::vector<IoReadRequest>& requ
         }
     }
 
-    // Priority-ordered index list (P0 -> P3)
-    std::vector<size_t> order(requests.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return static_cast<uint8_t>(requests[a].priority) < static_cast<uint8_t>(requests[b].priority);
+    out.fd = fd;
+    out.max_qd = max_qd;
+    out.next_idx = 0;
+    out.inflight = 0;
+    out.sorted = requests;
+    std::stable_sort(out.sorted.begin(), out.sorted.end(), [](const IoReadRequest& a, const IoReadRequest& b) {
+        return static_cast<uint8_t>(a.priority) < static_cast<uint8_t>(b.priority);
     });
 
     HANDLE h = files_[fd].h;
     if (ring_ && ring_->handle && caps_.ioring_available) {
         auto& api = ioring_api();
-        const uint32_t batch_cap = (std::max)(1u, (std::min)(max_qd, ring_->sq_size));
-        size_t idx = 0;
-        while (idx < order.size()) {
-            const size_t n_sub = (std::min)(order.size() - idx, static_cast<size_t>(batch_cap));
+        const size_t batch_cap = (std::max)(size_t(1), (std::min)(static_cast<size_t>(max_qd), static_cast<size_t>(ring_->sq_size)));
+        const size_t n_sub = (std::min)(out.sorted.size(), batch_cap);
+        for (size_t k = 0; k < n_sub; ++k) {
+            const auto& req = out.sorted[k];
+            HRESULT hr = api.BuildIoRingReadFile(
+                ring_->handle,
+                IoRingHandleRefFromHandle(h),
+                IoRingBufferRefFromPointer(req.dst),
+                req.bytes,
+                req.file_offset,
+                static_cast<UINT_PTR>(k),
+                IOSQE_FLAGS_NONE);
+            if (FAILED(hr)) {
+                out.sorted.clear();
+                return read_batch(fd, requests, max_qd);
+            }
+        }
+        UINT32 submitted = 0;
+        HRESULT hr = api.SubmitIoRing(ring_->handle, 0, 0, &submitted);
+        if (FAILED(hr)) {
+            out.sorted.clear();
+            return fail("SubmitIoRing(begin_read_batch) failed");
+        }
+        out.using_ioring = true;
+        out.next_idx = n_sub;
+        out.inflight = n_sub;
+        out.active = true;
+        return {};
+    }
+
+    // Overlapped async fallback when IoRing is absent (Windows 10)
+    const size_t qd = (std::max)(size_t(1), (std::min)(static_cast<size_t>(max_qd), size_t(64)));
+    if (!out.ov) out.ov = new AsyncReadBatch::OvState();
+    out.ov->file_h = h;
+    if (out.ov->slots.size() < qd) {
+        const size_t prev = out.ov->slots.size();
+        out.ov->slots.resize(qd);
+        for (size_t i = prev; i < qd; ++i) {
+            out.ov->slots[i].evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!out.ov->slots[i].evt) {
+                delete out.ov;
+                out.ov = nullptr;
+                return fail("CreateEventW failed");
+            }
+        }
+    }
+    out.using_ioring = false;
+    out.active = true;
+    for (size_t i = 0; i < qd && out.next_idx < out.sorted.size(); ++i) {
+        auto& s = out.ov->slots[i];
+        const auto& r = out.sorted[out.next_idx++];
+        ResetEvent(s.evt);
+        s.ov = OVERLAPPED{};
+        s.ov.Offset = static_cast<DWORD>(r.file_offset & 0xFFFFFFFFull);
+        s.ov.OffsetHigh = static_cast<DWORD>(r.file_offset >> 32);
+        s.ov.hEvent = s.evt;
+        DWORD got = 0;
+        BOOL ok = ReadFile(h, r.dst, r.bytes, &got, &s.ov);
+        if (ok) {
+            bytes_read_.fetch_add(got, std::memory_order_relaxed);
+            s.active = false;
+        } else {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                out.active = false;
+                return fail("Overlapped ReadFile failed with error " + std::to_string(err));
+            }
+            s.active = true;
+            ++out.inflight;
+        }
+    }
+    return {};
+}
+
+Result<void> IoEngine::finish_read_batch(AsyncReadBatch& batch) {
+    if (!batch.active) return {};
+    HANDLE h = files_[batch.fd].h;
+    if (batch.using_ioring) {
+        auto& api = ioring_api();
+        const size_t batch_cap = (std::max)(size_t(1), (std::min)(static_cast<size_t>(batch.max_qd), static_cast<size_t>(ring_->sq_size)));
+        for (;;) {
+            while (batch.inflight > 0) {
+                IORING_CQE cqe{};
+                HRESULT hr = api.PopIoRingCompletion(ring_->handle, &cqe);
+                if (hr == S_OK) {
+                    if (FAILED(cqe.ResultCode)) {
+                        batch.active = false;
+                        return fail("IoRing read failed with HRESULT " + std::to_string(cqe.ResultCode));
+                    }
+                    bytes_read_.fetch_add(cqe.Information, std::memory_order_relaxed);
+                    --batch.inflight;
+                } else {
+                    HRESULT shr = api.SubmitIoRing(ring_->handle, 1, INFINITE, nullptr);
+                    if (FAILED(shr)) {
+                        batch.active = false;
+                        return fail("SubmitIoRing wait failed in finish_read_batch");
+                    }
+                }
+            }
+            if (batch.next_idx >= batch.sorted.size()) break;
+            const size_t n_sub = (std::min)(batch.sorted.size() - batch.next_idx, batch_cap);
             for (size_t k = 0; k < n_sub; ++k) {
-                const auto& req = requests[order[idx + k]];
+                const auto& req = batch.sorted[batch.next_idx + k];
                 HRESULT hr = api.BuildIoRingReadFile(
                     ring_->handle,
                     IoRingHandleRefFromHandle(h),
                     IoRingBufferRefFromPointer(req.dst),
                     req.bytes,
                     req.file_offset,
-                    static_cast<UINT_PTR>(idx + k),
+                    static_cast<UINT_PTR>(batch.next_idx + k),
                     IOSQE_FLAGS_NONE);
                 if (FAILED(hr)) {
-                    return read_batch_overlapped(h, requests, max_qd);
+                    std::vector<IoReadRequest> rem(batch.sorted.begin() + static_cast<ptrdiff_t>(batch.next_idx), batch.sorted.end());
+                    batch.active = false;
+                    return read_batch_overlapped(h, rem, batch.max_qd);
                 }
             }
             UINT32 submitted = 0;
             HRESULT hr = api.SubmitIoRing(ring_->handle, static_cast<UINT32>(n_sub), INFINITE, &submitted);
-            if (FAILED(hr)) return fail("SubmitIoRing(read_batch) failed");
-
-            size_t completed = 0;
-            while (completed < n_sub) {
-                IORING_CQE cqe{};
-                hr = api.PopIoRingCompletion(ring_->handle, &cqe);
-                if (hr == S_OK) {
-                    if (FAILED(cqe.ResultCode)) {
-                        return fail("IoRing read failed with HRESULT " + std::to_string(cqe.ResultCode));
-                    }
-                    bytes_read_.fetch_add(cqe.Information, std::memory_order_relaxed);
-                    ++completed;
-                } else {
-                    api.SubmitIoRing(ring_->handle, 1, INFINITE, nullptr);
-                }
+            if (FAILED(hr)) {
+                batch.active = false;
+                return fail("SubmitIoRing(finish_read_batch) failed");
             }
-            idx += n_sub;
+            batch.next_idx += n_sub;
+            batch.inflight = n_sub;
         }
+        batch.active = false;
         return {};
     }
 
-    std::vector<IoReadRequest> sorted;
-    sorted.reserve(requests.size());
-    for (size_t i : order) sorted.push_back(requests[i]);
-    return read_batch_overlapped(h, sorted, max_qd);
+    auto* st = batch.ov;
+    while (batch.next_idx < batch.sorted.size() || batch.inflight > 0) {
+        for (auto& s : st->slots) {
+            if (!s.active && batch.next_idx < batch.sorted.size()) {
+                const auto& r = batch.sorted[batch.next_idx++];
+                ResetEvent(s.evt);
+                s.ov = OVERLAPPED{};
+                s.ov.Offset = static_cast<DWORD>(r.file_offset & 0xFFFFFFFFull);
+                s.ov.OffsetHigh = static_cast<DWORD>(r.file_offset >> 32);
+                s.ov.hEvent = s.evt;
+                DWORD got = 0;
+                BOOL ok = ReadFile(h, r.dst, r.bytes, &got, &s.ov);
+                if (ok) {
+                    bytes_read_.fetch_add(got, std::memory_order_relaxed);
+                } else {
+                    DWORD err = GetLastError();
+                    if (err != ERROR_IO_PENDING) {
+                        batch.active = false;
+                        return fail("Overlapped ReadFile failed with error " + std::to_string(err));
+                    }
+                    s.active = true;
+                    ++batch.inflight;
+                }
+            }
+        }
+        if (batch.inflight == 0) continue;
+        std::vector<HANDLE> wh;
+        std::vector<size_t> ws;
+        for (size_t i = 0; i < st->slots.size(); ++i) {
+            if (st->slots[i].active) {
+                wh.push_back(st->slots[i].evt);
+                ws.push_back(i);
+            }
+        }
+        DWORD w = WaitForMultipleObjects(static_cast<DWORD>(wh.size()), wh.data(), FALSE, INFINITE);
+        if (w < WAIT_OBJECT_0 || w >= WAIT_OBJECT_0 + wh.size()) {
+            batch.active = false;
+            return fail("WaitForMultipleObjects failed");
+        }
+        size_t si = ws[w - WAIT_OBJECT_0];
+        DWORD transferred = 0;
+        if (!GetOverlappedResult(h, &st->slots[si].ov, &transferred, TRUE)) {
+            DWORD err = GetLastError();
+            batch.active = false;
+            return fail("GetOverlappedResult failed: " + std::to_string(err));
+        }
+        bytes_read_.fetch_add(transferred, std::memory_order_relaxed);
+        st->slots[si].active = false;
+        --batch.inflight;
+    }
+    batch.active = false;
+    return {};
+}
+
+Result<void> IoEngine::read_batch(int fd, const std::vector<IoReadRequest>& requests, uint32_t max_qd) {
+    AsyncReadBatch b;
+    if (auto r = begin_read_batch(fd, requests, b, max_qd); !r) return r;
+    return finish_read_batch(b);
 }
 
 Result<void> IoEngine::read_batch_overlapped(void* handle, const std::vector<IoReadRequest>& reqs, uint32_t max_qd) {

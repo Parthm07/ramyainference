@@ -40,9 +40,12 @@ add_library(winfer_core STATIC
     src/jit_x86/jit_kernels.cpp
     src/kernels/ref_kernels.cpp
     src/kernels/kquant.cpp
+    src/core/moe_cache.cpp
+    src/kernels/nvfp4.cpp
     src/tokenizer/tokenizer.cpp
     src/models/qwen3.cpp
     src/models/qwen35.cpp
+    src/models/inkling2.cpp
     src/speculative/suffix_decoder.cpp
 )
 target_compile_definitions(winfer_core PUBLIC XXH_STATIC_LINKING_ONLY)
@@ -78,3 +81,6 @@ target_link_libraries(test_slice3_kernels PRIVATE winfer_core)
 
 add_executable(test_slice3 tests/test_slice3.cpp)
 target_link_libraries(test_slice3 PRIVATE winfer_core)
+
+add_executable(test_inkling2 tests/test_inkling2.cpp)
+target_link_libraries(test_inkling2 PRIVATE winfer_core)

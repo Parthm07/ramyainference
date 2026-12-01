@@ -312,6 +312,25 @@ void gemv_kq_rowpanel8_ref(const uint8_t* packed_w, const Q8ActBatch& act, size_
 
 namespace {
 
+// Interleave one tile [t0 .. t0+n) of Q8_K tokens into dst's row-lane buffers.
+void pack_q8k_tile(const Q8ActBatch& src, const int32_t* tok_idx, size_t src_off,
+                   size_t K, size_t nsb, size_t t0, size_t n, const Q8ActBatch& dst) {
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        for (size_t t = 0; t < n; ++t) {
+            const size_t src_t = tok_idx ? static_cast<size_t>(tok_idx[t0 + t]) : (src_off + t0 + t);
+            const size_t rec = t0 * nsb + sb * n + t; // record index within this tile's region
+            std::memcpy(dst.kqs_rl.data() + t0 * K + (sb * n + t) * QK,
+                        src.kqs.data() + src_t * K + sb * QK, QK);
+            dst.kd_rl[rec] = src.kd[src_t * nsb + sb];
+            const int32_t* bs = src.kbs16.data() + src_t * (K / 16) + sb * 16;
+            for (int j = 0; j < 8; ++j) dst.kb32_rl[rec * 8 + j] = bs[2 * j] + bs[2 * j + 1];
+            for (int g = 0; g < 16; ++g) dst.kn16_rl[rec * 16 + g] = -32 * bs[g];
+        }
+    }
+}
+
+} // namespace
+
 // Interleave Q8_K activations into tiles of nt tokens (see Q8ActBatch::kqs_rl).
 void ensure_kq_rl(ComputePool& pool, const Q8ActBatch& act, size_t nt) {
     if (act.kq_rl_valid && act.kq_rl_nt == nt) return;
@@ -325,17 +344,7 @@ void ensure_kq_rl(ComputePool& pool, const Q8ActBatch& act, size_t nt) {
         for (uint64_t T = b; T < e; ++T) {
             const size_t t0 = static_cast<size_t>(T) * nt;
             const size_t n = (std::min)(nt, M - t0);
-            for (size_t sb = 0; sb < nsb; ++sb) {
-                for (size_t t = 0; t < n; ++t) {
-                    const size_t src_t = t0 + t;
-                    const size_t rec = t0 * nsb + sb * n + t; // record index within this tile's region
-                    std::memcpy(act.kqs_rl.data() + t0 * K + (sb * n + t) * QK, act.kqs.data() + src_t * K + sb * QK, QK);
-                    act.kd_rl[rec] = act.kd[src_t * nsb + sb];
-                    const int32_t* bs = act.kbs16.data() + src_t * (K / 16) + sb * 16;
-                    for (int j = 0; j < 8; ++j) act.kb32_rl[rec * 8 + j] = bs[2 * j] + bs[2 * j + 1];
-                    for (int g = 0; g < 16; ++g) act.kn16_rl[rec * 16 + g] = -32 * bs[g];
-                }
-            }
+            pack_q8k_tile(act, nullptr, 0, K, nsb, t0, n, act);
         }
     };
     if (n_tiles >= 4 && pool.num_threads() > 1) pool.parallel_for_range(n_tiles, 1, work);
@@ -344,7 +353,65 @@ void ensure_kq_rl(ComputePool& pool, const Q8ActBatch& act, size_t nt) {
     act.kq_rl_valid = true;
 }
 
-} // namespace
+void gather_q8k_groups_rl(ComputePool& pool, const Q8ActBatch& src, size_t nt,
+                          const KqGatherGroup* groups, size_t n_groups) {
+    if (n_groups == 0) return;
+    const size_t K = src.k, nsb = K / QK, n16 = K / 16;
+    if (nt == 0) {
+        for (size_t gi = 0; gi < n_groups; ++gi) {
+            const KqGatherGroup& g = groups[gi];
+            Q8ActBatch& dst = *g.dst;
+            dst.n_tokens = g.n_tokens;
+            dst.k_tokens = g.n_tokens;
+            dst.k = K;
+            dst.n_kb = K / 32;
+            dst.kqs.resize(g.n_tokens * K);
+            dst.kd.resize(g.n_tokens * nsb);
+            dst.kbs16.resize(g.n_tokens * n16);
+            for (size_t t = 0; t < g.n_tokens; ++t) {
+                const size_t src_t = g.tok_idx ? static_cast<size_t>(g.tok_idx[t]) : (g.src_off + t);
+                std::memcpy(dst.kqs.data() + t * K, src.kqs.data() + src_t * K, K);
+                std::memcpy(dst.kd.data() + t * nsb, src.kd.data() + src_t * nsb, nsb * sizeof(float));
+                std::memcpy(dst.kbs16.data() + t * n16, src.kbs16.data() + src_t * n16, n16 * sizeof(int32_t));
+            }
+            dst.kq_rl_nt = 0;
+            dst.kq_rl_valid = false;
+        }
+        return;
+    }
+
+    std::vector<uint64_t> prefix(n_groups + 1, 0);
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        const KqGatherGroup& g = groups[gi];
+        Q8ActBatch& dst = *g.dst;
+        const size_t M = g.n_tokens;
+        dst.n_tokens = M;
+        dst.k_tokens = M;
+        dst.k = K;
+        dst.n_kb = K / 32;
+        dst.kqs_rl.resize(M * K);
+        dst.kd_rl.resize(M * nsb);
+        dst.kb32_rl.resize(M * nsb * 8);
+        dst.kn16_rl.resize(M * nsb * 16);
+        dst.kq_rl_nt = nt;
+        dst.kq_rl_valid = true;
+        prefix[gi + 1] = prefix[gi] + (M + nt - 1) / nt;
+    }
+    const uint64_t total_tiles = prefix[n_groups];
+    auto work = [&](uint64_t b, uint64_t e, uint32_t) {
+        size_t gi = static_cast<size_t>(std::upper_bound(prefix.begin(), prefix.end(), b) - prefix.begin()) - 1;
+        for (uint64_t tile = b; tile < e; ++tile) {
+            while (tile >= prefix[gi + 1]) ++gi;
+            const KqGatherGroup& g = groups[gi];
+            const size_t local_T = static_cast<size_t>(tile - prefix[gi]);
+            const size_t t0 = local_T * nt;
+            const size_t n = (std::min)(nt, g.n_tokens - t0);
+            pack_q8k_tile(src, g.tok_idx, g.src_off, K, nsb, t0, n, *g.dst);
+        }
+    };
+    if (total_tiles >= 4 && pool.num_threads() > 1) pool.parallel_for_range(total_tiles, 1, work);
+    else work(0, total_tiles, 0);
+}
 
 void matmul_kq_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* packed_w, const Q8ActBatch& act,
                       float* out, size_t cols, size_t rows, GGMLType t) {

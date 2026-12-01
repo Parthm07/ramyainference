@@ -69,6 +69,14 @@ bool is_space_cp(uint32_t cp) {
            cp == 0x2009 || cp == 0x200A || cp == 0x202F || cp == 0x3000;
 }
 
+bool is_mark_cp(uint32_t cp) {
+    return (cp >= 0x0300 && cp <= 0x036F) ||
+           (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+           (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+           (cp >= 0x20D0 && cp <= 0x20FF) ||
+           (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
 bool is_letter_cp(uint32_t cp) {
     if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
     if (cp >= 0xC0 && cp <= 0x02AF && cp != 0xD7 && cp != 0xF7) return true;
@@ -77,6 +85,10 @@ bool is_letter_cp(uint32_t cp) {
     if (cp >= 0x3040 && cp <= 0x30FF) return true; // Hiragana/Katakana
     if (cp >= 0xAC00 && cp <= 0xD7AF) return true; // Hangul
     return false;
+}
+
+bool is_letter_or_mark_cp(uint32_t cp) {
+    return is_letter_cp(cp) || is_mark_cp(cp);
 }
 
 size_t match_contraction(std::string_view s, size_t pos) {
@@ -164,6 +176,29 @@ Result<void> Tokenizer::load_from_gguf(const GGUFFile& gf) {
         }
     }
 
+    pre_flavor_ = PreFlavor::Qwen2;
+    ignore_merges_ = false;
+    add_bos_token_ = false;
+    eos_id_ = 151645;
+    bos_id_ = 151643;
+    pad_id_ = 151643;
+    im_start_id_ = -1;
+    im_end_id_ = -1;
+
+    if (auto pre = gf.get_str("tokenizer.ggml.pre")) {
+        if (*pre == "inkling2") {
+            pre_flavor_ = PreFlavor::Gpt4o;
+            ignore_merges_ = true;
+            bos_id_ = -1;
+            pad_id_ = -1;
+        } else if (*pre == "gpt-4o" || *pre == "llama4" || *pre == "kanana2" || *pre == "talkie") {
+            pre_flavor_ = PreFlavor::Gpt4o;
+        }
+    }
+    if (const GGUFValue* ab = gf.find_kv("tokenizer.ggml.add_bos_token")) {
+        if (auto b = ab->as_bool()) add_bos_token_ = *b;
+    }
+
     if (auto v = gf.get_u64("tokenizer.ggml.eos_token_id")) eos_id_ = static_cast<int32_t>(*v);
     if (auto v = gf.get_u64("tokenizer.ggml.bos_token_id")) bos_id_ = static_cast<int32_t>(*v);
     if (auto v = gf.get_u64("tokenizer.ggml.padding_token_id")) pad_id_ = static_cast<int32_t>(*v);
@@ -173,34 +208,65 @@ Result<void> Tokenizer::load_from_gguf(const GGUFFile& gf) {
     return {};
 }
 
-// Implements Qwen2 pre-tokenization pattern:
-// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-std::vector<std::string> Tokenizer::pretokenize_qwen2(std::string_view text) const {
+// Unified BPE pre-tokenizer covering Qwen2 and GPT-4o / Inkling-2 patterns.
+// Qwen2: (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// GPT4O: [^\r\n\p{L}\p{N}]?U*L+contr?|[^\r\n\p{L}\p{N}]?U+L*contr?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+std::vector<std::string> Tokenizer::pretokenize(std::string_view text) const {
+    const bool is_gpt4o = (pre_flavor_ == PreFlavor::Gpt4o);
     std::vector<std::string> out;
     size_t pos = 0;
     const size_t n = text.size();
 
+    auto scan_gpt4o_letters = [&](size_t lp) -> size_t {
+        // Matches U* L+ (taking longest prefix ending in !A..Z with no a..z before A..Z) or U+ L*.
+        size_t scan = lp;
+        bool seen_az = false;
+        size_t last_l_end = 0;
+        while (scan < n) {
+            size_t nxt = scan, cl = 0;
+            uint32_t c = next_utf8(text, nxt, cl);
+            if (!is_letter_or_mark_cp(c)) break;
+            const bool is_uc = (c >= 'A' && c <= 'Z');
+            const bool is_lc = (c >= 'a' && c <= 'z');
+            if (seen_az && is_uc) break;
+            if (is_lc) seen_az = true;
+            if (!is_uc) last_l_end = nxt;
+            scan = nxt;
+        }
+        size_t end = (last_l_end > lp) ? last_l_end : scan;
+        if (size_t clen = match_contraction(text, end); clen > 0) end += clen;
+        return end;
+    };
+
+    auto scan_letter_run = [&](size_t lp) -> size_t {
+        if (is_gpt4o) return scan_gpt4o_letters(lp);
+        size_t end = lp;
+        while (end < n) {
+            size_t tmp = end, cl = 0;
+            uint32_t c = next_utf8(text, tmp, cl);
+            if (!is_letter_cp(c)) break;
+            end = tmp;
+        }
+        return end;
+    };
+
     while (pos < n) {
-        // 1. English contractions
-        if (size_t clen = match_contraction(text, pos); clen > 0) {
-            out.emplace_back(text.substr(pos, clen));
-            pos += clen;
-            continue;
+        // 1. Standalone English contractions (Qwen2 puts this before letters; GPT4O attaches after letters)
+        if (!is_gpt4o) {
+            if (size_t clen = match_contraction(text, pos); clen > 0) {
+                out.emplace_back(text.substr(pos, clen));
+                pos += clen;
+                continue;
+            }
         }
 
         size_t p_next = pos;
         size_t len0 = 0;
         uint32_t cp0 = next_utf8(text, p_next, len0);
 
-        // 2. Optional single non-[\r\n\p{L}\p{N}] followed by \p{L}+
-        if (is_letter_cp(cp0)) {
-            size_t end = p_next;
-            while (end < n) {
-                size_t tmp = end, cl = 0;
-                uint32_t c = next_utf8(text, tmp, cl);
-                if (!is_letter_cp(c)) break;
-                end = tmp;
-            }
+        // 2. Optional single non-[\r\n\p{L}\p{N}] followed by letter run
+        if (is_letter_cp(cp0) || (is_gpt4o && is_mark_cp(cp0))) {
+            size_t end = scan_letter_run(pos);
             out.emplace_back(text.substr(pos, end - pos));
             pos = end;
             continue;
@@ -208,40 +274,49 @@ std::vector<std::string> Tokenizer::pretokenize_qwen2(std::string_view text) con
         if (cp0 != '\r' && cp0 != '\n' && !is_digit_cp(cp0) && p_next < n) {
             size_t p2 = p_next, l2 = 0;
             uint32_t cp1 = next_utf8(text, p2, l2);
-            if (is_letter_cp(cp1)) {
-                size_t end = p2;
-                while (end < n) {
-                    size_t tmp = end, cl = 0;
-                    uint32_t c = next_utf8(text, tmp, cl);
-                    if (!is_letter_cp(c)) break;
-                    end = tmp;
-                }
+            if (is_letter_cp(cp1) || (is_gpt4o && is_mark_cp(cp1))) {
+                size_t end = scan_letter_run(p_next);
                 out.emplace_back(text.substr(pos, end - pos));
                 pos = end;
                 continue;
             }
         }
 
-        // 3. Single digit \p{N}
+        // 3. Numbers: \p{N} for Qwen2, \p{N}{1,3} for GPT4O
         if (is_digit_cp(cp0)) {
-            out.emplace_back(text.substr(pos, len0));
-            pos += len0;
+            size_t end = p_next;
+            if (is_gpt4o) {
+                for (int k = 1; k < 3 && end < n; ++k) {
+                    size_t tmp = end, cl = 0;
+                    uint32_t c = next_utf8(text, tmp, cl);
+                    if (!is_digit_cp(c)) break;
+                    end = tmp;
+                }
+            }
+            out.emplace_back(text.substr(pos, end - pos));
+            pos = end;
             continue;
         }
 
-        // 4. Optional single space followed by [^\s\p{L}\p{N}]+ followed by [\r\n]*
+        // 4. Optional single space followed by [^\s\p{L}\p{N}]+ followed by [\r\n]* (or [\r\n/]* for GPT4O)
         auto is_punct = [](uint32_t cp) {
             return !is_space_cp(cp) && !is_letter_cp(cp) && !is_digit_cp(cp);
         };
-        if (is_punct(cp0)) {
-            size_t end = p_next;
+        auto consume_punct_tail = [&](size_t start) {
+            size_t end = start;
             while (end < n) {
                 size_t tmp = end, cl = 0;
                 uint32_t c = next_utf8(text, tmp, cl);
                 if (!is_punct(c)) break;
                 end = tmp;
             }
-            while (end < n && (text[end] == '\r' || text[end] == '\n')) ++end;
+            while (end < n && (text[end] == '\r' || text[end] == '\n' || (is_gpt4o && text[end] == '/'))) {
+                ++end;
+            }
+            return end;
+        };
+        if (is_punct(cp0)) {
+            size_t end = consume_punct_tail(p_next);
             out.emplace_back(text.substr(pos, end - pos));
             pos = end;
             continue;
@@ -250,14 +325,7 @@ std::vector<std::string> Tokenizer::pretokenize_qwen2(std::string_view text) con
             size_t p2 = p_next, l2 = 0;
             uint32_t cp1 = next_utf8(text, p2, l2);
             if (is_punct(cp1)) {
-                size_t end = p2;
-                while (end < n) {
-                    size_t tmp = end, cl = 0;
-                    uint32_t c = next_utf8(text, tmp, cl);
-                    if (!is_punct(c)) break;
-                    end = tmp;
-                }
-                while (end < n && (text[end] == '\r' || text[end] == '\n')) ++end;
+                size_t end = consume_punct_tail(p2);
                 out.emplace_back(text.substr(pos, end - pos));
                 pos = end;
                 continue;
@@ -311,6 +379,15 @@ std::vector<std::string> Tokenizer::pretokenize_qwen2(std::string_view text) con
 
 void Tokenizer::bpe_encode_chunk(std::string_view piece, std::vector<int32_t>& out) const {
     if (piece.empty()) return;
+    if (ignore_merges_) {
+        std::string bpe_word;
+        bpe_word.reserve(piece.size() * 2);
+        for (unsigned char b : piece) bpe_word.append(byte_to_utf8_[b]);
+        if (auto it = token_to_id_.find(bpe_word); it != token_to_id_.end()) {
+            out.push_back(it->second);
+            return;
+        }
+    }
     std::vector<std::string> syms;
     syms.reserve(piece.size());
     for (unsigned char b : piece) {
@@ -372,7 +449,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special
                 continue;
             }
             if (matched) {
-                for (const auto& chunk : pretokenize_qwen2(text.substr(pos, next_sp - pos))) {
+                for (const auto& chunk : pretokenize(text.substr(pos, next_sp - pos))) {
                     bpe_encode_chunk(chunk, ids);
                 }
                 ids.push_back(matched->second);
@@ -380,7 +457,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special
                 continue;
             }
         }
-        for (const auto& chunk : pretokenize_qwen2(text.substr(pos))) {
+        for (const auto& chunk : pretokenize(text.substr(pos))) {
             bpe_encode_chunk(chunk, ids);
         }
         break;

@@ -220,6 +220,24 @@ int test_win32_io() {
     CHECK(io.read_batch(fd, reqs, 8).has_value(), "read_batch");
     CHECK(std::memcmp(src, dst, file_sz) == 0, "Unbuffered IoRing read data mismatch");
 
+    // Test read-only unbuffered async split begin_read_batch / finish_read_batch with multi-wave QD + overlapped CPU work
+    std::memset(dst, 0, file_sz);
+    auto fd_ro_r = io.open_file(test_file, false);
+    CHECK(fd_ro_r.has_value(), "IoEngine open_file read-only");
+    int fd_ro = *fd_ro_r;
+    AsyncReadBatch empty_batch;
+    CHECK(io.begin_read_batch(fd_ro, {}, empty_batch, 4).has_value(), "begin_read_batch empty");
+    CHECK(io.finish_read_batch(empty_batch).has_value(), "finish_read_batch empty");
+
+    AsyncReadBatch async_batch;
+    CHECK(io.begin_read_batch(fd_ro, reqs, async_batch, 4).has_value(), "begin_read_batch");
+    volatile uint64_t cpu_acc = 0;
+    for (size_t i = 0; i < file_sz / 4; ++i) cpu_acc ^= sp[i];
+    (void)cpu_acc;
+    CHECK(io.finish_read_batch(async_batch).has_value(), "finish_read_batch");
+    CHECK(std::memcmp(src, dst, file_sz) == 0, "Async split IoRing overlapped read mismatch");
+    io.close_file(fd_ro);
+
     // Test aligned write + flush
     sp[0] ^= 0x12345678u;
     CHECK(io.write_aligned(fd, 0, 4096, src, true).has_value(), "write_aligned");

@@ -39,7 +39,7 @@ TypeTraits ggml_type_traits(GGMLType t) {
         case GGMLType::TQ1_0:   return {"TQ1_0",   256, 54};
         case GGMLType::TQ2_0:   return {"TQ2_0",   256, 66};
         case GGMLType::MXFP4:   return {"MXFP4",   32,  17};
-        case GGMLType::NVFP4:   return {"NVFP4",   16,  9};
+        case GGMLType::NVFP4:   return {"NVFP4",   64,  36};
         case GGMLType::PQ2_0:   return {"PQ2_0",   128, 34};
         case GGMLType::PTQ1_0:  return {"PTQ1_0",  128, 28};
         default:                return {"UNKNOWN", 1,   0};
@@ -132,6 +132,16 @@ uint16_t fp32_to_bf16(float f) {
     const uint32_t lsb = (x >> 16) & 1u;
     const uint32_t rounded = x + 0x7FFFu + lsb;
     return static_cast<uint16_t>(rounded >> 16);
+}
+
+float ue4m3_to_fp32_half(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+    const float raw = (exp == 0)
+        ? std::ldexp(static_cast<float>(man), -9)
+        : std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+    return raw * 0.5f;
 }
 
 } // namespace winfer

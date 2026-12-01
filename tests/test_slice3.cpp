@@ -621,9 +621,37 @@ bool test_synthetic_moe(GGMLType expert_type) {
               "MoE batched prefill / speculation diverged from 1-by-1 decoding");
     }
     m.shutdown();
+
+    // Force Strata++ MoEExpertCache into heavy eviction (4 slots < 16 total experts) + staging prefill waves
+    // and verify 100% bit-exact token parity against the all-pinned baseline.
+    {
+        Qwen35RunConfig ccfg = cfg;
+        ccfg.mem_mode = Qwen35MemMode::HybridMap;
+        ccfg.moe_cache_slots = 4;
+        ccfg.profile = true;
+        Qwen35Model mc;
+        auto clr = mc.load(gguf_path, ccfg);
+        CHECK(static_cast<bool>(clr), clr ? "" : clr.error().message.c_str());
+        CHECK(mc.load_stats().moe_cache_slots == 4, "Forced MoE cache slots mismatch");
+        mc.reset_state();
+        std::vector<int32_t> toks_cached;
+        CHECK(static_cast<bool>(mc.generate_greedy(prompt, 16, false, [&](int32_t t) { toks_cached.push_back(t); })),
+              "MoE cached generate failed");
+        CHECK(toks_cached == seq_ref, "MoEExpertCache diverged from all-pinned baseline");
+        const auto& tm = mc.timing();
+        std::printf("    [MoE cache type=%s] slots=%u hits=%llu misses=%llu spec_issued=%llu spec_hits=%llu\n",
+                    ggml_type_name(expert_type), mc.load_stats().moe_cache_slots,
+                    static_cast<unsigned long long>(tm.moe_hits),
+                    static_cast<unsigned long long>(tm.moe_misses),
+                    static_cast<unsigned long long>(tm.moe_spec_issued),
+                    static_cast<unsigned long long>(tm.moe_spec_hits));
+        CHECK(tm.moe_misses > 0, "Expected MoE cache misses under forced eviction");
+        mc.shutdown();
+    }
+
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
-    std::printf("  PASS (prefill + spec ON/OFF == 1-by-1, %zu tokens)\n", seq_ref.size());
+    std::printf("  PASS (prefill + spec ON/OFF + MoEExpertCache forced-evict == 1-by-1, %zu tokens)\n", seq_ref.size());
     return true;
 }
 
@@ -664,6 +692,148 @@ bool test_prefix_reuse() {
         }
     }
     std::printf("  PASS\n");
+    return true;
+}
+
+// Synthetic qwen35moe (Qwen3.6-35B-A3B layout): Gated DeltaNet + FullAttn + Routed MoE +
+// Gated Shared Expert + MTP NextN MoE block. Verifies prefill, MTP spec ON/OFF, and forced eviction.
+bool test_synthetic_qwen35moe() {
+    std::printf("Test 1f: Synthetic qwen35moe (DeltaNet + FullAttn + MoE + Gated Shared Expert + MTP)...\n");
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "winfer_slice3_qwen35moe";
+    std::filesystem::create_directories(tmp_dir);
+    const std::wstring gguf_path = (tmp_dir / "synth_q35moe.gguf").wstring();
+    std::filesystem::remove(gguf_path);
+    std::filesystem::remove((tmp_dir / "synth_q35moe.packed").wstring());
+
+    constexpr uint32_t V = 64, E = 256, H = 4, Hkv = 2, D = 64, NE = 8, KU = 2, FF = 256, Fsh = 256;
+    constexpr uint32_t S_d = 64, Hk_s = 4, Hv_s = 4, Di_s = Hv_s * S_d, ConvC = Di_s + 2 * Hk_s * S_d;
+    std::vector<std::string> vocab;
+    for (uint32_t i = 0; i < V; ++i) vocab.push_back("tok" + std::to_string(i));
+    vocab[60] = "<|endoftext|>"; vocab[61] = "<|im_start|>"; vocab[62] = "<|im_end|>";
+
+    SynthGgufWriter w2;
+    w2.add_str("general.architecture", "qwen35moe");
+    w2.add_u32("qwen35moe.block_count", 5);
+    w2.add_u32("qwen35moe.nextn_predict_layers", 1);
+    w2.add_u32("qwen35moe.embedding_length", E);
+    w2.add_u32("qwen35moe.feed_forward_length", FF);
+    w2.add_u32("qwen35moe.expert_count", NE);
+    w2.add_u32("qwen35moe.expert_used_count", KU);
+    w2.add_u32("qwen35moe.expert_feed_forward_length", FF);
+    w2.add_u32("qwen35moe.expert_shared_feed_forward_length", Fsh);
+    w2.add_u32("qwen35moe.attention.head_count", H);
+    w2.add_u32("qwen35moe.attention.head_count_kv", Hkv);
+    w2.add_u32("qwen35moe.attention.key_length", D);
+    w2.add_u32("qwen35moe.attention.value_length", D);
+    w2.add_u32("qwen35moe.rope.dimension_count", 32);
+    w2.add_u32("qwen35moe.full_attention_interval", 4);
+    w2.add_u32("qwen35moe.context_length", 512);
+    w2.add_f32("qwen35moe.rope.freq_base", 10000000.0f);
+    w2.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    w2.add_u32("qwen35moe.ssm.conv_kernel", 4);
+    w2.add_u32("qwen35moe.ssm.state_size", S_d);
+    w2.add_u32("qwen35moe.ssm.group_count", Hk_s);
+    w2.add_u32("qwen35moe.ssm.time_step_rank", Hv_s);
+    w2.add_u32("qwen35moe.ssm.inner_size", Di_s);
+    w2.add_str("tokenizer.ggml.model", "gpt2");
+    w2.add_str_arr("tokenizer.ggml.tokens", vocab);
+    w2.add_u32("tokenizer.ggml.eos_token_id", 62);
+    w2.add_u32("tokenizer.ggml.bos_token_id", 60);
+
+    std::mt19937 rng2(35001);
+    w2.add_tensor("token_embd.weight", {E, V}, GGMLType::Q8_0, gen_q8(E, V, rng2));
+    w2.add_tensor("output.weight", {E, V}, GGMLType::Q4_K, gen_q4k(E, V, rng2));
+    w2.add_tensor("output_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng2, 0.8f, 1.2f));
+    for (uint32_t l = 0; l < 5; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool is_mtp = (l == 4);
+        const bool is_recr = (l < 4 && ((l + 1) % 4) != 0);
+        w2.add_tensor(p + "attn_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng2, 0.8f, 1.2f));
+        w2.add_tensor(p + "post_attention_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng2, 0.8f, 1.2f));
+        if (is_recr) {
+            w2.add_tensor(p + "attn_qkv.weight", {E, ConvC}, GGMLType::Q4_K, gen_q4k(E, ConvC, rng2));
+            w2.add_tensor(p + "attn_gate.weight", {E, Di_s}, GGMLType::Q4_K, gen_q4k(E, Di_s, rng2));
+            w2.add_tensor(p + "ssm_a", {Hv_s}, GGMLType::F32, gen_f32(Hv_s, rng2, -0.08f, -0.01f));
+            w2.add_tensor(p + "ssm_dt.bias", {Hv_s}, GGMLType::F32, gen_f32(Hv_s, rng2, -1.0f, 1.5f));
+            w2.add_tensor(p + "ssm_alpha.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng2, -0.05f, 0.05f));
+            w2.add_tensor(p + "ssm_beta.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng2, -0.05f, 0.05f));
+            w2.add_tensor(p + "ssm_conv1d.weight", {4, ConvC}, GGMLType::F32, gen_f32(4 * ConvC, rng2, -0.3f, 0.3f));
+            w2.add_tensor(p + "ssm_norm.weight", {S_d}, GGMLType::F32, gen_f32(S_d, rng2, 0.8f, 1.2f));
+            w2.add_tensor(p + "ssm_out.weight", {Di_s, E}, GGMLType::Q4_K, gen_q4k(Di_s, E, rng2));
+        } else {
+            w2.add_tensor(p + "attn_q.weight", {E, E * 2}, GGMLType::Q4_K, gen_q4k(E, E * 2, rng2));
+            w2.add_tensor(p + "attn_k.weight", {E, Hkv * D}, GGMLType::Q4_K, gen_q4k(E, Hkv * D, rng2));
+            w2.add_tensor(p + "attn_v.weight", {E, Hkv * D}, GGMLType::Q4_K, gen_q4k(E, Hkv * D, rng2));
+            w2.add_tensor(p + "attn_output.weight", {E, E}, GGMLType::Q4_K, gen_q4k(E, E, rng2));
+            w2.add_tensor(p + "attn_q_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng2, 0.8f, 1.2f));
+            w2.add_tensor(p + "attn_k_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng2, 0.8f, 1.2f));
+        }
+        w2.add_tensor(p + "ffn_gate_inp.weight", {E, NE}, GGMLType::F32, gen_f32(E * NE, rng2, -0.2f, 0.2f));
+        w2.add_tensor(p + "ffn_gate_exps.weight", {E, FF, NE}, GGMLType::Q4_K, gen_q4k(E, FF * NE, rng2));
+        w2.add_tensor(p + "ffn_up_exps.weight", {E, FF, NE}, GGMLType::Q4_K, gen_q4k(E, FF * NE, rng2));
+        w2.add_tensor(p + "ffn_down_exps.weight", {FF, E, NE}, GGMLType::Q4_K, gen_q4k(FF, E * NE, rng2));
+        w2.add_tensor(p + "ffn_gate_inp_shexp.weight", {E}, GGMLType::F32, gen_f32(E, rng2, -0.2f, 0.2f));
+        w2.add_tensor(p + "ffn_gate_shexp.weight", {E, Fsh}, GGMLType::Q4_K, gen_q4k(E, Fsh, rng2));
+        w2.add_tensor(p + "ffn_up_shexp.weight", {E, Fsh}, GGMLType::Q4_K, gen_q4k(E, Fsh, rng2));
+        w2.add_tensor(p + "ffn_down_shexp.weight", {Fsh, E}, GGMLType::Q4_K, gen_q4k(Fsh, E, rng2));
+        if (is_mtp) {
+            w2.add_tensor(p + "nextn.enorm.weight", {E}, GGMLType::F32, gen_f32(E, rng2, 0.8f, 1.2f));
+            w2.add_tensor(p + "nextn.hnorm.weight", {E}, GGMLType::F32, gen_f32(E, rng2, 0.8f, 1.2f));
+            w2.add_tensor(p + "nextn.eh_proj.weight", {2 * E, E}, GGMLType::Q4_K, gen_q4k(2 * E, E, rng2));
+            w2.add_tensor(p + "nextn.shared_head_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng2, 0.8f, 1.2f));
+        }
+    }
+    CHECK(w2.write(gguf_path), "Failed writing synthetic qwen35moe GGUF");
+
+    Qwen35RunConfig cfg;
+    cfg.max_context = 128;
+    cfg.prefill_chunk = 4;
+    cfg.use_mtp = true;
+    Qwen35Model m;
+    auto lr = m.load(gguf_path, cfg);
+    CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
+    CHECK(m.config().arch == "qwen35moe" && m.config().moe && m.config().n_ff_shexp == Fsh, "qwen35moe metadata mismatch");
+
+    const std::vector<int32_t> prompt{1, 5, 9, 13, 17, 21, 25};
+    std::vector<int32_t> seq_ref;
+    m.reset_state();
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        CHECK(static_cast<bool>(m.eval_tokens(&prompt[i], 1, static_cast<uint32_t>(i), i + 1 == prompt.size())), "1-by-1 eval");
+    }
+    int32_t cur = static_cast<int32_t>(m.sample_greedy());
+    seq_ref.push_back(cur);
+    for (int step = 0; step < 15; ++step) {
+        CHECK(static_cast<bool>(m.eval_tokens(&cur, 1, static_cast<uint32_t>(prompt.size() + step), true)), "decode");
+        cur = static_cast<int32_t>(m.sample_greedy());
+        seq_ref.push_back(cur);
+    }
+    for (bool spec : {false, true}) {
+        std::vector<int32_t> toks;
+        CHECK(static_cast<bool>(m.generate_greedy(prompt, 16, spec, [&](int32_t t) { toks.push_back(t); })), "generate");
+        CHECK(!toks.empty() && toks.size() <= seq_ref.size() && std::equal(toks.begin(), toks.end(), seq_ref.begin()),
+              "qwen35moe prefill / MTP spec diverged from 1-by-1 decoding");
+    }
+    m.shutdown();
+
+    {
+        Qwen35RunConfig ccfg = cfg;
+        ccfg.mem_mode = Qwen35MemMode::HybridMap;
+        ccfg.moe_cache_slots = 4;
+        ccfg.profile = true;
+        Qwen35Model mc;
+        CHECK(static_cast<bool>(mc.load(gguf_path, ccfg)), "qwen35moe cached load");
+        for (bool spec : {false, true}) {
+            std::vector<int32_t> toks_cached;
+            CHECK(static_cast<bool>(mc.generate_greedy(prompt, 16, spec, [&](int32_t t) { toks_cached.push_back(t); })),
+                  "qwen35moe cached generate");
+            CHECK(toks_cached == seq_ref, "qwen35moe MoEExpertCache + shared expert diverged from baseline");
+        }
+        mc.shutdown();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("  PASS (qwen35moe DeltaNet+FullAttn+MoE+SharedExpert+MTP+Cache == 1-by-1, %zu tokens)\n", seq_ref.size());
     return true;
 }
 
@@ -745,6 +915,7 @@ int main(int argc, char** argv) {
     if (!test_dense_qwen3_generic()) return 1;
     if (!test_synthetic_moe(GGMLType::Q8_0)) return 1;
     if (!test_synthetic_moe(GGMLType::Q4_K)) return 1;
+    if (!test_synthetic_qwen35moe()) return 1;
     if (!test_prefix_reuse()) return 1;
     if (run_real) {
         if (!test_real_bonsai_27b()) return 1;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/moe_cache.hpp"
 #include "core/packed_format.hpp"
 #include "core/sampling.hpp"
 #include "core/thread_pool.hpp"
@@ -58,11 +59,14 @@ struct Qwen35Config {
     bool     hdmd_tied_output = false;
     bool     hdmd_inv_tok_embd = false;
 
-    // Mixture of experts (qwen3moe)
+    // Mixture of experts (qwen3moe / qwen35moe)
+    std::string arch;
     bool     moe = false;
     uint32_t n_expert = 0;
     uint32_t n_expert_used = 0;
     uint32_t n_ff_exp = 0;
+    uint32_t n_ff_shexp = 0;
+    float    expert_weights_scale = 0.0f;
 };
 
 struct Qwen35RunConfig {
@@ -75,6 +79,9 @@ struct Qwen35RunConfig {
     bool          use_mtp = true;
     uint32_t      mtp_draft_steps = 3;
     uint32_t      prefill_chunk = 512; // prompt tokens per prefill pass (bounds scratch memory)
+    uint32_t      moe_cache_mb = 0;    // 0 = Auto (MemoryGovernor); >0 overrides MoE expert cache budget in MiB
+    uint32_t      moe_cache_slots = 0; // 0 = Auto from moe_cache_mb; >0 forces exact slot count (testing)
+    bool          moe_spec_prefetch = true; // P2 speculative look-ahead expert prefetch before next layer attn
     bool          profile = false;
 };
 
@@ -131,10 +138,14 @@ struct Qwen35LayerWeights {
 
     // MoE FFN
     bool is_moe = false;
-    Qwen35TensorRef ffn_gate_inp;   // F32 router [n_embd, n_expert]
-    Qwen35TensorRef ffn_gate_exps;  // [n_embd, n_ff_exp, n_expert]
+    Qwen35TensorRef ffn_gate_inp;       // F32 router [n_embd, n_expert]
+    Qwen35TensorRef ffn_gate_exps;      // [n_embd, n_ff_exp, n_expert]
     Qwen35TensorRef ffn_up_exps;
-    Qwen35TensorRef ffn_down_exps;  // [n_ff_exp, n_embd, n_expert]
+    Qwen35TensorRef ffn_down_exps;      // [n_ff_exp, n_embd, n_expert]
+    Qwen35TensorRef ffn_gate_inp_shexp; // [n_embd] shared expert sigmoid gate
+    Qwen35TensorRef ffn_gate_shexp;     // [n_embd, n_ff_shexp]
+    Qwen35TensorRef ffn_up_shexp;
+    Qwen35TensorRef ffn_down_shexp;
 };
 
 struct Qwen35GenStats {
@@ -164,6 +175,9 @@ struct Qwen35LoadStats {
     uint32_t pinned_layers = 0;
     bool     used_ioring = false;
     bool     mtp_loaded = false;
+    bool     moe_dense_pinned = false;
+    uint32_t moe_cache_slots = 0;
+    uint64_t moe_cache_bytes = 0;
     std::string active_mem_mode;
 };
 
@@ -184,6 +198,12 @@ struct Qwen35Timing {
     double   pin_layers_ms = 0.0;
     double   map_layers_ms = 0.0;
     uint64_t eval_page_faults = 0;
+    uint64_t moe_hits = 0;
+    uint64_t moe_misses = 0;
+    uint64_t moe_spec_issued = 0;
+    uint64_t moe_spec_hits = 0;
+    double   moe_io_ms = 0.0;        // unhidden NVMe stall wait inside MoE cache
+    double   moe_compute_ms = 0.0;
 };
 
 class Qwen35Model {
@@ -275,6 +295,8 @@ private:
     Arena state_work_arena_;
     Arena stream_slab_[2]{};
     Arena tied_head_arena_;      // RowPanel8 copy of token_embd used as LM head when output.weight is tied
+    Arena moe_dense_arena_;      // Pinned non-expert trunk weights when MoE experts live in MoECache
+    Arena moe_cache_arena_;      // Frequency-protected unbuffered DMA MoE expert cache + staging slots
     size_t stream_slab_bytes_ = 0;
     void* file_h_ = nullptr;
     void* map_h_ = nullptr;
@@ -343,10 +365,16 @@ private:
     std::vector<float>   moe_logits_;
     std::vector<int32_t> moe_sel_;
     std::vector<float>   moe_w_;
-    std::vector<float>   moe_x_, moe_g_, moe_u_, moe_y_;
+    std::vector<float>   moe_x_, moe_g_, moe_u_, moe_y_, moe_sub_u_, moe_shexp_g_, moe_shexp_y_;
     std::vector<int32_t> moe_tok_;
     Q8ActBatch           moe_act_;
-    std::vector<Q8ActBatch> moe_acts_; // per routed-expert activation batches (batched K-quant path)
+    Q8ActBatch           moe_norm_q8_;
+    Q8ActBatch           moe_down_q8_;
+    std::vector<Q8ActBatch> moe_acts_;      // per routed-expert Gate/Up activation batches (M > 1)
+    std::vector<Q8ActBatch> moe_down_acts_; // per routed-expert Down activation batches
+
+    MoEExpertCache moe_cache_;
+    std::vector<float> moe_spec_norm_;
     // Replay buffers during deferred-commit verification
     std::vector<float> replay_conv_backup_;
     std::vector<float> replay_qkv_;
@@ -373,8 +401,10 @@ private:
     void run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, const float* saved_conv,
                        float* out_replay_qkv, float* out_replay_g, float* out_replay_beta);
     void run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool kv_only = false);
-    void run_ffn_layer(uint32_t il, size_t M);
-    void run_moe_ffn(uint32_t il, size_t M);
+    Result<void> run_ffn_layer(uint32_t il, size_t M);
+    Result<void> run_moe_ffn(uint32_t il, size_t M);
+    Result<void> init_moe_runtime(const Qwen35RunConfig& cfg, uint64_t reserved_hot_bytes);
+    void         moe_spec_prefetch_next(uint32_t next_il);
     void run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits);
 
     // MTP NextN runners (blk.64)

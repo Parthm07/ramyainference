@@ -107,6 +107,26 @@ struct GemvPairArgs {
 };
 using GemvPairPanel8Fn = void(*)(const GemvPairArgs* args);
 
+// NVFP4 RowPanel8 (8 rows x 36 B per 64-col K-block, Q8_0 activations)
+using Nvfp4GemvPanel8Fn = void(*)(const uint8_t* w_panel, const int8_t* x_qs, const float* x_dx,
+                                  const float* ue4m3_lut, float* out8, size_t n_kb);
+using Nvfp4GemvPanel8MultiFn = void(*)(const uint8_t* w_panel_start, const int8_t* x_qs, const float* x_dx,
+                                       const float* ue4m3_lut, float* out, size_t n_kb, size_t n_panels);
+struct Nvfp4TileArgs {
+    const uint8_t* w_panel;        // +0  start of 8-row panel
+    const int8_t*  x_qs;           // +8  token 0 x_qs
+    const float*   x_dx;           // +16 token 0 x_dx
+    const float*   ue4m3_lut;      // +24 256-entry UE4M3 half-scale LUT
+    float*         out;            // +32 token 0 row output
+    size_t         n_kb;           // +40 cols / 64
+    size_t         half_idx;       // +48 0 or 1 (rows 0..3 or 4..7)
+    size_t         n_triplets;     // +56 number of 3-token triplets
+    size_t         qs_tok_stride;  // +64 bytes between tokens in x_qs
+    size_t         dx_tok_stride;  // +72 bytes between tokens in x_dx
+    size_t         out_tok_stride; // +80 bytes between tokens in out
+};
+using Nvfp4GemmTile4x3Fn = void(*)(const Nvfp4TileArgs* args);
+
 // Row-lane PQ2_0 tile over one bit-plane panel (P_ROWPANEL8_PQ2PL) x NT interleaved tokens.
 struct Pq2RlArgs {
     const uint8_t* w;          // +0  panel base (K-block 0)
@@ -153,7 +173,10 @@ struct JitKernels {
     GemmTile4x3Fn     gemm_pq2_tile4x3 = nullptr;
     UnpackPq2KBlkFn   unpack_pq2_kblk = nullptr;
     GemmU8Tile4x3Fn   gemm_u8_tile4x3 = nullptr;
-    GemvPairPanel8Fn  gemv_pq2_panel8_pair = nullptr;
+    GemvPairPanel8Fn      gemv_pq2_panel8_pair = nullptr;
+    Nvfp4GemvPanel8Fn     gemv_nvfp4_panel8 = nullptr;
+    Nvfp4GemvPanel8MultiFn gemv_nvfp4_panel8_multi = nullptr;
+    Nvfp4GemmTile4x3Fn    gemm_nvfp4_tile4x3 = nullptr;
 
     Result<void> init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTier max_tier = IsaTier::AVX10_2);
 };
@@ -238,6 +261,8 @@ void hadamard_inverse_f32_avx2(const float* in, float* out, size_t n, size_t blo
 void vec_silu_f32_avx2(const float* in, float* out, size_t n);
 void vec_mul_silu_f32_avx2(float* dst, const float* z, size_t n);
 void vec_mul_sigmoid_f32_avx2(float* dst, const float* gate, size_t n);
+void vec_tanh_f32_avx2(float* x, size_t n, float in_scale = 1.0f, float out_scale = 1.0f);
+void vec_situ_f32_avx2(const float* gate, const float* up, float* out, size_t n, float beta, float lb);
 void rmsnorm_f32_avx2(const float* x, const float* w, float* y, size_t n, float eps);
 void rmsnorm_batch_f32(ComputePool& pool, const float* x, const float* w, float* y,
                        size_t n_tokens, size_t n, float eps);
