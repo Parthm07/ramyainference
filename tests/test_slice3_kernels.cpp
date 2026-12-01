@@ -1,3 +1,4 @@
+#include "test_paths.hpp"
 #include "core/gguf.hpp"
 #include "core/packed_format.hpp"
 #include "core/thread_pool.hpp"
@@ -180,7 +181,7 @@ bool test_packing_roundtrip_and_real_gguf() {
             CHECK(v == -1 || v == 1, "Hadamard sign value not +/-1");
         }
 
-        std::ifstream ifs(kBonsai27BPath, std::ios::binary);
+        std::ifstream ifs(std::filesystem::path(kBonsai27BPath), std::ios::binary);
         CHECK(static_cast<bool>(ifs), "Cannot open Bonsai GGUF stream");
 
         // Inspect first 64 rows of blk.0.attn_qkv.weight (PQ2_0)
@@ -467,7 +468,7 @@ bool test_hadamard_and_gdn_perm() {
 // bit-exact vs the scalar row-lane reference for all ISAs/M/threads, and close to a float reference.
 bool test_kquant_kernels() {
     std::printf("Test K: Q4_K/Q5_K/Q6_K panels (bijection, VNNI==AVX2==scalar bit-exact, vs float ref)...\n");
-    const wchar_t* path = L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3.5-0.8B-Q4_K_M.gguf";
+    const wchar_t* path = model_file(L"Qwen3.5-0.8B-Q4_K_M.gguf");
     if (!std::filesystem::exists(path)) {
         std::printf("  SKIP (Qwen3.5-0.8B-Q4_K_M.gguf not found)\n");
         return true;
@@ -732,7 +733,7 @@ bool test_nvfp4_kernels() {
 
 bool test_inkling2_tokenizer() {
     std::printf("Test T: Inkling2 GPT4O + ignore_merges tokenizer parity vs llama-tokenize...\n");
-    const wchar_t* path = L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Inkling-2-Mini-UD-Q4_K_M.gguf";
+    const wchar_t* path = model_file(L"Inkling-2-Mini-UD-Q4_K_M.gguf");
     if (!std::filesystem::exists(path)) {
         std::printf("  SKIP (Inkling-2-Mini-UD-Q4_K_M.gguf not found)\n");
         return true;

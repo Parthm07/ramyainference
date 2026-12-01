@@ -1,3 +1,4 @@
+#include <filesystem>
 #include "core/gguf.hpp"
 #include "core/packed_format.hpp"
 #include "core/types.hpp"
@@ -55,7 +56,7 @@ struct SynthGgufWriter {
     }
 
     bool write(const std::wstring& path) {
-        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
         if (!ofs) return false;
         auto w_u32 = [&](uint32_t x) { ofs.write(reinterpret_cast<const char*>(&x), 4); };
         auto w_i32 = [&](int32_t x)  { ofs.write(reinterpret_cast<const char*>(&x), 4); };
@@ -263,8 +264,8 @@ bool test_synthetic_inkling2_loop() {
         }
     }
 
-    const std::wstring gguf_p = L"build\\synth_inkling2.gguf";
-    const std::wstring pack_p = L"build\\synth_inkling2.packed";
+    const std::wstring gguf_p = L"build/synth_inkling2.gguf";
+    const std::wstring pack_p = L"build/synth_inkling2.packed";
     CHECK(w.write(gguf_p), "write synth_inkling2.gguf");
     auto pk = pack_gguf_sidecar(gguf_p, pack_p);
     CHECK(static_cast<bool>(pk), "pack synth_inkling2.packed");

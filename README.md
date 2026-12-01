@@ -110,6 +110,19 @@ cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC
 .\build\ramyainfer.exe bench -m models\Qwen3-0.6B-Q8_0.packed -p 512 -n 128 -r 3 -t 0 --profile
 ```
 
+### Linux (Colab, cloud machines, WSL)
+
+The same sources build on x86-64 Linux with GCC 12+ or Clang 15+ (AVX2 CPU required; AVX-VNNI / AVX-512 are picked up at run time by the JIT):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/ramyainfer probe
+RI_MODELS_DIR=$PWD/models ./build/test_slice2      # tests look for models in $RI_MODELS_DIR (default ./models)
+```
+
+Status: all 7 test suites pass on Linux (Ubuntu 26.04, GCC 15, under WSL2), including byte-identical greedy output vs llama.cpp for Qwen3-0.6B and the Ternary-Bonsai 27B models, and Inkling-2-Mini synthetic parity. Expert reads use `pread` workers (O_DIRECT where the filesystem allows it); `io_uring` is not used yet. GPU offload on Linux is not implemented yet (the Vulkan backend loads `libvulkan.so.1` and passes its tests; a CUDA backend is planned).
+
 ---
 
 ## Documentation

@@ -1,6 +1,6 @@
 #include "core/gguf.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <algorithm>
 #include <cstring>
 

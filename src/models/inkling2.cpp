@@ -4,7 +4,7 @@
 #include "kernels/nvfp4.hpp"
 #include "kernels/ref_kernels.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <immintrin.h>
 #include <algorithm>
 #include <cmath>

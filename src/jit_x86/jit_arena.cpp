@@ -1,11 +1,12 @@
 #include "jit_x86/jit_arena.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <xbyak.h>
 #include <cstring>
 
 namespace winfer {
 
+#ifdef _WIN32
 namespace {
 using SetProcessValidCallTargetsFn = BOOL(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, PCFG_CALL_TARGET_INFO);
 
@@ -19,6 +20,37 @@ void register_cfg_target(void* arena_base, size_t arena_size, size_t entry_offse
     fn(GetCurrentProcess(), arena_base, arena_size, 1, &info);
 }
 } // namespace
+#else
+namespace {
+void register_cfg_target(void*, size_t, size_t) {}
+
+// Every JIT kernel is emitted for the Windows x64 calling convention (args in rcx/rdx/r8/r9, args 5+ on the
+// stack above 32 bytes of shadow space, rsi/rdi/xmm6-15 callee-saved). On System V hosts (Linux) each finalized
+// kernel is entered through this adapter instead of being rewritten. All kernel signatures take <= 7
+// integer/pointer arguments and no floating-point arguments, so a fixed 7-argument shuffle is exact. The
+// Win64 callee-saved set is a superset of System V's, so register preservation needs nothing more.
+struct SysVToWin64Thunk : Xbyak::CodeGenerator {
+    explicit SysVToWin64Thunk(const void* target) : Xbyak::CodeGenerator(256) {
+        using namespace Xbyak;
+        // Entry: rsp % 16 == 8. 72 bytes keeps the call site 16-byte aligned:
+        // [rsp+0..31] shadow space, [rsp+32] arg5, [rsp+40] arg6, [rsp+48] arg7.
+        sub(rsp, 72);
+        mov(ptr[rsp + 32], r8);
+        mov(ptr[rsp + 40], r9);
+        mov(rax, ptr[rsp + 72 + 8]); // SysV arg7 (first stack argument)
+        mov(ptr[rsp + 48], rax);
+        mov(r9, rcx);
+        mov(r8, rdx);
+        mov(rdx, rsi);
+        mov(rcx, rdi);
+        mov(rax, reinterpret_cast<uint64_t>(target));
+        call(rax);
+        add(rsp, 72);
+        ret();
+    }
+};
+} // namespace
+#endif
 
 JitCodeArena::~JitCodeArena() {
     shutdown();
@@ -55,6 +87,7 @@ Result<const void*> JitCodeArena::finalize_code(const uint8_t* code, size_t byte
     if (aligned_off + protect_len > capacity_) {
         return fail("JitCodeArena out of space");
     }
+#ifdef _WIN32
     std::memcpy(base_ + aligned_off, code, bytes);
     DWORD old_prot = 0;
     if (!VirtualProtect(base_ + aligned_off, protect_len, PAGE_EXECUTE_READ, &old_prot)) {
@@ -64,6 +97,26 @@ Result<const void*> JitCodeArena::finalize_code(const uint8_t* code, size_t byte
     register_cfg_target(base_, capacity_, aligned_off);
     offset_ = aligned_off + protect_len;
     return base_ + aligned_off;
+#else
+    // Kernel and its System V adapter share one W^X page run: [kernel][pad to 64][thunk].
+    const uint8_t* kernel_addr = base_ + aligned_off;
+    SysVToWin64Thunk thunk(kernel_addr);
+    const size_t thunk_off = align_up(bytes, 64);
+    const size_t total = thunk_off + thunk.getSize();
+    const size_t prot_len = align_up(total, 4096);
+    if (aligned_off + prot_len > capacity_) {
+        return fail("JitCodeArena out of space");
+    }
+    std::memcpy(base_ + aligned_off, code, bytes);
+    std::memcpy(base_ + aligned_off + thunk_off, thunk.getCode(), thunk.getSize());
+    DWORD old_prot = 0;
+    if (!VirtualProtect(base_ + aligned_off, prot_len, PAGE_EXECUTE_READ, &old_prot)) {
+        return fail("mprotect(RX) failed");
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(base_ + aligned_off), reinterpret_cast<char*>(base_ + aligned_off + total));
+    offset_ = aligned_off + prot_len;
+    return base_ + aligned_off + thunk_off;
+#endif
 }
 
 namespace {

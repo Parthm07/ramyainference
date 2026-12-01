@@ -1,6 +1,6 @@
 #include "core/safetensors.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <filesystem>
 #include <set>
 

@@ -5,8 +5,10 @@
 #include "core/gguf.hpp"
 #include "speculative/suffix_decoder.hpp"
 
-#include <windows.h>
-#include <psapi.h>
+#include "platform/os.hpp"
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <immintrin.h>
 #include <algorithm>
 #include <cmath>
@@ -36,11 +38,17 @@ struct WinMemoryRangeEntryLocal {
 };
 
 void prefetch_va_range(const void* ptr, size_t bytes) {
+#ifdef _WIN32
     static auto fn = reinterpret_cast<PrefetchVirtualMemoryFn>(
         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
     if (!fn || !ptr || bytes == 0) return;
     WinMemoryRangeEntryLocal entry{const_cast<void*>(ptr), bytes};
     fn(GetCurrentProcess(), 1, &entry, 0);
+#else
+    if (!ptr || bytes == 0) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(4095);
+    madvise(reinterpret_cast<void*>(a), bytes + (reinterpret_cast<uintptr_t>(ptr) - a), MADV_WILLNEED);
+#endif
 }
 
 inline float hsum256_local(__m256 v) {
@@ -956,6 +964,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             // Mapped MoE experts live in the page cache; a soft working-set minimum sized to the RAM budget
             // makes Windows prefer trimming other pages, so cached experts stay mapped (fewer soft faults).
             // Soft (not hard) so the system can still reclaim them under real memory pressure.
+#ifdef _WIN32
             SIZE_T cur_min = 0, cur_max = 0;
             DWORD flags = 0;
             if (GetProcessWorkingSetSizeEx(GetCurrentProcess(), &cur_min, &cur_max, &flags)) {
@@ -965,6 +974,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                 SetProcessWorkingSetSizeEx(GetCurrentProcess(), new_min, new_max,
                                            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
             }
+#endif
         }
     } else if (use_stream_ioring) {
         load_stats_.streamed_bytes = unpinned_bytes;

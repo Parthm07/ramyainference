@@ -1,14 +1,32 @@
 #include "jit_x86/cpu_probe.hpp"
 
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 #include <cstring>
 
 namespace winfer {
 
 namespace {
 void cpuid_ex(int leaf, int subleaf, int regs[4]) {
+#ifdef _WIN32
     __cpuidex(regs, leaf, subleaf);
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(static_cast<unsigned>(leaf), static_cast<unsigned>(subleaf), a, b, c, d);
+    regs[0] = static_cast<int>(a); regs[1] = static_cast<int>(b);
+    regs[2] = static_cast<int>(c); regs[3] = static_cast<int>(d);
+#endif
 }
+#ifndef _WIN32
+uint64_t _xgetbv(unsigned idx) {
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(idx));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+#endif
 } // namespace
 
 CpuFeatures probe_cpu_features() {

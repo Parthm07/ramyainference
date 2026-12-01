@@ -14,7 +14,7 @@
 #include "win32_io/io_engine.hpp"
 #include "gpu_vk/vk_backend.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <immintrin.h>
 #include <xbyak.h>
 #include <atomic>

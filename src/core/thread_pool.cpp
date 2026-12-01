@@ -1,12 +1,138 @@
 #include "core/thread_pool.hpp"
 
-#include <windows.h>
-#include <intrin.h>
+#include "platform/os.hpp"
 #include <immintrin.h>
 #include <algorithm>
 #include <map>
+#include <cstring>
+
+#ifndef _WIN32
+#include <climits>
+#include <cstdio>
+#include <fstream>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sched.h>
+#include <set>
+#include <string>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace winfer {
+
+#ifndef _WIN32
+namespace {
+
+// WaitOnAddress / WakeByAddressAll on Linux: futex on the (little-endian) low 32-bit word. The 64-bit epoch
+// counters only ever increment, which always changes their low word, so waiting on it is exact.
+void WaitOnAddress(volatile void* addr, const void* cmp, size_t size, uint32_t /*timeout*/) {
+    uint32_t expect = 0;
+    std::memcpy(&expect, cmp, size < 4 ? size : 4);
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(const_cast<void*>(addr)), FUTEX_WAIT_PRIVATE, expect, nullptr,
+            nullptr, 0);
+}
+void WakeByAddressAll(volatile void* addr) {
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(const_cast<void*>(addr)), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr,
+            nullptr, 0);
+}
+
+std::set<int> parse_cpu_list(const std::string& path) {
+    std::set<int> out;
+    std::ifstream f(path);
+    std::string txt;
+    if (!(f >> txt)) return out;
+    size_t i = 0;
+    while (i < txt.size()) {
+        size_t j = txt.find(',', i);
+        if (j == std::string::npos) j = txt.size();
+        const std::string part = txt.substr(i, j - i);
+        const size_t dash = part.find('-');
+        if (dash == std::string::npos) {
+            out.insert(std::stoi(part));
+        } else {
+            const int a = std::stoi(part.substr(0, dash)), b = std::stoi(part.substr(dash + 1));
+            for (int c = a; c <= b; ++c) out.insert(c);
+        }
+        i = j + 1;
+    }
+    return out;
+}
+
+int read_int_file(const std::string& path, int dflt) {
+    std::ifstream f(path);
+    int v = dflt;
+    if (!(f >> v)) return dflt;
+    return v;
+}
+
+} // namespace
+
+// Linux topology: logical CPUs from the affinity mask; physical cores from sysfs core_id/package; hybrid Intel
+// parts expose their P-cores under /sys/devices/cpu_core/cpus and E-cores under /sys/devices/cpu_atom/cpus.
+// CPU "set ids" are logical CPU index + 1 (0 means "do not pin" in worker_loop).
+CpuTopology probe_cpu_topology() {
+    CpuTopology topo;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    std::vector<int> cpus;
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) if (CPU_ISSET(c, &mask)) cpus.push_back(c);
+    }
+    if (cpus.empty()) {
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        for (int c = 0; c < (n > 0 ? n : 1); ++c) cpus.push_back(c);
+    }
+    const std::set<int> p_list = parse_cpu_list("/sys/devices/cpu_core/cpus");
+    const std::set<int> e_list = parse_cpu_list("/sys/devices/cpu_atom/cpus");
+    const bool hybrid = !p_list.empty() && !e_list.empty();
+
+    std::map<long, uint8_t> core_ids; // (package << 20 | core_id) -> dense index
+    for (int c : cpus) {
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
+        const long pkg = read_int_file(base + "physical_package_id", 0);
+        const long cid = read_int_file(base + "core_id", c);
+        const long key = (pkg << 20) | cid;
+        if (!core_ids.count(key)) core_ids[key] = static_cast<uint8_t>(core_ids.size() & 0xFF);
+        CpuTopology::CoreSetGroup g;
+        g.id = static_cast<uint32_t>(c + 1);
+        g.efficiency_class = (hybrid && e_list.count(c)) ? 0 : 1;
+        g.core_index = core_ids[key];
+        g.logical_index = static_cast<uint8_t>(c & 0xFF);
+        g.parked = false;
+        topo.all_logical.push_back(g);
+    }
+    topo.total_logical = static_cast<uint32_t>(topo.all_logical.size());
+    std::map<uint8_t, uint32_t> seen_p_cores, seen_e_cores;
+    for (const auto& g : topo.all_logical) {
+        if (g.efficiency_class == 1) {
+            if (!seen_p_cores.count(g.core_index)) {
+                seen_p_cores[g.core_index] = g.id;
+                topo.p_core_cpu_sets.push_back(g.id);
+            }
+        } else {
+            if (!seen_e_cores.count(g.core_index)) seen_e_cores[g.core_index] = g.id;
+            topo.e_core_cpu_sets.push_back(g.id);
+        }
+    }
+    topo.p_core_count = static_cast<uint32_t>(topo.p_core_cpu_sets.size());
+    topo.e_core_count = static_cast<uint32_t>(seen_e_cores.size());
+    return topo;
+}
+
+bool pin_current_thread_cpu_sets(const std::vector<uint32_t>& ids) {
+    if (ids.empty()) return false;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    for (uint32_t id : ids) if (id > 0 && id - 1 < CPU_SETSIZE) CPU_SET(static_cast<int>(id - 1), &mask);
+    return pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) == 0;
+}
+
+void set_current_thread_eco_qos(bool /*enable*/) {
+    // No portable per-thread efficiency QoS on Linux; the scheduler handles hybrid placement.
+}
+
+#else
 
 CpuTopology probe_cpu_topology() {
     CpuTopology topo;
@@ -91,6 +217,8 @@ void set_current_thread_eco_qos(bool enable) {
     state.StateMask = enable ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;
     SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &state, sizeof(state));
 }
+
+#endif
 
 ComputePool::~ComputePool() {
     shutdown();

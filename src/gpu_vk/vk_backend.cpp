@@ -8,7 +8,10 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
+#include "platform/os.hpp"
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -70,8 +73,12 @@ bool GpuVkBackend::load_vulkan_procs() {
     auto mod = reinterpret_cast<HMODULE>(dll_);
     if (!mod) return false;
 
+#ifdef _WIN32
     vkGetInstanceProcAddr_ = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         reinterpret_cast<void*>(GetProcAddress(mod, "vkGetInstanceProcAddr")));
+#else
+    vkGetInstanceProcAddr_ = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(mod, "vkGetInstanceProcAddr"));
+#endif
     if (!vkGetInstanceProcAddr_) return false;
 
     vkCreateInstance_ = reinterpret_cast<PFN_vkCreateInstance>(
@@ -97,10 +104,18 @@ Result<void> GpuVkBackend::init() {
     std::lock_guard<std::mutex> lk(mu_);
     if (ready_) return Result<void>();
 
+#ifdef _WIN32
     HMODULE mod = LoadLibraryW(L"vulkan-1.dll");
     if (!mod) {
         return fail("vulkan: vulkan-1.dll not found on system");
     }
+#else
+    HMODULE mod = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!mod) mod = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!mod) {
+        return fail("vulkan: libvulkan.so.1 not found on system");
+    }
+#endif
     dll_ = mod;
     if (!load_vulkan_procs()) {
         shutdown();
@@ -228,11 +243,11 @@ Result<void> GpuVkBackend::init() {
     const uint64_t limit_bytes = best_props.limits.maxStorageBufferRange > 0
         ? static_cast<uint64_t>(best_props.limits.maxStorageBufferRange)
         : (128ull * 1024 * 1024);
-    max_chunk_bytes_ = (std::min)(64ull * 1024 * 1024, (std::max)(4ull * 1024 * 1024, limit_bytes));
+    max_chunk_bytes_ = (std::min<uint64_t>)(64ull * 1024 * 1024, (std::max<uint64_t>)(4ull * 1024 * 1024, limit_bytes));
     const uint64_t quarter_vram = (info_.device_local_mb > 0)
         ? (info_.device_local_mb * 1024ull * 1024ull / 4ull)
         : (128ull * 1024 * 1024);
-    max_w_cache_bytes_ = (std::min)(256ull * 1024 * 1024, (std::max)(64ull * 1024 * 1024, quarter_vram));
+    max_w_cache_bytes_ = (std::min<uint64_t>)(256ull * 1024 * 1024, (std::max<uint64_t>)(64ull * 1024 * 1024, quarter_vram));
 
     float q_prio = 1.0f;
     VkDeviceQueueCreateInfo dqci{};
@@ -472,7 +487,11 @@ void GpuVkBackend::shutdown() {
         instance_ = 0;
     }
     if (dll_) {
+#ifdef _WIN32
         FreeLibrary(reinterpret_cast<HMODULE>(dll_));
+#else
+        dlclose(dll_);
+#endif
         dll_ = nullptr;
     }
 }

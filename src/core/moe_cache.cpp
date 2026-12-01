@@ -1,6 +1,6 @@
 #include "core/moe_cache.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <algorithm>
 #include <cstdio>
 

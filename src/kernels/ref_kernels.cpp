@@ -1,4 +1,5 @@
 #include "kernels/ref_kernels.hpp"
+#include <immintrin.h>
 
 #include <algorithm>
 #include <cmath>

@@ -13,8 +13,21 @@
 #include "core/sampling.hpp"
 #include "models/qwen35.hpp"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using SOCKET = int;
+#define INVALID_SOCKET (-1)
+#define SD_BOTH SHUT_RDWR
+inline int closesocket(SOCKET s) { return ::close(s); }
+inline int WSAGetLastError() { return errno; }
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -305,8 +318,12 @@ int run_server(const ServeOptions& opt) {
     st.speculate = opt.speculate;
     st.model_id = opt.model_id;
 
+#ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { std::fprintf(stderr, "WSAStartup failed\n"); return 1; }
+#else
+    auto WSACleanup = [] {};
+#endif
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (ls == INVALID_SOCKET) { std::fprintf(stderr, "socket() failed\n"); WSACleanup(); return 1; }
     sockaddr_in addr{};

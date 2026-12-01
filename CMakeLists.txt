@@ -5,15 +5,26 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(NOT WIN32)
-    message(FATAL_ERROR "ramyainference v1 targets Windows 11 x64 first.")
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|amd64")
+    message(FATAL_ERROR "ramyainference needs an x86-64 CPU (the hot kernels are x86 JIT code).")
 endif()
 
-add_compile_definitions(
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    _CRT_SECURE_NO_WARNINGS
-)
+if(WIN32)
+    add_compile_definitions(
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _CRT_SECURE_NO_WARNINGS
+    )
+else()
+    # Linux (Colab / cloud GPUs): Win32-on-POSIX shim + native I/O, futex parking and System V JIT thunks.
+    # x86-64-v3 = AVX2/FMA/F16C/BMI2, the floor every intrinsic path assumes; wider ISAs are picked by the JIT.
+    find_package(Threads REQUIRED)
+    if(NOT CMAKE_BUILD_TYPE)
+        set(CMAKE_BUILD_TYPE Release)
+    endif()
+    add_compile_options(-march=x86-64-v3 -mtune=generic -ffp-contract=off -fno-strict-aliasing -Wall -Wno-unused-function
+                        -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare)
+endif()
 
 # Base binary stays SSE4.2-compatible; hot paths use CPUID + runtime Xbyak JIT (AVX2/VNNI/AVX-512).
 if(MSVC)
@@ -33,7 +44,8 @@ add_library(winfer_core STATIC
     src/core/thread_pool.cpp
     src/core/sampling.cpp
     src/core/packed_format.cpp
-    src/win32_io/io_engine.cpp
+    $<IF:$<BOOL:${WIN32}>,src/win32_io/io_engine.cpp,src/win32_io/io_engine_posix.cpp>
+    $<$<NOT:$<BOOL:${WIN32}>>:src/platform/posix_win32.cpp>
     src/memory_gov/memory_gov.cpp
     src/jit_x86/cpu_probe.cpp
     src/jit_x86/jit_arena.cpp
@@ -55,18 +67,25 @@ target_include_directories(winfer_core SYSTEM PUBLIC
     third_party/xbyak
     third_party/xxhash
 )
-target_link_libraries(winfer_core PUBLIC
-    xxhash
-    kernel32
-    advapi32
-    bcrypt
-    dxgi
-    synchronization
-    psapi
-)
+if(WIN32)
+    target_link_libraries(winfer_core PUBLIC
+        xxhash
+        kernel32
+        advapi32
+        bcrypt
+        dxgi
+        synchronization
+        psapi
+    )
+else()
+    target_link_libraries(winfer_core PUBLIC xxhash Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 
 add_executable(ramyainfer src/app/main.cpp src/app/server.cpp)
-target_link_libraries(ramyainfer PRIVATE winfer_core ws2_32)
+target_link_libraries(ramyainfer PRIVATE winfer_core)
+if(WIN32)
+    target_link_libraries(ramyainfer PRIVATE ws2_32)
+endif()
 
 add_executable(test_slice1 tests/test_slice1.cpp)
 target_link_libraries(test_slice1 PRIVATE winfer_core)

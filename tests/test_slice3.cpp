@@ -1,3 +1,4 @@
+#include "test_paths.hpp"
 #include "core/gguf.hpp"
 #include "core/packed_format.hpp"
 #include "core/types.hpp"
@@ -25,9 +26,9 @@ using namespace winfer;
 
 namespace {
 
-constexpr const wchar_t* kBonsaiPackedPath =
-    L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Ternary-Bonsai-2.5-27B-PQ2_0-mtp.packed";
-constexpr const wchar_t* kBonsai27BPath =
+const wchar_t* const kBonsaiPackedPath =
+    model_file(L"Ternary-Bonsai-2.5-27B-PQ2_0-mtp.packed");
+const wchar_t* const kBonsai27BPath =
     L"C:\\Users\\suyash\\.cache\\huggingface\\hub\\models--prism-ml--Ternary-Bonsai-2.5-27B-GGUF"
     L"\\snapshots\\28a7093cc25bc151cc2b284c5570f12ce343fdcf\\Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf";
 
@@ -78,7 +79,7 @@ struct SynthGgufWriter {
     }
 
     bool write(const std::wstring& path) {
-        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
         if (!ofs) return false;
         auto w_u32 = [&](uint32_t x) { ofs.write(reinterpret_cast<const char*>(&x), 4); };
         auto w_i32 = [&](int32_t x)  { ofs.write(reinterpret_cast<const char*>(&x), 4); };
@@ -417,8 +418,8 @@ bool test_bonsai_golden_parity(Qwen35Model& model) {
 // Stock (non-ternary) Qwen3.5: tied embeddings, Q8_0 ssm_alpha/beta, no Hadamard, no MTP.
 // Golden = upstream llama.cpp b12669 (30ec35ae2) CPU:
 //   llama-completion -m Qwen3.5-0.8B-Q8_0.gguf -p <prompt> -n 64 --temp 0 -t 4 -dev none -no-cnv
-constexpr const wchar_t* kQwen35SmallPath =
-    L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3.5-0.8B-Q8_0.gguf";
+const wchar_t* const kQwen35SmallPath =
+    model_file(L"Qwen3.5-0.8B-Q8_0.gguf");
 constexpr const char* kQwen35SmallGolden = R"GOLD(The sky appears blue because sunlight is scattered by the Earth's atmosphere, with shorter wavelengths of blue light being scattered more effectively than longer ones. This scattering effect is most pronounced at the upper levels of the atmosphere, where the path length for light is greatest, giving us the classic blue hue we see.
 
 Furthermore, the)GOLD";
@@ -437,6 +438,40 @@ bool test_qwen35_small_golden() {
     const std::string prompt = "<|im_start|>user\nExplain in three sentences why the sky is blue.<|im_end|>\n"
                                "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     auto ids = model.tokenizer().encode(prompt, true);
+#ifndef _WIN32
+    // This 0.8B model sits on near-ties that flip with the compiler/libm: llama.cpp b12669 itself prints different
+    // text on Linux (GCC + glibc) than on Windows (MSVC), so a byte-exact golden is platform specific. On Linux the
+    // check is teacher-forced against llama.cpp's own Linux output: at every step llama's token must be our argmax
+    // or within a near-tie margin of it (a real numerics bug moves logits by far more than that).
+    {
+        const char* kLinuxGolden =
+            "The sky appears blue because sunlight hits the Earth's atmosphere, where the shorter wavelengths of blue "
+            "light scatter more than the longer wavelengths of red light. This scattering effect is most intense at the "
+            "top of the atmosphere, where the path length for blue light is shortest, giving us the familiar blue hue."
+            "\n\nAs the sun sets";
+        const auto forced = model.tokenizer().encode(kLinuxGolden, false);
+        const size_t V = model.config().vocab_size;
+        model.reset_state();
+        CHECK(static_cast<bool>(model.eval_tokens(ids.data(), ids.size(), 0, true)), "Qwen3.5-0.8B prompt eval failed");
+        float worst_gap = 0.0f;
+        size_t n_not_top = 0;
+        for (size_t i = 0; i < forced.size(); ++i) {
+            const float* lg = model.logits();
+            float mx = lg[0];
+            for (size_t v = 1; v < V; ++v) mx = (std::max)(mx, lg[v]);
+            const float gap = mx - lg[forced[i]];
+            if (gap > 0.0f) ++n_not_top;
+            worst_gap = (std::max)(worst_gap, gap);
+            int32_t t = forced[i];
+            CHECK(static_cast<bool>(model.eval_tokens(&t, 1, static_cast<uint32_t>(ids.size() + i), true)), "forced eval failed");
+        }
+        std::printf("  Linux: teacher-forced %zu llama.cpp tokens: %zu not our argmax, worst logit gap %.4f\n",
+                    forced.size(), n_not_top, worst_gap);
+        CHECK(worst_gap < 0.25f, "Qwen3.5-0.8B: a llama.cpp (Linux) token is far below our argmax: numerics diverge");
+        std::printf("  PASS (every llama.cpp Linux token is our argmax or a near-tie)\n");
+        return true;
+    }
+#endif
     for (bool spec : {false, true}) {
         std::string out;
         auto gr = model.generate_greedy(ids, 64, spec, [&](int32_t t) { out += model.tokenizer().decode_token(t); });
@@ -454,8 +489,8 @@ bool test_qwen35_small_golden() {
 
 // PTQ1_0 (base-3, 1.75 bpw) holds the same ternary weights as PQ2_0, losslessly repacked to bit-plane
 // panels at pack time; its greedy output must match the same PrismML goldens.
-constexpr const wchar_t* kBonsaiPtq1Path =
-    L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.packed";
+const wchar_t* const kBonsaiPtq1Path =
+    model_file(L"Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.packed");
 
 bool test_real_bonsai_ptq1() {
     if (!std::filesystem::exists(kBonsaiPtq1Path)) {
@@ -476,7 +511,7 @@ bool test_real_bonsai_ptq1() {
 // Dense qwen3 through the general Qwen35Model must reproduce the Q8_0-specialised Qwen3Model exactly
 // (Qwen3Model itself is gated against llama.cpp in test_slice2).
 bool test_dense_qwen3_generic() {
-    const wchar_t* path = L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3-0.6B-Q8_0.gguf";
+    const wchar_t* path = model_file(L"Qwen3-0.6B-Q8_0.gguf");
     if (!std::filesystem::exists(path)) {
         std::printf("Test 1c [SKIP]: Qwen3-0.6B-Q8_0.gguf not found\n");
         return true;
@@ -692,8 +727,8 @@ bool test_synthetic_moe(GGMLType expert_type) {
 // cached KV / DeltaNet state and still generate exactly what a fresh (uncached) run generates.
 bool test_prefix_reuse() {
     std::printf("Test 1e: multi-turn prompt-prefix reuse (hybrid + dense) == fresh run...\n");
-    for (const wchar_t* path : {L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3.5-0.8B-Q8_0.gguf",
-                                L"C:\\Users\\suyash\\Downloads\\ramyainference\\models\\Qwen3-0.6B-Q8_0.gguf"}) {
+    for (const wchar_t* path : {model_file(L"Qwen3.5-0.8B-Q8_0.gguf"),
+                                model_file(L"Qwen3-0.6B-Q8_0.gguf")}) {
         if (!std::filesystem::exists(path)) continue;
         Qwen35RunConfig cfg;
         cfg.max_context = 512;

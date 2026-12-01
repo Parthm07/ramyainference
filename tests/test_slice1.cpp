@@ -8,7 +8,7 @@
 #include "memory_gov/memory_gov.hpp"
 #include "win32_io/io_engine.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -270,7 +270,11 @@ int test_memory_governor() {
     CHECK(cache.has_value(), "alloc_cache_arena");
 
     std::memset(cache->base, 0xA5, cache->size);
+#ifdef _WIN32
     CHECK(gov.offer_cache(*cache), "OfferVirtualMemory");
+#else
+    CHECK(!gov.offer_cache(*cache), "offer_cache must report unsupported on Linux (no keep/discard answer)");
+#endif
     (void)gov.reclaim_cache(*cache);
 
     // State-machine fault-injection checks + real memory-ballast probe
@@ -307,7 +311,7 @@ int test_memory_governor() {
 }
 
 int test_real_qwen_pack_and_unpack() {
-    const std::wstring qwen_path = L"models\\Qwen3-0.6B-Q8_0.gguf";
+    const std::wstring qwen_path = L"models/Qwen3-0.6B-Q8_0.gguf";
     if (GetFileAttributesW(qwen_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         std::printf("[5] SKIP: models\\Qwen3-0.6B-Q8_0.gguf not found\n");
         return 0;
@@ -321,8 +325,8 @@ int test_real_qwen_pack_and_unpack() {
     std::printf("[5] Qwen3-0.6B-Q8_0: %llu tensors, %llu bytes, sha256=%s\n",
                 gf->tensor_count, gf->file_bytes, sha256_hex(*orig_sha).substr(0, 16).c_str());
 
-    const std::wstring packed_path = L"models\\Qwen3-0.6B-Q8_0.packed";
-    const std::wstring unpacked_path = L"models\\Qwen3-0.6B-Q8_0.roundtrip.gguf";
+    const std::wstring packed_path = L"models/Qwen3-0.6B-Q8_0.packed";
+    const std::wstring unpacked_path = L"models/Qwen3-0.6B-Q8_0.roundtrip.gguf";
 
     auto pst = pack_gguf_sidecar(qwen_path, packed_path);
     CHECK(pst.has_value(), pst ? "ok" : pst.error().message.c_str());

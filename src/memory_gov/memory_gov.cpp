@@ -1,13 +1,19 @@
 #include "memory_gov/memory_gov.hpp"
 
-#include <windows.h>
-#include <psapi.h>
+#include "platform/os.hpp"
+#ifdef _WIN32
 #include <dxgi1_4.h>
+#else
+#include "platform/posix_util.hpp"
+#include <cstdio>
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <cstring>
 
 namespace winfer {
 
+#ifdef _WIN32
 namespace {
 
 using OfferVirtualMemoryFn = DWORD(WINAPI*)(PVOID, SIZE_T, OFFER_PRIORITY);
@@ -95,6 +101,7 @@ void query_dxgi_vram(MemorySnapshot& snap) {
 }
 
 } // namespace
+#endif
 
 const char* gov_state_name(GovState s) {
     switch (s) {
@@ -125,6 +132,81 @@ MemoryGovernor::~MemoryGovernor() {
     shutdown();
 }
 
+#ifndef _WIN32
+namespace {
+// /proc/meminfo value in bytes (0 if absent).
+uint64_t meminfo_bytes(const char* key) {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    uint64_t out = 0;
+    const size_t klen = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, klen) == 0 && line[klen] == ':') {
+            unsigned long long kb = 0;
+            if (std::sscanf(line + klen + 1, "%llu", &kb) == 1) out = kb * 1024ull;
+            break;
+        }
+    }
+    std::fclose(f);
+    return out;
+}
+bool strict_overcommit() {
+    FILE* f = std::fopen("/proc/sys/vm/overcommit_memory", "r");
+    if (!f) return false;
+    int v = 0;
+    const bool ok = std::fscanf(f, "%d", &v) == 1;
+    std::fclose(f);
+    return ok && v == 2;
+}
+} // namespace
+
+Result<MemorySnapshot> MemoryGovernor::init(uint64_t desktop_headroom_override) {
+    shutdown();
+    headroom_override_ = desktop_headroom_override;
+    state_ = GovState::Probe;
+    auto snap = sample();
+    avail_start_ = snap.avail_phys;
+    own_start_ = snap.own_working_set;
+    snap = sample();
+    state_ = GovState::Plan;
+    return snap;
+}
+
+void MemoryGovernor::shutdown() {}
+
+MemorySnapshot MemoryGovernor::sample() {
+    MemorySnapshot s{};
+    s.total_phys = meminfo_bytes("MemTotal");
+    s.avail_phys = meminfo_bytes("MemAvailable");
+    if (strict_overcommit()) { // only then is CommitLimit enforced by the kernel
+        s.commit_total = meminfo_bytes("Committed_AS");
+        s.commit_limit = meminfo_bytes("CommitLimit");
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        s.own_working_set = pmc.WorkingSetSize;
+        s.own_private_bytes = pmc.PrivateUsage;
+    }
+    // A server/notebook has no desktop to protect, but the OS and page cache still need room.
+    const uint64_t min_h = 1024ull * 1024 * 1024;
+    const uint64_t ten_pct = s.total_phys / 10;
+    s.headroom_ram = headroom_override_ > 0 ? headroom_override_ : (std::max)(min_h, ten_pct);
+    s.hysteresis = (std::max<uint64_t>)(256ull * 1024 * 1024, s.total_phys / 50);
+    s.low_mem_signal = s.avail_phys < s.total_phys / 20;
+    s.high_mem_signal = s.avail_phys > s.total_phys / 2;
+
+    const uint64_t avail0 = avail_start_ > 0 ? avail_start_ : s.avail_phys;
+    const uint64_t own0 = own_start_ > 0 ? own_start_ : s.own_working_set;
+    const uint64_t cap0 = static_cast<uint64_t>(0.90 * static_cast<double>(avail0)) + own0;
+    const uint64_t now_plus_own = s.avail_phys + s.own_working_set;
+    const uint64_t cap_now = now_plus_own > s.headroom_ram ? (now_plus_own - s.headroom_ram) : 0;
+    s.budget_ram = (std::min)(cap0, cap_now);
+    s.large_page_privilege = false;
+    s.large_page_min = 0;
+    return s;
+}
+#else
 Result<MemorySnapshot> MemoryGovernor::init(uint64_t desktop_headroom_override) {
     shutdown();
     headroom_override_ = desktop_headroom_override;
@@ -186,7 +268,7 @@ MemorySnapshot MemoryGovernor::sample() {
     const uint64_t min_h = 1280ull * 1024 * 1024; // 1.25 GiB desktop headroom
     const uint64_t ten_pct = s.total_phys / 10;
     s.headroom_ram = headroom_override_ > 0 ? headroom_override_ : (std::max)(min_h, ten_pct);
-    s.hysteresis = (std::max)(256ull * 1024 * 1024, s.total_phys / 50);
+    s.hysteresis = (std::max<uint64_t>)(256ull * 1024 * 1024, s.total_phys / 50);
 
     const uint64_t avail0 = avail_start_ > 0 ? avail_start_ : s.avail_phys;
     const uint64_t own0 = own_start_ > 0 ? own_start_ : s.own_working_set;
@@ -201,6 +283,7 @@ MemorySnapshot MemoryGovernor::sample() {
     query_dxgi_vram(s);
     return s;
 }
+#endif
 
 GovState MemoryGovernor::evaluate_transition(const MemorySnapshot& snap, uint64_t steady_high_seconds) {
     const uint64_t H = snap.headroom_ram;
@@ -245,6 +328,32 @@ bool MemoryGovernor::check_commit_safe(const MemorySnapshot& snap, uint64_t plan
     return snap.avail_phys >= planned_bytes + snap.headroom_ram;
 }
 
+#ifndef _WIN32
+Result<Arena> MemoryGovernor::alloc_hot_arena(size_t bytes, bool /*try_large_pages*/) {
+    if (bytes == 0) return fail("Zero-byte arena request");
+    auto snap = sample();
+    if (!check_commit_safe(snap, bytes)) return fail("Planned arena allocation would breach the commit limit");
+    const size_t sz = align_up(bytes, 4096);
+    void* p = posix::map_anonymous(sz, true); // transparent huge pages where the kernel allows
+    if (!p) return fail("mmap failed for hot arena");
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t off = 0; off < sz; off += 4096) vp[off] = 0;
+    state_ = GovState::Steady;
+    return Arena{p, sz, ArenaKind::Hot4KHardMin, false};
+}
+
+Result<Arena> MemoryGovernor::alloc_cache_arena(size_t bytes) {
+    if (bytes == 0) return fail("Zero-byte cache arena request");
+    const size_t sz = align_up(bytes, 4096);
+    auto snap = sample();
+    if (!check_commit_safe(snap, sz)) return fail("Cache arena allocation exceeds commit safety margin");
+    void* p = posix::map_anonymous(sz, true);
+    if (!p) return fail("mmap failed for cache arena");
+    volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+    for (size_t off = 0; off < sz; off += 4096) vp[off] = 0;
+    return Arena{p, sz, ArenaKind::CacheOfferable, false};
+}
+#else
 Result<Arena> MemoryGovernor::alloc_hot_arena(size_t bytes, bool try_large_pages) {
     if (bytes == 0) return fail("Zero-byte arena request");
     auto snap = sample();
@@ -299,6 +408,7 @@ Result<Arena> MemoryGovernor::alloc_cache_arena(size_t bytes) {
     for (size_t off = 0; off < sz; off += 4096) vp[off] = 0;
     return Arena{p, sz, ArenaKind::CacheOfferable, false};
 }
+#endif
 
 void MemoryGovernor::free_arena(Arena& a) {
     if (a.base) {
@@ -308,6 +418,11 @@ void MemoryGovernor::free_arena(Arena& a) {
     }
 }
 
+#ifndef _WIN32
+// Linux has no offer/reclaim with a "were the contents kept?" answer, so cache arenas are never offered.
+bool MemoryGovernor::offer_cache(Arena&) { return false; }
+bool MemoryGovernor::reclaim_cache(Arena& a) { a.offered = false; return true; }
+#else
 bool MemoryGovernor::offer_cache(Arena& a) {
     if (!a.base || a.size == 0 || a.kind != ArenaKind::CacheOfferable) return false;
     auto fn = get_offer_vm();
@@ -329,5 +444,7 @@ bool MemoryGovernor::reclaim_cache(Arena& a) {
     // ERROR_SUCCESS = contents preserved; ERROR_BUSY = OS discarded pages -> cache miss
     return err == ERROR_SUCCESS;
 }
+
+#endif
 
 } // namespace winfer

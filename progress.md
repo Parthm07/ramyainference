@@ -319,3 +319,17 @@ Strata (github.com/Niko1221/Strata, MIT, C++) has a CPU-only backend in its Inkl
 
 Strata's peak working set was only 1.93 GB (4.77 GB private): its experts are memory-mapped and re-faulted from the SSD every token. Its docs ask for 16–32 GB of RAM for Inkling on CPU, so this 16 GB laptop with a 16.6 GB model is outside what its CPU path is built for. Its intended setup is a discrete GPU holding the trunk and an expert cache in VRAM with all experts in RAM, and no GPU was available here to test that.
 
+### 2026-12-01 (night) — Linux port (for Colab / cloud GPUs)
+
+The engine now builds and runs on x86-64 Linux from the same sources; Windows code paths are unchanged.
+
+- `src/platform/os.hpp`: `<windows.h>` on Windows; elsewhere a small Win32-on-POSIX shim (`posix_win32.{hpp,cpp}`) for the subset used by the loaders/packer/models (file I/O, mappings, VirtualAlloc/Protect, QPC, process counters, UTF-8).
+- Native Linux code for the parts that matter: `io_engine_posix.cpp` (pread worker pool, O_DIRECT with page-cache fallback, same async begin/finish API), futex parking + sysfs topology (incl. hybrid `cpu_core`/`cpu_atom`) in the thread pool, `/proc/meminfo` memory governor with transparent huge pages for hot/cache arenas, portable SHA-256, cpuid/xgetbv, dlopen'd `libvulkan.so.1`, BSD sockets for `serve`.
+- JIT kernels are emitted for the Windows x64 ABI. On Linux every finalized kernel is entered through a generated System V → Win64 adapter (7 integer args, shadow space; all kernel signatures are integer/pointer only), so the kernels stay bit-identical.
+- Build: `-march=x86-64-v3 -ffp-contract=off` (no FMA contraction in scalar code).
+- Tests: model paths via `RI_MODELS_DIR` (`tests/test_paths.hpp`), forward-slash relative paths.
+
+Results under WSL2 (Ubuntu 26.04, GCC 15.2, 7 GB RAM): all 7 suites pass. Highlights: JIT Q8_0 matmuls bit-exact vs reference (AVX-VNNI and AVX2), Qwen3-0.6B 60-token greedy byte-identical to llama.cpp, Ternary-Bonsai 27B PQ2_0/PTQ1_0 byte-identical to the PrismML goldens, Inkling2 synthetic parity, Vulkan backend tests.
+
+Finding: Qwen3.5-0.8B's greedy text is not stable across platforms even for llama.cpp b12669 itself (Windows/MSVC and Linux/GCC+glibc print different continuations from the same prompt), because the model sits on near-ties that flip with last-bit libm/compiler differences. On Linux, test 1b therefore teacher-forces llama.cpp's own Linux output: 61/64 tokens are our argmax and the other 3 are near-ties (worst logit gap 0.14). Tried and dropped: double-precision "deterministic" exp/tanh/log1p — it made Windows and Linux agree with each other but broke the byte-exact Windows parity with llama.cpp (which uses the platform libm).
+

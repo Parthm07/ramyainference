@@ -3,7 +3,7 @@
 #include "core/gguf.hpp"
 #include "speculative/suffix_decoder.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <immintrin.h>
 #include <algorithm>
 #include <cmath>

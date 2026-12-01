@@ -1,7 +1,7 @@
 #include "core/packed_format.hpp"
 #include "kernels/kquant.hpp"
 
-#include <windows.h>
+#include "platform/os.hpp"
 #include <xxhash.h>
 #include <algorithm>
 #include <cstring>
@@ -91,6 +91,12 @@ Result<void> write_at(HANDLE h, uint64_t offset, const void* src, size_t bytes) 
 }
 
 Result<void> posix_replace_rename(const std::wstring& src, const std::wstring& dst) {
+#ifndef _WIN32
+    if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return fail("Failed to rename " + std::string("source -> packed"));
+    }
+    return {};
+#else
     HANDLE h = CreateFileW(src.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -109,6 +115,7 @@ Result<void> posix_replace_rename(const std::wstring& src, const std::wstring& d
         return fail("Failed to rename " + std::string("source -> packed"));
     }
     return {};
+#endif
 }
 
 uint64_t compute_footer_xxh3(const WpkFooter& f) {
