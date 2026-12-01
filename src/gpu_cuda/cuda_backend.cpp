@@ -204,7 +204,7 @@ Result<void> CudaBackend::run_matmul(CUfunction gemm, CUfunction gemv, const flo
     if (auto r = check(api_->cuMemcpyHtoDAsync(x_buf_.ptr, host_stage_, x_bytes, stream_), "upload X"); !r) return r;
 
     api_->cuEventRecord(ev0_, stream_);
-    if (M >= 4 || !gemv) {
+    if (M > 8 || !gemv) {
         CUdeviceptr xp = x_buf_.ptr, yp = y_buf_.ptr;
         void* args[] = {&xp, &w, &yp, &M, &N, &K};
         const unsigned gx = (N + 63) / 64, gy = (M + 63) / 64;

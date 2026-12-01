@@ -125,53 +125,97 @@ __device__ __forceinline__ float dot8(const u8* qb, const float* x) {
 
 extern "C" __global__ void __launch_bounds__(128)
 q8p8_gemv(const float* __restrict__ X, const u8* __restrict__ W, float* __restrict__ Y, u32 M, u32 N, u32 K) {
+    // One warp per 8-row panel. Lane = (kb_off = lane / 4, seg = lane % 4): the warp walks 8 K-blocks at a time;
+    // each lane handles one 8-column segment of one block for all 8 rows (8-byte loads, every 32-byte sector fully
+    // used), so each activation segment is read once per 8 rows. Up to 4 activation rows per launch.
     const u32 panel = blockIdx.x * 4u + (threadIdx.x >> 5);
     const u32 lane = threadIdx.x & 31u;
     const u32 n_panels = (N + 7u) >> 3;
     if (panel >= n_panels) return;
     const u32 n_kb = K >> 5;
     const u32 full = N >> 3;
-    const u32 r = lane >> 2, seg = lane & 3u;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (panel < full) {
-        const u8* base = W + (u64)panel * n_kb * 272ull;
-        const float* xs = X + seg * 8u;
-#pragma unroll 4
-        for (u32 kb = 0; kb < n_kb; ++kb) {
-            const u8* blk = base + (u64)kb * 272ull;
-            const float d = h2f(*reinterpret_cast<const u16*>(blk + r * 2u));
-            const u8* qb = blk + 16u + r * 32u + seg * 8u;
-            const u32 xo = kb * 32u;
+    const u32 kb_off = lane >> 2, seg = lane & 3u;
+    float acc[8][4];
 #pragma unroll
-            for (int m = 0; m < 4; ++m)
-                if ((u32)m < M) acc[m] = fmaf(d, dot8(qb, xs + (u64)m * K + xo), acc[m]);
+    for (int r = 0; r < 8; ++r)
+#pragma unroll
+        for (int m = 0; m < 4; ++m) acc[r][m] = 0.0f;
+    const u32 lanes = (panel < full) ? 8u : (N & 7u);
+    const u64 base_off = (u64)panel * n_kb * 272ull;
+    const u32 blk_bytes = lanes * 34u;
+    for (u32 kb0 = 0; kb0 < n_kb; kb0 += 8u) {
+        const u32 kb = kb0 + kb_off;
+        if (kb >= n_kb) continue;
+        const u8* blk = W + base_off + (u64)kb * blk_bytes;
+        float xv[4][8];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if ((u32)m < M) {
+                const float* x = X + (u64)m * K + kb * 32u + seg * 8u;
+                const float4 x0 = __ldg(reinterpret_cast<const float4*>(x));
+                const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + 4));
+                xv[m][0] = x0.x; xv[m][1] = x0.y; xv[m][2] = x0.z; xv[m][3] = x0.w;
+                xv[m][4] = x1.x; xv[m][5] = x1.y; xv[m][6] = x1.z; xv[m][7] = x1.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) xv[m][i] = 0.0f;
+            }
         }
-    } else {
-        // Partial last panel: lanes = N % 8 rows, unaligned layout -> byte loads.
-        const u32 lanes = N & 7u;
-        if (r < lanes) {
-            const u8* base = W + (u64)full * n_kb * 272ull;
-            for (u32 kb = 0; kb < n_kb; ++kb) {
-                const u8* blk = base + (u64)kb * lanes * 34ull;
+        if (lanes == 8u) {
+            const uint4 dv = *reinterpret_cast<const uint4*>(blk); // 8 fp16 row scales
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const u32 dpair = (r < 2) ? dv.x : (r < 4) ? dv.y : (r < 6) ? dv.z : dv.w; // r is unrolled: no array
+                const float d = h2f((u16)(dpair >> ((r & 1) * 16)));
+                const uint2 v = *reinterpret_cast<const uint2*>(blk + 16u + r * 32u + seg * 8u);
+                float q[8];
+                q[0] = (float)((int)(v.x & 0xFFu) - 128); q[1] = (float)((int)((v.x >> 8) & 0xFFu) - 128);
+                q[2] = (float)((int)((v.x >> 16) & 0xFFu) - 128); q[3] = (float)((int)(v.x >> 24) - 128);
+                q[4] = (float)((int)(v.y & 0xFFu) - 128); q[5] = (float)((int)((v.y >> 8) & 0xFFu) - 128);
+                q[6] = (float)((int)((v.y >> 16) & 0xFFu) - 128); q[7] = (float)((int)(v.y >> 24) - 128);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    float sdot = q[0] * xv[m][0];
+#pragma unroll
+                    for (int i = 1; i < 8; ++i) sdot = fmaf(q[i], xv[m][i], sdot);
+                    acc[r][m] = fmaf(d, sdot, acc[r][m]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) { // partial last panel (unaligned): byte loads; unrolled so acc stays in registers
+                if ((u32)r >= lanes) break;
                 const float d = h2f((u16)blk[r * 2u] | ((u16)blk[r * 2u + 1u] << 8));
                 const u8* qb = blk + lanes * 2u + r * 32u + seg * 8u;
+#pragma unroll
                 for (int m = 0; m < 4; ++m) {
-                    if ((u32)m >= M) break;
-                    const float* x = X + (u64)m * K + kb * 32u + seg * 8u;
                     float sdot = 0.0f;
-                    for (int i = 0; i < 8; ++i) sdot = fmaf((float)((int)qb[i] - 128), x[i], sdot);
-                    acc[m] = fmaf(d, sdot, acc[m]);
+                    for (int i = 0; i < 8; ++i) sdot = fmaf((float)((int)qb[i] - 128), xv[m][i], sdot);
+                    acc[r][m] = fmaf(d, sdot, acc[r][m]);
                 }
             }
         }
     }
+    // Reduce each (row, m) over all 32 lanes; lane r writes row r.
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-        float v = acc[m];
-        v += __shfl_xor_sync(0xffffffffu, v, 1);
-        v += __shfl_xor_sync(0xffffffffu, v, 2);
-        const u32 n = panel * 8u + r;
-        if (seg == 0 && (u32)m < M && n < N) Y[(u64)m * N + n] = v;
+    for (int r = 0; r < 8; ++r) {
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            float v = acc[r][m];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            acc[r][m] = v;
+        }
+    }
+    if (lane < 8u && lane < lanes) {
+        const u32 n = panel * 8u + lane;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if ((u32)r == lane) {
+#pragma unroll
+                for (int m = 0; m < 4; ++m) if ((u32)m < M) Y[(u64)m * N + n] = acc[r][m];
+            }
+        }
     }
 }
 
