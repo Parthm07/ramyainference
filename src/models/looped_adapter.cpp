@@ -16,6 +16,7 @@
 
 namespace winfer {
 
+
 namespace {
 
 // Fixed-order AVX2 dot product (4 accumulators, then a fixed reduction) -> thread-count independent results.
@@ -51,6 +52,18 @@ float rms_of(const float* x, size_t n) {
     double ss = 0.0;
     for (size_t i = 0; i < n; ++i) ss += double(x[i]) * x[i];
     return std::sqrt(static_cast<float>(ss / double(n)) + 1e-6f);
+}
+
+// Parallel over rows [0, n) in fixed chunks (each row's arithmetic is independent of the split).
+template <class Fn>
+void per_row(ComputePool& pool, size_t n, size_t chunk, Fn&& fn) {
+    if (n >= 2 * chunk && pool.num_threads() > 1) {
+        pool.parallel_for_dynamic(n, chunk, [&](uint64_t b, uint64_t e, uint32_t) {
+            for (uint64_t i = b; i < e; ++i) fn(static_cast<size_t>(i));
+        }, true);
+    } else {
+        for (size_t i = 0; i < n; ++i) fn(i);
+    }
 }
 
 // Parallel over tokens when there are enough of them, otherwise run inline (decode).
@@ -324,7 +337,7 @@ void LoopAdapter::workspace_entry(ComputePool& pool, const float* anchor, const 
                                   uint32_t p_idx, uint32_t rem_idx) const {
     const size_t E = E_;
     const uint32_t pi = slot(static_cast<int32_t>(p_idx)), ri = slot(static_cast<int32_t>(rem_idx));
-    per_token(pool, M, [&](size_t t) {
+    auto one = [&](size_t t, bool inner_par) {
         const float* a = anchor + t * E;
         const float* s = prev + t * E;
         float* o = out + t * E;
@@ -332,33 +345,41 @@ void LoopAdapter::workspace_entry(ComputePool& pool, const float* anchor, const 
         rmsnorm_mlx(s, norm_s_.data(), cat.data(), E);     // ns
         rmsnorm_mlx(a, norm_a_.data(), cat.data() + E, E); // na
         const float ratio = rms_of(a, E) / rms_of(cat.data(), E);
-        for (uint32_t r = 0; r < entry_rank_; ++r) h[r] = dot(entry_a_.data() + size_t(r) * 2 * E, cat.data(), 2 * E);
-        for (size_t i = 0; i < E; ++i) {
+        auto hr = [&](size_t r) { h[r] = dot(entry_a_.data() + r * 2 * E, cat.data(), 2 * E); };
+        auto oi = [&](size_t i) {
             const float gs = gs_base_[i] + gs_pass_[pi * E + i] + gs_rem_[ri * E + i];
             const float gm = gm_base_[i] + gm_pass_[pi * E + i] + gm_rem_[ri * E + i];
             const float s_hat = cat[i] * ratio;
             const float delta = dot(entry_b_.data() + i * entry_rank_, h.data(), entry_rank_);
             o[i] = a[i] + std::tanh(gs) * (s_hat - a[i]) + gm * delta;
-        }
-    });
+        };
+        if (inner_par) { per_row(pool, entry_rank_, 8, hr); per_row(pool, E, 256, oi); }
+        else { for (size_t r = 0; r < entry_rank_; ++r) hr(r); for (size_t i = 0; i < E; ++i) oi(i); }
+    };
+    if (M < 4) { for (size_t t = 0; t < M; ++t) one(t, true); }
+    else per_token(pool, M, [&](size_t t) { one(t, false); });
 }
 
 void LoopAdapter::mixer(ComputePool& pool, const LoopLayerAdapter& L, float* x, const float* prev, size_t M,
                         uint32_t p_idx, uint32_t rem_idx) const {
     const size_t E = E_;
     const uint32_t pi = slot(static_cast<int32_t>(p_idx)), ri = slot(static_cast<int32_t>(rem_idx));
-    per_token(pool, M, [&](size_t t) {
+    auto one = [&](size_t t, bool inner_par) {
         std::vector<float> u(E), h(L.mix_rank);
         rmsnorm_mlx(prev + t * E, L.mix_norm.data(), u.data(), E);
-        for (uint32_t r = 0; r < L.mix_rank; ++r) h[r] = dot(L.mix_a.data() + size_t(r) * E, u.data(), E);
+        auto hr = [&](size_t r) { h[r] = dot(L.mix_a.data() + r * E, u.data(), E); };
         float* xt = x + t * E;
-        for (size_t i = 0; i < E; ++i) {
+        auto oi = [&](size_t i) {
             const float g = L.gamma[i] + L.gamma_pass[pi * E + i] + L.gamma_rem[ri * E + i];
             const float dk = L.dkappa[i] + L.dkappa_pass[pi * E + i] + L.dkappa_rem[ri * E + i];
             const float delta = dot(L.mix_b.data() + i * L.mix_rank, h.data(), L.mix_rank);
             xt[i] = xt[i] + dk * xt[i] + g * delta;
-        }
-    });
+        };
+        if (inner_par) { per_row(pool, L.mix_rank, 8, hr); per_row(pool, E, 256, oi); }
+        else { for (size_t r = 0; r < L.mix_rank; ++r) hr(r); for (size_t i = 0; i < E; ++i) oi(i); }
+    };
+    if (M < 4) { for (size_t t = 0; t < M; ++t) one(t, true); }
+    else per_token(pool, M, [&](size_t t) { one(t, false); });
 }
 
 void LoopAdapter::lora_add(ComputePool& pool, const LoopLora& l, const float* x, size_t x_stride, float* y,
@@ -372,8 +393,10 @@ void LoopAdapter::lora_add(ComputePool& pool, const LoopLora& l, const float* x,
     }
     // h[M, r] = scale * gate * (A x)
     std::vector<float> h(M * r);
-    for (size_t t = 0; t < M; ++t)
-        for (uint32_t k = 0; k < r; ++k) h[t * r + k] = dot(l.A.data() + size_t(k) * l.in, x + t * x_stride, l.in) * gate[k] * lora_scale_;
+    per_row(pool, M * r, 1, [&](size_t i) {
+        const size_t t = i / r, k = i % r;
+        h[i] = dot(l.A.data() + k * l.in, x + t * x_stride, l.in) * gate[k] * lora_scale_;
+    });
     // y += B h: parallel over output rows (fixed per-output order, so results do not depend on threads)
     auto rows = [&](uint64_t ob, uint64_t oe, uint32_t) {
         for (uint64_t o = ob; o < oe; ++o) {

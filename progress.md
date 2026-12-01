@@ -343,3 +343,14 @@ Finding: Qwen3.5-0.8B's greedy text is not stable across platforms even for llam
 
 Not yet verified: kernel correctness and speed on a real NVIDIA GPU (none on the dev machine). Both builds skip CUDA cleanly; all 7 suites still pass on Windows and Linux.
 
+### 2026-12-02 — Looped Qwen3.8-27B adapter: MTP under the loop, speed, quality defaults
+
+- The published adapter (`ckpt_final`, `v3.1/ckpt_200`, SHA-256 checked) runs unchanged; the engine implements its forward pass (port of `looped_qwen38.py`). LoRA factors are permuted from HF grouped to the engine's tiled DeltaNet V-head order at load.
+- Head-order check (teacher-forced NLL, Bonsai PTQ1_0, T=2, 222 tokens): grouped->tiled 0.7389, no permutation 0.7403, inverse 0.7436; stock T=1 0.7476. Small margins (the V-head LoRAs are a subset of the adapter), consistent with the derivation.
+- Speculative decoding under the loop: eval and batched verify share `run_trunk()`; deferred DeltaNet commit/replay covers every (layer, pass) state slot. Test 1g: MTP/suffix speculative == non-speculative == strict 1-by-1 at T=2,3, Bonsai-style and stock-style synthetic models.
+- Adapter math parallelized for decode (per-row instead of per-token): T=2 decode 3.70 -> 4.10 t/s.
+- Defaults from the adapter authors' Hard-18 grid: T=2 + LoopCD 0.25 for Prism 1.76-bit Bonsai, T=3 + LoopCD 0.15 otherwise.
+
+Bonsai 27B PTQ1_0, 160-token decode (one run each): T=1 5.18 / 6.41 t/s (spec off / MTP), T=2 4.10 / 4.88, T=3 MTP 4.03. MTP acceptance unchanged under the loop (104/194 vs 105/191).
+GSM8K-style x6 (greedy, thinking): 6/6 at T=1, 2, 3; mean thinking tokens 139 / 135 / 152 — not discriminative.
+

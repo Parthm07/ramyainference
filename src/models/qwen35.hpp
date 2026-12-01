@@ -426,6 +426,7 @@ private:
     void run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, const float* saved_conv,
                        float* out_replay_qkv, float* out_replay_g, float* out_replay_beta);
     void run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool kv_only = false);
+    Result<void> run_trunk(size_t n_tokens, uint32_t pos0, bool deferred, bool prof, uint64_t qpf);
     Result<void> run_ffn_layer(uint32_t il, size_t M);
     Result<void> run_moe_ffn(uint32_t il, size_t M);
     Result<void> init_moe_runtime(const Qwen35RunConfig& cfg, uint64_t reserved_hot_bytes);

@@ -129,6 +129,20 @@ Status: all 7 test suites pass on Linux (Ubuntu 26.04, GCC 15, under WSL2), incl
 
 Status: the PTX assembles for sm_75/80/86/89/90/120; **the kernels have not yet run on NVIDIA hardware** (the dev machine has none). `test_cuda` checks them against a CPU reference and reports achieved GB/s vs the GPU's peak — run `notebooks/colab_ramyainference.ipynb` on a Colab T4 to do that. This stage covers prefill offload only (Q8_0 and F32 matmuls, like the Vulkan backend); whole-model GPU decode and a VRAM expert cache come next.
 
+### Looped-depth adapter (Looped Qwen3.8-27B) on Bonsai 27B and Qwen3.8-27B
+
+`--loop-adapter <ckpt.safetensors> [--loop T] [--loop-cd w]` runs the published [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) adapter (MIT; reference code [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen)) unchanged on a frozen hybrid 27B base: core layers 24..39 run T times with the gated workspace entry, cross-pass mixers, pass-gated LoRAs, coda LoRAs and LoopCD-Hidden; each pass has its own KV / DeltaNet state. Defaults follow the adapter authors' depth x LoopCD grid: T=2 / LoopCD 0.25 on Prism 1.76-bit Bonsai, T=3 / 0.15 otherwise. MTP / suffix speculative decoding works under the loop and stays lossless (tested).
+
+Measured on this laptop (Ternary-Bonsai-2.5-27B PTQ1_0, `v3.1/ckpt_200`, 160-token reasoning decode):
+
+| | no speculation | MTP speculation |
+|---|---|---|
+| stock (T=1) | 5.18 t/s | 6.41 t/s |
+| looped T=2 | 4.10 t/s (~99% of the T=1 x 0.8 layer-count ceiling) | 4.88 t/s |
+| looped T=3 | — | 4.03 t/s |
+
+Quality: on 6 GSM8K-style problems all of T=1/2/3 scored 6/6 with similar thinking length (139 / 135 / 152 tokens) — too easy to separate them; the adapter's published gains are on hard sets (AIME, LiveCodeBench). Teacher-forced NLL on a reasoning passage: 0.7476 (T=1) -> 0.7389 (T=2).
+
 ---
 
 ## Documentation

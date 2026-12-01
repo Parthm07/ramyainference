@@ -760,9 +760,12 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             return r.error();
         }
         const auto& lc = la->config();
-        loop_T_ = cfg.loop_passes > 0 ? cfg.loop_passes : 3u;
+        // Defaults from the adapter authors' depth x LoopCD grid: 1.76-bit Bonsai (Prism Hadamard models) peaks at
+        // T=2 + LoopCD 0.25; 4/8-bit bases at T=3 + LoopCD 0.15. Both are overridable (--loop, --loop-cd).
+        const bool prism_lowbit = cfg_.has_hadamard;
+        loop_T_ = cfg.loop_passes > 0 ? cfg.loop_passes : (prism_lowbit ? 2u : 3u);
         if (loop_T_ > lc.max_passes) return fail("loop adapter: --loop " + std::to_string(loop_T_) + " exceeds max_passes " + std::to_string(lc.max_passes));
-        loop_omega_ = (loop_T_ >= 2) ? (cfg.loop_cd_omega < 0.0f ? 0.15f : cfg.loop_cd_omega) : 0.0f;
+        loop_omega_ = (loop_T_ >= 2) ? (cfg.loop_cd_omega < 0.0f ? (prism_lowbit && loop_T_ == 2 ? 0.25f : 0.15f) : cfg.loop_cd_omega) : 0.0f;
         loop_kv_idx_.assign(size_t(loop_T_) * cfg_.n_layer_all, -1);
         loop_recr_idx_.assign(size_t(loop_T_) * cfg_.n_layer_all, -1);
         for (uint32_t p = 1; p < loop_T_; ++p) {
@@ -2125,41 +2128,10 @@ void Qwen35Model::maybe_shrink_moe_cache() {
     }
 }
 
-Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0,
-                                      bool compute_logits, std::vector<float>* capture_h) {
-    if (!loaded_) return fail("Model not loaded");
-    maybe_shrink_moe_cache();
-    if (!in_generate_) { state_tokens_.clear(); state_tokens_valid_ = false; }
-    if (n_tokens == 0) return {};
-    if (pos0 + n_tokens > run_cfg_.max_context) {
-        return fail("Sequence exceeds max_context (" + std::to_string(run_cfg_.max_context) + ")");
-    }
-    if (!gpu_init_attempted_ && n_tokens >= 32) {
-        gpu_init_attempted_ = true;
-        (void)vk::init_gpu_backend(gpu_, run_cfg_.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
-    }
-
-    const bool prof = run_cfg_.profile;
-    uint64_t qpf = 0;
-    uint32_t pf0 = 0;
-    if (prof) {
-        LARGE_INTEGER fq{};
-        QueryPerformanceFrequency(&fq);
-        qpf = static_cast<uint64_t>(fq.QuadPart ? fq.QuadPart : 10000000ll);
-        PROCESS_MEMORY_COUNTERS pmc{};
-        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) pf0 = pmc.PageFaultCount;
-    }
-
+// Runs the trunk (all non-MTP layers) over hidden_[n_tokens, E], including the looped-depth schedule.
+// deferred = speculative verify: DeltaNet layers write S_work and record replay inputs per state slot.
+Result<void> Qwen35Model::run_trunk(size_t n_tokens, uint32_t pos0, bool deferred, bool prof, uint64_t qpf) {
     const size_t E = cfg_.n_embd;
-    hidden_.resize(n_tokens * E);
-    residual_.resize(n_tokens * E);
-    norm_buf_.resize(n_tokens * E);
-
-    if (moe_cache_.has_spec_pending()) {
-        if (auto sr = moe_cache_.finish_spec(io_, UINT32_MAX, nullptr, timing_.moe_spec_hits); !sr) return sr.error();
-    }
-    if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
-
     auto run_layer = [&](uint32_t il) -> Result<void> {
         if (il + 2 < cfg_.n_layer && !cfg_.moe) prefetch_mapped_layer(il + 2);
         const double tl0 = prof ? qpc_now_ms(qpf) : 0.0;
@@ -2170,7 +2142,15 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
         }
         const double ta0 = prof ? qpc_now_ms(qpf) : 0.0;
         if (layers_[il].is_recr) {
-            run_gdn_layer(il, n_tokens, false, nullptr, nullptr, nullptr, nullptr);
+            if (deferred) {
+                const size_t lr = static_cast<size_t>(recr_slot(il));
+                run_gdn_layer(il, n_tokens, true, nullptr,
+                              replay_qkv_.data() + lr * n_tokens * cfg_.ssm_conv_channels,
+                              replay_g_.data()   + lr * n_tokens * cfg_.ssm_dt_rank,
+                              replay_beta_.data()+ lr * n_tokens * cfg_.ssm_dt_rank);
+            } else {
+                run_gdn_layer(il, n_tokens, false, nullptr, nullptr, nullptr, nullptr);
+            }
             if (prof) timing_.decode_gdn_ms += qpc_now_ms(qpf) - ta0;
         } else {
             rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
@@ -2245,6 +2225,46 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
         }
     }
 
+    return {};
+}
+
+Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, uint32_t pos0,
+                                      bool compute_logits, std::vector<float>* capture_h) {
+    if (!loaded_) return fail("Model not loaded");
+    maybe_shrink_moe_cache();
+    if (!in_generate_) { state_tokens_.clear(); state_tokens_valid_ = false; }
+    if (n_tokens == 0) return {};
+    if (pos0 + n_tokens > run_cfg_.max_context) {
+        return fail("Sequence exceeds max_context (" + std::to_string(run_cfg_.max_context) + ")");
+    }
+    if (!gpu_init_attempted_ && n_tokens >= 32) {
+        gpu_init_attempted_ = true;
+        (void)vk::init_gpu_backend(gpu_, run_cfg_.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
+    }
+
+    const bool prof = run_cfg_.profile;
+    uint64_t qpf = 0;
+    uint32_t pf0 = 0;
+    if (prof) {
+        LARGE_INTEGER fq{};
+        QueryPerformanceFrequency(&fq);
+        qpf = static_cast<uint64_t>(fq.QuadPart ? fq.QuadPart : 10000000ll);
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) pf0 = pmc.PageFaultCount;
+    }
+
+    const size_t E = cfg_.n_embd;
+    hidden_.resize(n_tokens * E);
+    residual_.resize(n_tokens * E);
+    norm_buf_.resize(n_tokens * E);
+
+    if (moe_cache_.has_spec_pending()) {
+        if (auto sr = moe_cache_.finish_spec(io_, UINT32_MAX, nullptr, timing_.moe_spec_hits); !sr) return sr.error();
+    }
+    if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
+
+    if (auto r = run_trunk(n_tokens, pos0, false, prof, qpf); !r) return r;
+
     // Final output_norm across all tokens if capture_h is requested (needed for MTP catch-up!), else final token only
     const float* onw = reinterpret_cast<const float*>(output_norm_.ptr);
     if (capture_h) {
@@ -2273,7 +2293,6 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
                                               size_t& out_accepted, std::vector<int32_t>& out_tokens,
                                               std::vector<float>* out_h_accepted) {
     if (!loaded_) return fail("Model not loaded");
-    if (loop_T_ > 1) return fail("speculative verify is not supported with the looped-depth adapter yet");
     if (!in_generate_) { state_tokens_.clear(); state_tokens_valid_ = false; }
     if (n_tokens == 0) return {};
     if (n_tokens == 1) {
@@ -2327,25 +2346,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     norm_buf_.resize(n_tokens * E);
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
 
-    for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
-        if (il + 2 < cfg_.n_layer && !cfg_.moe) prefetch_mapped_layer(il + 2);
-        const uint8_t* s_base = nullptr;
-        if (layer_groups_[il].residency == LayerResidency::StreamedIoRing) {
-            if (auto r = ensure_stream_layer_loaded(il, static_cast<int>(il & 1u), s_base); !r) return r.error();
-        }
-        if (layers_[il].is_recr) {
-            const int32_t lr = layer_recr_idx_[il];
-            run_gdn_layer(il, n_tokens, true, nullptr,
-                          replay_qkv_.data() + static_cast<size_t>(lr) * n_tokens * C,
-                          replay_g_.data()   + static_cast<size_t>(lr) * n_tokens * Hv,
-                          replay_beta_.data()+ static_cast<size_t>(lr) * n_tokens * Hv);
-        } else {
-            rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
-                              norm_buf_.data(), n_tokens, E, cfg_.rms_eps);
-            run_full_attn_layer(il, n_tokens, pos0, false);
-        }
-        if (auto fr = run_ffn_layer(il, n_tokens); !fr) return fr.error();
-    }
+    if (auto r = run_trunk(n_tokens, pos0, true, false, 0); !r) return r;
 
     // Normalize all n_tokens final hidden states & compare argmax predictions for 0..n_tokens-1
     std::vector<float> h_all(n_tokens * E);
@@ -2384,10 +2385,16 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
         const size_t K_acc = out_accepted;
         const float q_scale = 1.0f / std::sqrt(static_cast<float>(S));
 
+        std::vector<std::pair<uint32_t, int32_t>> slots; // (layer, DeltaNet state slot) incl. looped passes
         for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
             if (!layers_[il].is_recr) continue;
+            slots.emplace_back(il, layer_recr_idx_[il]);
+            if (loop_ && loop_T_ > 1 && loop_->is_core(il)) {
+                for (uint32_t p = 1; p < loop_T_; ++p) slots.emplace_back(il, loop_recr_idx_[size_t(p) * cfg_.n_layer_all + il]);
+            }
+        }
+        for (const auto& [il, lr] : slots) {
             const auto& L = layers_[il];
-            const int32_t lr = layer_recr_idx_[il];
             const float* qkv_saved  = replay_qkv_.data()  + static_cast<size_t>(lr) * n_tokens * C;
             const float* g_saved    = replay_g_.data()    + static_cast<size_t>(lr) * n_tokens * Hv;
             const float* beta_saved = replay_beta_.data() + static_cast<size_t>(lr) * n_tokens * Hv;
@@ -2513,7 +2520,6 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
                                              const SamplerParams& sampling,
                                              const std::function<void(int32_t)>& on_token) {
     stop_requested_ = false;
-    if (loop_T_ > 1) speculate = false; // the batched verify path does not run the looped core yet
     Sampler sampler(sampling);
     active_sampler_ = sampling.greedy() ? nullptr : &sampler;
     struct ResetSampler { Sampler*& p; ~ResetSampler() { p = nullptr; } } reset_sampler{active_sampler_};

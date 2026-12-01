@@ -396,9 +396,12 @@ struct SynthSafetensors {
 
 // Looped-depth adapter on a 12-layer synthetic Bonsai-style model (PQ2_0 + Hadamard + grouped GDN V heads):
 // core blk.4..7 looped, coda LoRA on blk.8..9.
-bool test_synthetic_looped_adapter() {
-    std::printf("Test 1g: looped-depth adapter (synthetic 12-layer hybrid, core 4..7 x T, coda LoRA)...\n");
-    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "winfer_loop_test";
+// stock = llama.cpp-style Qwen3.5/3.8 GGUF (Q4_0, no Hadamard, quantized+fused alpha/beta, tiled V heads);
+// otherwise Bonsai-style (PQ2_0 + Hadamard-1024 + grouped V heads with the ssm_out permutation).
+bool test_looped_variant(bool stock) {
+    std::printf("Test 1g: looped-depth adapter, %s synthetic 12-layer hybrid (core 4..7 x T, coda LoRA)...\n",
+                stock ? "stock-style (Q4_0, no Hadamard)" : "Bonsai-style (PQ2_0 + Hadamard)");
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / (stock ? "winfer_loop_test_stock" : "winfer_loop_test");
     std::filesystem::create_directories(tmp_dir);
     const std::wstring gguf_path = (tmp_dir / "synth_loop.gguf").wstring();
     std::filesystem::remove(gguf_path);
@@ -408,8 +411,8 @@ bool test_synthetic_looped_adapter() {
     constexpr uint32_t S_d = 128, Hk_s = 4, Hv_s = 8, Di_s = 1024, ConvC = 2048;
     SynthGgufWriter w;
     w.add_str("general.architecture", "qwen35");
-    w.add_u32("qwen35.block_count", NL);
-    w.add_u32("qwen35.nextn_predict_layers", 0);
+    w.add_u32("qwen35.block_count", NL + 1); // + MTP (NextN) layer
+    w.add_u32("qwen35.nextn_predict_layers", 1);
     w.add_u32("qwen35.embedding_length", E);
     w.add_u32("qwen35.feed_forward_length", FF);
     w.add_u32("qwen35.attention.head_count", H);
@@ -434,24 +437,30 @@ bool test_synthetic_looped_adapter() {
     w.add_u32("tokenizer.ggml.eos_token_id", 62);
     w.add_u32("tokenizer.ggml.bos_token_id", 60);
     std::mt19937 rng(77);
-    w.add_u32("prism.hadamard.version", 1);
-    w.add_u32("prism.hadamard.block_size", 1024);
-    w.add_bool("prism.hadamard.gdn_v_grouped", true);
-    w.add_str_arr("prism.hadamard.inverse_weight_names", {"token_embd.weight"});
-    w.add_i32_arr("prism.hadamard.sign_widths", {1024, 2048});
-    std::vector<int32_t> sv(1024 + 2048);
-    for (auto& v : sv) v = (rng() & 1u) ? 1 : -1;
-    w.add_i32_arr("prism.hadamard.sign_values", sv);
+    const GGMLType wt = stock ? GGMLType::Q4_0 : GGMLType::PQ2_0;
+    auto gen_w = [&](size_t c, size_t r) { return stock ? gen_q4(c, r, rng) : gen_pq2(c, r, rng); };
+    if (!stock) {
+        w.add_u32("prism.hadamard.version", 1);
+        w.add_u32("prism.hadamard.block_size", 1024);
+        w.add_bool("prism.hadamard.gdn_v_grouped", true);
+        w.add_str_arr("prism.hadamard.inverse_weight_names", {"token_embd.weight"});
+        w.add_i32_arr("prism.hadamard.sign_widths", {1024, 2048});
+        std::vector<int32_t> sv(1024 + 2048);
+        for (auto& v : sv) v = (rng() & 1u) ? 1 : -1;
+        w.add_i32_arr("prism.hadamard.sign_values", sv);
+    }
     std::vector<std::string> hnames{"output.weight"};
-    w.add_tensor("output.weight", {E, V}, GGMLType::PQ2_0, gen_pq2(E, V, rng));
+    w.add_tensor("output.weight", {E, V}, wt, gen_w(E, V));
     w.add_tensor("output_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
-    w.add_tensor("token_embd.weight", {E, V}, GGMLType::PQ2_0, gen_pq2(E, V, rng));
-    for (uint32_t l = 0; l < NL; ++l) {
+    w.add_tensor("token_embd.weight", {E, V}, wt, gen_w(E, V));
+    for (uint32_t l = 0; l <= NL; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        const bool is_recr = ((l + 1) % 4) != 0;
+        const bool is_mtp = (l == NL);
+        const bool is_recr = !is_mtp && ((l + 1) % 4) != 0;
         auto mk_w = [&](const std::string& nm, size_t c, size_t r) {
+            if (is_mtp) { w.add_tensor(p + nm, {c, r}, GGMLType::Q4_0, gen_q4(c, r, rng)); return; }
             hnames.push_back(p + nm);
-            w.add_tensor(p + nm, {c, r}, GGMLType::PQ2_0, gen_pq2(c, r, rng));
+            w.add_tensor(p + nm, {c, r}, wt, gen_w(c, r));
         };
         w.add_tensor(p + "attn_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
         w.add_tensor(p + "post_attention_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
@@ -460,8 +469,13 @@ bool test_synthetic_looped_adapter() {
             mk_w("attn_gate.weight", E, Di_s);
             w.add_tensor(p + "ssm_a", {Hv_s}, GGMLType::F32, gen_f32(Hv_s, rng, -0.08f, -0.01f));
             w.add_tensor(p + "ssm_dt.bias", {Hv_s}, GGMLType::F32, gen_f32(Hv_s, rng, -1.0f, 1.5f));
-            w.add_tensor(p + "ssm_alpha.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng, -0.05f, 0.05f));
-            w.add_tensor(p + "ssm_beta.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng, -0.05f, 0.05f));
+            if (stock) { // llama.cpp GGUFs quantize alpha/beta like the other projections (fused path)
+                mk_w("ssm_alpha.weight", E, Hv_s);
+                mk_w("ssm_beta.weight", E, Hv_s);
+            } else {
+                w.add_tensor(p + "ssm_alpha.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng, -0.05f, 0.05f));
+                w.add_tensor(p + "ssm_beta.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng, -0.05f, 0.05f));
+            }
             w.add_tensor(p + "ssm_conv1d.weight", {4, ConvC}, GGMLType::F32, gen_f32(4 * ConvC, rng, -0.3f, 0.3f));
             w.add_tensor(p + "ssm_norm.weight", {S_d}, GGMLType::F32, gen_f32(S_d, rng, 0.8f, 1.2f));
             mk_w("ssm_out.weight", Di_s, E);
@@ -476,8 +490,14 @@ bool test_synthetic_looped_adapter() {
         mk_w("ffn_gate.weight", E, FF);
         mk_w("ffn_up.weight", E, FF);
         mk_w("ffn_down.weight", FF, E);
+        if (is_mtp) {
+            w.add_tensor(p + "nextn.enorm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+            w.add_tensor(p + "nextn.hnorm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+            w.add_tensor(p + "nextn.eh_proj.weight", {2 * E, E}, GGMLType::Q4_0, gen_q4(2 * E, E, rng));
+            w.add_tensor(p + "nextn.shared_head_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+        }
     }
-    w.add_str_arr("prism.hadamard.weight_names", hnames);
+    if (!stock) w.add_str_arr("prism.hadamard.weight_names", hnames);
     CHECK(w.write(gguf_path), "Failed writing synthetic looped GGUF");
 
     // Adapter: rank 4, mixer/entry rank 8, 7 pass slots. zero=true -> every gate and LoRA B is zero.
@@ -574,16 +594,16 @@ bool test_synthetic_looped_adapter() {
         return d;
     };
 
-    const Run stock = run(nullptr, 1, false);
-    CHECK(stock.toks.size() == 11, "stock run failed");
+    const Run base = run(nullptr, 1, false);
+    CHECK(base.toks.size() == 11, "stock run failed");
     for (uint32_t T : {2u, 3u}) {
         const Run z = run(&zero_path, T, false);
         CHECK(z.toks.size() == 11, "zero-adapter run failed");
-        const float d = max_diff(z.first_logits, stock.first_logits);
-        if (z.toks != stock.toks || !(d < 1e-3f)) {
-            std::fprintf(stderr, "zero adapter T=%u: token match=%d, max logit diff=%.3g\n", T, z.toks == stock.toks ? 1 : 0, d);
+        const float d = max_diff(z.first_logits, base.first_logits);
+        if (z.toks != base.toks || !(d < 1e-3f)) {
+            std::fprintf(stderr, "zero adapter T=%u: token match=%d, max logit diff=%.3g\n", T, z.toks == base.toks ? 1 : 0, d);
         }
-        CHECK(z.toks == stock.toks && d < 1e-3f, "zero adapter must reproduce the stock model at any T");
+        CHECK(z.toks == base.toks && d < 1e-3f, "zero adapter must reproduce the stock model at any T");
     }
     for (uint32_t T : {2u, 3u}) {
         const Run batched = run(&rand_path, T, false);
@@ -591,12 +611,35 @@ bool test_synthetic_looped_adapter() {
         CHECK(batched.toks.size() == 11 && single.toks.size() == 11, "random-adapter run failed");
         CHECK(batched.toks == single.toks, "looped: chunked prefill + decode != 1-by-1 (per-pass state slots)");
         CHECK(max_diff(batched.first_logits, single.first_logits) < 1e-3f, "looped: prefill vs 1-by-1 logits diverge");
-        CHECK(max_diff(batched.first_logits, stock.first_logits) > 1e-3f, "random adapter had no effect");
+        CHECK(max_diff(batched.first_logits, base.first_logits) > 1e-3f, "random adapter had no effect");
+
+        // Speculative decoding (MTP + suffix drafts, batched verify with deferred DeltaNet commit/replay) must be
+        // lossless under the loop: identical tokens to non-speculative and to strict 1-by-1 decoding.
+        Qwen35RunConfig cfg;
+        cfg.max_context = 128;
+        cfg.use_mtp = true;
+        cfg.prefill_chunk = 3;
+        cfg.loop_adapter = rand_path.wstring();
+        cfg.loop_passes = T;
+        Qwen35Model m;
+        CHECK(static_cast<bool>(m.load(gguf_path, cfg)), "load looped model with MTP");
+        std::vector<int32_t> off, on;
+        CHECK(static_cast<bool>(m.generate_greedy(prompt, 11, false, [&](int32_t t) { off.push_back(t); })), "generate spec=off");
+        CHECK(static_cast<bool>(m.generate_greedy(prompt, 11, true, [&](int32_t t) { on.push_back(t); })), "generate spec=on");
+        if (off != on || off != single.toks) {
+            std::fprintf(stderr, "looped T=%u: spec off/on/1-by-1 sizes %zu/%zu/%zu\n", T, off.size(), on.size(), single.toks.size());
+        }
+        CHECK(off == on, "looped: speculative decoding is not lossless");
+        CHECK(off == single.toks, "looped: generate() != strict 1-by-1 decoding");
     }
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
-    std::printf("  PASS (zero adapter == stock at T=2,3; random adapter: chunked prefill == 1-by-1 at T=2,3)\n");
+    std::printf("  PASS (zero adapter == stock at T=2,3; random adapter: chunked prefill == 1-by-1 == MTP/suffix speculative at T=2,3)\n");
     return true;
+}
+
+bool test_synthetic_looped_adapter() {
+    return test_looped_variant(false) && test_looped_variant(true);
 }
 
 // Golden greedy outputs captured from the PrismML llama.cpp fork CPU build (tools/prism_cpu, b12232 f70247610):
