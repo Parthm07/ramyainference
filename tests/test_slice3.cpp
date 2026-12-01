@@ -367,6 +367,238 @@ bool test_synthetic_qwen35_end_to_end() {
 }
 
 
+// Minimal F32 safetensors writer for synthetic loop adapters.
+struct SynthSafetensors {
+    struct T { std::string name; std::vector<uint64_t> shape; std::vector<float> data; };
+    std::vector<T> ts;
+    void add(const std::string& n, std::vector<uint64_t> shape, std::vector<float> d) { ts.push_back({n, std::move(shape), std::move(d)}); }
+    bool write(const std::filesystem::path& p) const {
+        std::string hdr = "{";
+        uint64_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            const uint64_t bytes = ts[i].data.size() * 4;
+            hdr += (i ? "," : "") + std::string("\"") + ts[i].name + "\":{\"dtype\":\"F32\",\"shape\":[";
+            for (size_t k = 0; k < ts[i].shape.size(); ++k) hdr += (k ? "," : "") + std::to_string(ts[i].shape[k]);
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+            off += bytes;
+        }
+        hdr += "}";
+        while (hdr.size() % 8) hdr += ' ';
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        const uint64_t hl = hdr.size();
+        f.write(reinterpret_cast<const char*>(&hl), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        for (const auto& t : ts) f.write(reinterpret_cast<const char*>(t.data.data()), static_cast<std::streamsize>(t.data.size() * 4));
+        return static_cast<bool>(f);
+    }
+};
+
+// Looped-depth adapter on a 12-layer synthetic Bonsai-style model (PQ2_0 + Hadamard + grouped GDN V heads):
+// core blk.4..7 looped, coda LoRA on blk.8..9.
+bool test_synthetic_looped_adapter() {
+    std::printf("Test 1g: looped-depth adapter (synthetic 12-layer hybrid, core 4..7 x T, coda LoRA)...\n");
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "winfer_loop_test";
+    std::filesystem::create_directories(tmp_dir);
+    const std::wstring gguf_path = (tmp_dir / "synth_loop.gguf").wstring();
+    std::filesystem::remove(gguf_path);
+    std::filesystem::remove(tmp_dir / "synth_loop.packed");
+
+    constexpr uint32_t V = 64, E = 1024, FF = 2048, H = 8, Hkv = 2, D = 128, NL = 12;
+    constexpr uint32_t S_d = 128, Hk_s = 4, Hv_s = 8, Di_s = 1024, ConvC = 2048;
+    SynthGgufWriter w;
+    w.add_str("general.architecture", "qwen35");
+    w.add_u32("qwen35.block_count", NL);
+    w.add_u32("qwen35.nextn_predict_layers", 0);
+    w.add_u32("qwen35.embedding_length", E);
+    w.add_u32("qwen35.feed_forward_length", FF);
+    w.add_u32("qwen35.attention.head_count", H);
+    w.add_u32("qwen35.attention.head_count_kv", Hkv);
+    w.add_u32("qwen35.attention.key_length", D);
+    w.add_u32("qwen35.attention.value_length", D);
+    w.add_u32("qwen35.rope.dimension_count", 64);
+    w.add_u32("qwen35.full_attention_interval", 4);
+    w.add_u32("qwen35.context_length", 512);
+    w.add_f32("qwen35.rope.freq_base", 10000000.0f);
+    w.add_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.add_u32("qwen35.ssm.conv_kernel", 4);
+    w.add_u32("qwen35.ssm.state_size", S_d);
+    w.add_u32("qwen35.ssm.group_count", Hk_s);
+    w.add_u32("qwen35.ssm.time_step_rank", Hv_s);
+    w.add_u32("qwen35.ssm.inner_size", Di_s);
+    w.add_str("tokenizer.ggml.model", "gpt2");
+    std::vector<std::string> vocab;
+    for (uint32_t i = 0; i < V; ++i) vocab.push_back("tok" + std::to_string(i));
+    vocab[60] = "<|endoftext|>"; vocab[61] = "<|im_start|>"; vocab[62] = "<|im_end|>";
+    w.add_str_arr("tokenizer.ggml.tokens", vocab);
+    w.add_u32("tokenizer.ggml.eos_token_id", 62);
+    w.add_u32("tokenizer.ggml.bos_token_id", 60);
+    std::mt19937 rng(77);
+    w.add_u32("prism.hadamard.version", 1);
+    w.add_u32("prism.hadamard.block_size", 1024);
+    w.add_bool("prism.hadamard.gdn_v_grouped", true);
+    w.add_str_arr("prism.hadamard.inverse_weight_names", {"token_embd.weight"});
+    w.add_i32_arr("prism.hadamard.sign_widths", {1024, 2048});
+    std::vector<int32_t> sv(1024 + 2048);
+    for (auto& v : sv) v = (rng() & 1u) ? 1 : -1;
+    w.add_i32_arr("prism.hadamard.sign_values", sv);
+    std::vector<std::string> hnames{"output.weight"};
+    w.add_tensor("output.weight", {E, V}, GGMLType::PQ2_0, gen_pq2(E, V, rng));
+    w.add_tensor("output_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+    w.add_tensor("token_embd.weight", {E, V}, GGMLType::PQ2_0, gen_pq2(E, V, rng));
+    for (uint32_t l = 0; l < NL; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool is_recr = ((l + 1) % 4) != 0;
+        auto mk_w = [&](const std::string& nm, size_t c, size_t r) {
+            hnames.push_back(p + nm);
+            w.add_tensor(p + nm, {c, r}, GGMLType::PQ2_0, gen_pq2(c, r, rng));
+        };
+        w.add_tensor(p + "attn_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+        w.add_tensor(p + "post_attention_norm.weight", {E}, GGMLType::F32, gen_f32(E, rng, 0.8f, 1.2f));
+        if (is_recr) {
+            mk_w("attn_qkv.weight", E, ConvC);
+            mk_w("attn_gate.weight", E, Di_s);
+            w.add_tensor(p + "ssm_a", {Hv_s}, GGMLType::F32, gen_f32(Hv_s, rng, -0.08f, -0.01f));
+            w.add_tensor(p + "ssm_dt.bias", {Hv_s}, GGMLType::F32, gen_f32(Hv_s, rng, -1.0f, 1.5f));
+            w.add_tensor(p + "ssm_alpha.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng, -0.05f, 0.05f));
+            w.add_tensor(p + "ssm_beta.weight", {E, Hv_s}, GGMLType::F32, gen_f32(E * Hv_s, rng, -0.05f, 0.05f));
+            w.add_tensor(p + "ssm_conv1d.weight", {4, ConvC}, GGMLType::F32, gen_f32(4 * ConvC, rng, -0.3f, 0.3f));
+            w.add_tensor(p + "ssm_norm.weight", {S_d}, GGMLType::F32, gen_f32(S_d, rng, 0.8f, 1.2f));
+            mk_w("ssm_out.weight", Di_s, E);
+        } else {
+            mk_w("attn_q.weight", E, E * 2);
+            mk_w("attn_k.weight", E, Hkv * D);
+            mk_w("attn_v.weight", E, Hkv * D);
+            mk_w("attn_output.weight", E, E);
+            w.add_tensor(p + "attn_q_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng, 0.8f, 1.2f));
+            w.add_tensor(p + "attn_k_norm.weight", {D}, GGMLType::F32, gen_f32(D, rng, 0.8f, 1.2f));
+        }
+        mk_w("ffn_gate.weight", E, FF);
+        mk_w("ffn_up.weight", E, FF);
+        mk_w("ffn_down.weight", FF, E);
+    }
+    w.add_str_arr("prism.hadamard.weight_names", hnames);
+    CHECK(w.write(gguf_path), "Failed writing synthetic looped GGUF");
+
+    // Adapter: rank 4, mixer/entry rank 8, 7 pass slots. zero=true -> every gate and LoRA B is zero.
+    constexpr uint32_t R = 4, MR = 8, SL = 7;
+    auto write_adapter = [&](const std::filesystem::path& path, bool zero) -> bool {
+        SynthSafetensors st;
+        std::mt19937 ar(zero ? 5 : 6);
+        auto rnd = [&](size_t n, float s) { std::vector<float> v(n); std::uniform_real_distribution<float> d(-s, s); for (auto& x : v) x = d(ar); return v; };
+        auto zz = [&](size_t n, float s) { return zero ? std::vector<float>(n, 0.0f) : rnd(n, s); };
+        auto ones = [&](size_t n) { std::vector<float> v(n); std::uniform_real_distribution<float> d(0.8f, 1.2f); for (auto& x : v) x = d(ar); return v; };
+        auto lora = [&](const std::string& pfx, uint64_t in, uint64_t out, bool gated) {
+            st.add(pfx + ".lora_a", {R, in}, rnd(R * in, 0.05f));
+            st.add(pfx + ".lora_b", {out, R}, zz(out * R, 0.05f));
+            if (gated) { st.add(pfx + ".pass_delta", {SL, R}, zz(SL * R, 0.3f)); st.add(pfx + ".rem_delta", {SL, R}, zz(SL * R, 0.3f)); }
+        };
+        auto layer = [&](const std::string& pfx, uint32_t il, bool gated) {
+            if (((il + 1) % 4) != 0) {
+                lora(pfx + ".linear_attn.in_proj_qkv", E, ConvC, gated);
+                lora(pfx + ".linear_attn.in_proj_a", E, Hv_s, gated);
+                lora(pfx + ".linear_attn.in_proj_b", E, Hv_s, gated);
+                lora(pfx + ".linear_attn.out_proj", Di_s, E, gated);
+            } else {
+                lora(pfx + ".self_attn.q_proj", E, 2 * E, gated);
+                lora(pfx + ".self_attn.k_proj", E, Hkv * D, gated);
+                lora(pfx + ".self_attn.v_proj", E, Hkv * D, gated);
+                lora(pfx + ".self_attn.o_proj", E, E, gated);
+            }
+            lora(pfx + ".mlp.up_proj", E, FF, gated);
+            lora(pfx + ".mlp.down_proj", FF, E, gated);
+        };
+        for (uint32_t i = 0; i < 4; ++i) {
+            layer("core_steps." + std::to_string(i) + ".layer", 4 + i, true);
+            const std::string mp = "core_steps." + std::to_string(i) + ".mixer";
+            st.add(mp + ".norm.weight", {E}, ones(E));
+            st.add(mp + ".mix_a", {MR, E}, rnd(MR * E, 0.05f));
+            st.add(mp + ".mix_b", {E, MR}, rnd(E * MR, 0.05f));
+            for (const char* g : {".gamma", ".delta_kappa"}) st.add(mp + g, {E}, zz(E, 0.2f));
+            for (const char* g : {".gamma_pass", ".gamma_rem", ".dkappa_pass", ".dkappa_rem"}) st.add(mp + g, {SL, E}, zz(SL * E, 0.1f));
+        }
+        for (uint32_t i = 0; i < 2; ++i) layer("coda." + std::to_string(i), 8 + i, false);
+        st.add("workspace_entry.norm_s.weight", {E}, ones(E));
+        st.add("workspace_entry.norm_a.weight", {E}, ones(E));
+        st.add("workspace_entry.entry_a", {MR, 2 * E}, rnd(MR * 2 * E, 0.05f));
+        st.add("workspace_entry.entry_b", {E, MR}, rnd(E * MR, 0.05f));
+        for (const char* g : {"workspace_entry.g_state_base", "workspace_entry.g_mix_base"}) st.add(g, {E}, zz(E, 0.4f));
+        for (const char* g : {"workspace_entry.g_state_pass", "workspace_entry.g_state_rem", "workspace_entry.g_mix_pass", "workspace_entry.g_mix_rem"}) {
+            st.add(g, {SL, E}, zz(SL * E, 0.2f));
+        }
+        if (!st.write(path)) return false;
+        std::ofstream jf(std::filesystem::path(path).replace_extension(".json"), std::ios::trunc);
+        jf << "{\"version\":2,\"loop_config\":{\"core_start\":4,\"core_end\":8,\"num_passes\":2,\"mode\":\"gated_workspace\","
+              "\"mixer_rank\":8,\"entry_rank\":8,\"lora_rank\":4,\"lora_alpha\":8.0,\"lora_targets\":\"routing_and_out\","
+              "\"coda_lora_rank\":4,\"coda_lora_layers\":2,\"per_pass_conditioning\":true,\"max_passes\":8}}";
+        return static_cast<bool>(jf);
+    };
+    const auto zero_path = tmp_dir / "loop_zero.safetensors";
+    const auto rand_path = tmp_dir / "loop_rand.safetensors";
+    CHECK(write_adapter(zero_path, true), "write zero adapter");
+    CHECK(write_adapter(rand_path, false), "write random adapter");
+
+    const std::vector<int32_t> prompt{1, 5, 9, 13, 17, 21, 3};
+    struct Run { std::vector<int32_t> toks; std::vector<float> first_logits; };
+    auto run = [&](const std::filesystem::path* adapter, uint32_t T, bool one_by_one) -> Run {
+        Qwen35RunConfig cfg;
+        cfg.max_context = 128;
+        cfg.use_mtp = false;
+        cfg.prefill_chunk = 3; // multi-chunk prefill: per-pass state must carry across chunks
+        if (adapter) { cfg.loop_adapter = adapter->wstring(); cfg.loop_passes = T; }
+        Qwen35Model m;
+        auto lr = m.load(gguf_path, cfg);
+        Run out;
+        if (!lr) { std::fprintf(stderr, "load: %s\n", lr.error().message.c_str()); return out; }
+        m.reset_state();
+        if (one_by_one) {
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                if (!m.eval_tokens(&prompt[i], 1, static_cast<uint32_t>(i), i + 1 == prompt.size())) return out;
+            }
+        } else if (!m.eval_tokens(prompt.data(), prompt.size(), 0, true)) {
+            return out;
+        }
+        out.first_logits.assign(m.logits(), m.logits() + V);
+        int32_t cur = static_cast<int32_t>(m.sample_greedy());
+        out.toks.push_back(cur);
+        for (int s = 0; s < 10; ++s) {
+            if (!m.eval_tokens(&cur, 1, static_cast<uint32_t>(prompt.size() + s), true)) return out;
+            cur = static_cast<int32_t>(m.sample_greedy());
+            out.toks.push_back(cur);
+        }
+        return out;
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        float d = 0.0f;
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i) d = (std::max)(d, std::fabs(a[i] - b[i]));
+        return d;
+    };
+
+    const Run stock = run(nullptr, 1, false);
+    CHECK(stock.toks.size() == 11, "stock run failed");
+    for (uint32_t T : {2u, 3u}) {
+        const Run z = run(&zero_path, T, false);
+        CHECK(z.toks.size() == 11, "zero-adapter run failed");
+        const float d = max_diff(z.first_logits, stock.first_logits);
+        if (z.toks != stock.toks || !(d < 1e-3f)) {
+            std::fprintf(stderr, "zero adapter T=%u: token match=%d, max logit diff=%.3g\n", T, z.toks == stock.toks ? 1 : 0, d);
+        }
+        CHECK(z.toks == stock.toks && d < 1e-3f, "zero adapter must reproduce the stock model at any T");
+    }
+    for (uint32_t T : {2u, 3u}) {
+        const Run batched = run(&rand_path, T, false);
+        const Run single = run(&rand_path, T, true);
+        CHECK(batched.toks.size() == 11 && single.toks.size() == 11, "random-adapter run failed");
+        CHECK(batched.toks == single.toks, "looped: chunked prefill + decode != 1-by-1 (per-pass state slots)");
+        CHECK(max_diff(batched.first_logits, single.first_logits) < 1e-3f, "looped: prefill vs 1-by-1 logits diverge");
+        CHECK(max_diff(batched.first_logits, stock.first_logits) > 1e-3f, "random adapter had no effect");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::printf("  PASS (zero adapter == stock at T=2,3; random adapter: chunked prefill == 1-by-1 at T=2,3)\n");
+    return true;
+}
+
 // Golden greedy outputs captured from the PrismML llama.cpp fork CPU build (tools/prism_cpu, b12232 f70247610):
 //   llama-completion.exe -m Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf -p <prompt> -n <N> --temp 0 -t 4 -dev none -no-cnv
 // (text after "</think>\n\n", ANSI colour codes stripped). ramyainfer must reproduce them exactly, spec OFF and ON.
@@ -979,6 +1211,7 @@ int main(int argc, char** argv) {
         if (std::string_view(argv[i]) == "--real") run_real = true;
     }
     if (!test_synthetic_qwen35_end_to_end()) return 1;
+    if (!test_synthetic_looped_adapter()) return 1;
     if (!test_qwen35_small_golden()) return 1;
     if (!test_dense_qwen3_generic()) return 1;
     if (!test_synthetic_moe(GGMLType::Q8_0)) return 1;

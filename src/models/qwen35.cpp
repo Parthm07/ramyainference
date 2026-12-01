@@ -748,6 +748,36 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         layer_kv_idx_[cfg_.n_layer] = static_cast<int32_t>(n_kv_layers_++);
     }
 
+    // Looped-depth adapter: extra KV / DeltaNet slots for core passes 1..T-1.
+    loop_.reset();
+    loop_T_ = 1;
+    loop_omega_ = 0.0f;
+    if (!cfg.loop_adapter.empty()) {
+        if (cfg_.moe) return fail("loop adapter: only dense hybrid (qwen35) models are supported");
+        auto la = std::make_unique<LoopAdapter>();
+        if (auto r = la->load(cfg.loop_adapter, static_cast<uint32_t>(cfg_.n_embd), cfg_.n_layer, cfg_.full_attn_interval,
+                              cfg_.ssm_n_group, cfg_.ssm_dt_rank / cfg_.ssm_n_group, cfg_.ssm_d_state); !r) {
+            return r.error();
+        }
+        const auto& lc = la->config();
+        loop_T_ = cfg.loop_passes > 0 ? cfg.loop_passes : 3u;
+        if (loop_T_ > lc.max_passes) return fail("loop adapter: --loop " + std::to_string(loop_T_) + " exceeds max_passes " + std::to_string(lc.max_passes));
+        loop_omega_ = (loop_T_ >= 2) ? (cfg.loop_cd_omega < 0.0f ? 0.15f : cfg.loop_cd_omega) : 0.0f;
+        loop_kv_idx_.assign(size_t(loop_T_) * cfg_.n_layer_all, -1);
+        loop_recr_idx_.assign(size_t(loop_T_) * cfg_.n_layer_all, -1);
+        for (uint32_t p = 1; p < loop_T_; ++p) {
+            for (uint32_t il = lc.core_start; il < lc.core_end; ++il) {
+                const size_t k = size_t(p) * cfg_.n_layer_all + il;
+                if (layer_recr_idx_[il] >= 0) loop_recr_idx_[k] = static_cast<int32_t>(n_recr_layers_++);
+                else                          loop_kv_idx_[k]   = static_cast<int32_t>(n_kv_layers_++);
+            }
+        }
+        std::fprintf(stderr, "[loop] adapter %.1fM params | core blk.%u..%u x T=%u | coda LoRA %u layers | LoopCD omega=%.2f%s\n",
+                     la->param_count() / 1e6, lc.core_start, lc.core_end - 1, loop_T_, lc.coda_lora_layers, loop_omega_,
+                     lc.t_max > 0 ? (" | trained T_max=" + std::to_string(lc.t_max)).c_str() : "");
+        loop_ = std::move(la);
+    }
+
     // MemoryGovernor tier planning
     auto snap = gov_.sample();
     const uint32_t max_ctx = (std::min)(cfg.max_context, cfg_.max_seq_model);
@@ -1195,6 +1225,26 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         load_stats_.gpu_info = "auto (deferred until pp>=32)";
     }
 
+    if (loop_) {
+        // Looped adapter: every adapted projection must match the model's tensor shapes (tensors are resolved now).
+        for (uint32_t il = loop_->config().core_start; loop_ && il < loop_->config().core_end + loop_->config().coda_lora_layers && il < cfg_.n_layer; ++il) {
+            const bool core = loop_->is_core(il);
+            if (!core && !loop_->is_coda_lora(il)) continue;
+            const LoopLayerAdapter& ad = core ? loop_->core_layer(il) : loop_->coda_layer(il);
+            const auto& L = layers_[il];
+            auto chk = [&](LoopLoraTarget t, const Qwen35TensorRef& w) -> bool {
+                const LoopLora& l = ad.lora[size_t(t)];
+                return !l.present() || (l.in == w.cols && l.out == w.rows);
+            };
+            using T = LoopLoraTarget;
+            const bool ok = L.is_recr
+                ? (chk(T::Qkv, L.attn_qkv) && chk(T::Alpha, L.ssm_alpha) && chk(T::Beta, L.ssm_beta) && chk(T::SsmOut, L.ssm_out))
+                : (chk(T::Q, L.attn_q) && chk(T::K, L.attn_k) && chk(T::V, L.attn_v) && chk(T::O, L.attn_output));
+            if (!ok || !chk(T::Up, L.ffn_up) || !chk(T::Down, L.ffn_down)) {
+                return fail("loop adapter: LoRA shapes do not match blk." + std::to_string(il) + " of this model");
+            }
+        }
+    }
     loaded_ = true;
     load_stats_.load_ms = qpc_now_ms(qpf) - t_load0;
     return {};
@@ -1320,7 +1370,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
     const size_t Hv = cfg_.ssm_dt_rank;
     const size_t S = cfg_.ssm_d_state;
     const size_t rep = Hv / Hk;
-    const int32_t lr = layer_recr_idx_[il];
+    const int32_t lr = recr_slot(il);
 
     gdn_qkv_mixed_.resize(M * C);
     gdn_z_.resize(M * Di);
@@ -1360,6 +1410,11 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
         const Qwen35TensorRef qkv_ws[2]{L.attn_qkv, L.attn_gate};
         float* qkv_outs[2]{gdn_qkv_mixed_.data(), gdn_z_.data()};
         matmul_qweight_multi(jit_, pool_, qkv_ws, qkv_outs, 2, q8_act_, gpu_.get(), st_w);
+    }
+    if (cur_lada_) { // looped-depth LoRAs on the routing projections (input: primal normed hidden)
+        loop_lora(LoopLoraTarget::Qkv,   norm_buf_.data(), E, gdn_qkv_mixed_.data(), C, M);
+        loop_lora(LoopLoraTarget::Alpha, norm_buf_.data(), E, gdn_alpha_.data(), Hv, M);
+        loop_lora(LoopLoraTarget::Beta,  norm_buf_.data(), E, gdn_beta_.data(), Hv, M);
     }
 
     if (out_replay_qkv) {
@@ -1457,6 +1512,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
                                L.ssm_out.gdn_v_perm ? Hk : 0,
                                L.ssm_out.gdn_v_perm ? rep : 0);
     matmul_qweight(jit_, pool_, L.ssm_out, q8_act_, residual_.data(), gpu_.get(), st_w);
+    if (cur_lada_) loop_lora(LoopLoraTarget::SsmOut, gdn_out_.data(), Di, residual_.data(), E, M);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
 }
 
@@ -1468,7 +1524,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     const size_t D = cfg_.head_dim;
     const size_t q_dim = H * D;
     const size_t kv_dim = Hkv * D;
-    const int32_t kvi = layer_kv_idx_[il];
+    const int32_t kvi = kv_slot(il);
     const bool gated = (L.attn_q.rows == 2 * q_dim); // qwen35 output-gated attention vs plain qwen3
 
     // Assume caller already ran attn_norm into norm_buf_ unless called directly for non-normed input?
@@ -1492,6 +1548,11 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
         const Qwen35TensorRef ws[3]{L.attn_q, L.attn_k, L.attn_v};
         float* outs[3]{q_full_buf_.data(), k_buf_.data(), v_buf_.data()};
         matmul_qweight_multi(jit_, pool_, ws, outs, 3, q8_act_, gpu_.get(), st_w);
+    }
+    if (cur_lada_) {
+        if (!kv_only) loop_lora(LoopLoraTarget::Q, norm_buf_.data(), E, q_full_buf_.data(), L.attn_q.rows, M);
+        loop_lora(LoopLoraTarget::K, norm_buf_.data(), E, k_buf_.data(), kv_dim, M);
+        loop_lora(LoopLoraTarget::V, norm_buf_.data(), E, v_buf_.data(), kv_dim, M);
     }
 
     const float* qn_w = reinterpret_cast<const float*>(L.attn_q_norm.ptr);
@@ -1556,6 +1617,7 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
     prepare_act_kq(act_mode_, pool_, attn_out_buf_.data(), q8_act_, M, q_dim, L.attn_output.hadamard,
                                cfg_.hdmd_block_size, signs_for(q_dim));
     matmul_qweight(jit_, pool_, L.attn_output, q8_act_, residual_.data(), gpu_.get(), st_w);
+    if (cur_lada_) loop_lora(LoopLoraTarget::O, attn_out_buf_.data(), q_dim, residual_.data(), E, M);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
 }
 
@@ -2016,11 +2078,22 @@ Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
     prepare_act_kq(act_mode_, pool_, norm_buf_.data(), q8_act_, M, E, L.ffn_gate.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
     ffn_buf_.resize(M * F);
-    ffn_swiglu_qweight(jit_, pool_, L.ffn_gate, L.ffn_up, q8_act_, ffn_buf_.data(), gpu_.get(), st_w);
+    if (loop_has(LoopLoraTarget::Up)) {
+        // up = W_up x + LoRA(x), so gate and up are computed separately, then out = silu(gate) * up.
+        ffn_gate_buf_.resize(M * F);
+        const Qwen35TensorRef ws[2]{L.ffn_gate, L.ffn_up};
+        float* outs[2]{ffn_gate_buf_.data(), ffn_buf_.data()};
+        matmul_qweight_multi(jit_, pool_, ws, outs, 2, q8_act_, gpu_.get(), st_w);
+        loop_lora(LoopLoraTarget::Up, norm_buf_.data(), E, ffn_buf_.data(), F, M);
+        for (size_t t = 0; t < M; ++t) vec_mul_silu_f32_avx2(ffn_buf_.data() + t * F, ffn_gate_buf_.data() + t * F, F);
+    } else {
+        ffn_swiglu_qweight(jit_, pool_, L.ffn_gate, L.ffn_up, q8_act_, ffn_buf_.data(), gpu_.get(), st_w);
+    }
 
     prepare_act_kq(act_mode_, pool_, ffn_buf_.data(), q8_act_, M, F, L.ffn_down.hadamard,
                                cfg_.hdmd_block_size, signs_for(F));
     matmul_qweight(jit_, pool_, L.ffn_down, q8_act_, residual_.data(), gpu_.get(), st_w);
+    if (cur_lada_) loop_lora(LoopLoraTarget::Down, ffn_buf_.data(), F, residual_.data(), E, M);
     add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
     return {};
 }
@@ -2087,7 +2160,7 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     }
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
 
-    for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+    auto run_layer = [&](uint32_t il) -> Result<void> {
         if (il + 2 < cfg_.n_layer && !cfg_.moe) prefetch_mapped_layer(il + 2);
         const double tl0 = prof ? qpc_now_ms(qpf) : 0.0;
         const uint8_t* s_base = nullptr;
@@ -2115,6 +2188,60 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
             timing_.decode_ffn_ms += dt_now - tf0;
             if (layer_groups_[il].residency == LayerResidency::PinnedHot) timing_.pin_layers_ms += dt_now - tl0;
             else timing_.map_layers_ms += dt_now - tl0;
+        }
+        return Result<void>{};
+    };
+
+    if (!loop_ || loop_T_ <= 1) {
+        cur_pass_ = 0;
+        cur_lada_ = nullptr;
+        for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+            if (auto r = run_layer(il); !r) return r;
+        }
+    } else {
+        // Looped depth: prelude -> T core passes (each with its own state slots) -> LoopCD -> coda.
+        const auto& lc = loop_->config();
+        const size_t ME = n_tokens * E;
+        cur_pass_ = 0;
+        cur_lada_ = nullptr;
+        for (uint32_t il = 0; il < lc.core_start; ++il) {
+            if (auto r = run_layer(il); !r) return r;
+        }
+        loop_anchor_.assign(hidden_.begin(), hidden_.begin() + ME);
+        loop_prev_.resize(ME);
+        loop_prev2_.resize(ME);
+        for (uint32_t p = 0; p < loop_T_; ++p) {
+            cur_pass_ = p;
+            if (p >= 1) {
+                cur_pidx_ = p - 1;
+                cur_ridx_ = loop_T_ - 1 - p;
+                cur_gated_ = true;
+                loop_->workspace_entry(pool_, loop_anchor_.data(), loop_prev_.data(), hidden_.data(), n_tokens, cur_pidx_, cur_ridx_);
+            }
+            for (uint32_t il = lc.core_start; il < lc.core_end; ++il) {
+                if (p >= 1) {
+                    cur_lada_ = &loop_->core_layer(il);
+                    loop_->mixer(pool_, *cur_lada_, hidden_.data(), loop_prev_.data(), n_tokens, cur_pidx_, cur_ridx_);
+                } else {
+                    cur_lada_ = nullptr;
+                }
+                auto r = run_layer(il);
+                cur_lada_ = nullptr;
+                if (!r) { cur_pass_ = 0; return r; }
+            }
+            if (p + 1 < loop_T_ || loop_omega_ != 0.0f) loop_prev2_.swap(loop_prev_);
+            std::copy(hidden_.begin(), hidden_.begin() + ME, loop_prev_.begin()); // core_outs[p]
+        }
+        cur_pass_ = 0;
+        if (loop_omega_ != 0.0f) {
+            LoopAdapter::loop_cd(loop_prev_.data(), loop_prev2_.data(), hidden_.data(), n_tokens, E, loop_omega_);
+        }
+        cur_gated_ = false;
+        for (uint32_t il = lc.core_end; il < cfg_.n_layer; ++il) {
+            cur_lada_ = loop_->is_coda_lora(il) ? &loop_->coda_layer(il) : nullptr;
+            auto r = run_layer(il);
+            cur_lada_ = nullptr;
+            if (!r) return r;
         }
     }
 
@@ -2146,6 +2273,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
                                               size_t& out_accepted, std::vector<int32_t>& out_tokens,
                                               std::vector<float>* out_h_accepted) {
     if (!loaded_) return fail("Model not loaded");
+    if (loop_T_ > 1) return fail("speculative verify is not supported with the looped-depth adapter yet");
     if (!in_generate_) { state_tokens_.clear(); state_tokens_valid_ = false; }
     if (n_tokens == 0) return {};
     if (n_tokens == 1) {
@@ -2385,6 +2513,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
                                              const SamplerParams& sampling,
                                              const std::function<void(int32_t)>& on_token) {
     stop_requested_ = false;
+    if (loop_T_ > 1) speculate = false; // the batched verify path does not run the looped core yet
     Sampler sampler(sampling);
     active_sampler_ = sampling.greedy() ? nullptr : &sampler;
     struct ResetSampler { Sampler*& p; ~ResetSampler() { p = nullptr; } } reset_sampler{active_sampler_};

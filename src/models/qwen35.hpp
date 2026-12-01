@@ -5,6 +5,7 @@
 #include "core/sampling.hpp"
 #include "core/thread_pool.hpp"
 #include "core/types.hpp"
+#include "models/looped_adapter.hpp"
 #include "gpu_vk/vk_backend.hpp"
 #include "jit_x86/cpu_probe.hpp"
 #include "jit_x86/jit_arena.hpp"
@@ -87,6 +88,10 @@ struct Qwen35RunConfig {
     bool          moe_buffered_io = true;    // expert misses through the OS file cache (--moe-unbuffered to disable)
     bool          profile = false;
     vk::GpuMode   gpu_mode = vk::GpuMode::Auto;
+    // Looped-depth adapter (Looped Qwen3.8-27B, see models/looped_adapter.hpp). Empty = stock model.
+    std::wstring  loop_adapter;
+    uint32_t      loop_passes = 0;       // T; 0 = 3 when an adapter is given (the adapter authors' default)
+    float         loop_cd_omega = -1.0f; // LoopCD-Hidden extrapolation; < 0 = 0.15 when T >= 2, 0 disables
 };
 
 struct Qwen35TensorRef {
@@ -265,6 +270,8 @@ public:
     const Qwen35LoadStats& load_stats() const { return load_stats_; }
     const Qwen35Timing&    timing() const { return timing_; }
     const Tokenizer&       tokenizer() const { return tokenizer_; }
+    uint32_t               loop_passes() const { return loop_T_; }
+    float                  loop_cd_omega() const { return loop_omega_; }
     ComputePool&           pool() { return pool_; }
     const JitKernels&      jit() const { return jit_; }
     const MemoryGovernor&  governor() const { return gov_; }
@@ -424,6 +431,27 @@ private:
     Result<void> init_moe_runtime(const Qwen35RunConfig& cfg, uint64_t reserved_hot_bytes);
     void         moe_spec_prefetch_next(uint32_t next_il);
     void run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits);
+
+    // Looped-depth adapter state (T core passes, each with its own KV / DeltaNet slots)
+    std::unique_ptr<LoopAdapter> loop_;
+    uint32_t loop_T_ = 1;
+    float loop_omega_ = 0.0f;
+    std::vector<int32_t> loop_kv_idx_, loop_recr_idx_; // [pass * n_layer_all + il] for pass >= 1
+    uint32_t cur_pass_ = 0;
+    const LoopLayerAdapter* cur_lada_ = nullptr; // adapter for the layer being run (null = stock layer)
+    bool cur_gated_ = false;
+    uint32_t cur_pidx_ = 0, cur_ridx_ = 0;
+    std::vector<float> loop_anchor_, loop_prev_, loop_prev2_, ffn_gate_buf_;
+    int32_t kv_slot(uint32_t il) const {
+        return cur_pass_ == 0 ? layer_kv_idx_[il] : loop_kv_idx_[size_t(cur_pass_) * cfg_.n_layer_all + il];
+    }
+    int32_t recr_slot(uint32_t il) const {
+        return cur_pass_ == 0 ? layer_recr_idx_[il] : loop_recr_idx_[size_t(cur_pass_) * cfg_.n_layer_all + il];
+    }
+    void loop_lora(LoopLoraTarget t, const float* x, size_t xs, float* y, size_t ys, size_t M) {
+        if (cur_lada_) loop_->lora_add(pool_, cur_lada_->lora[size_t(t)], x, xs, y, ys, M, cur_gated_, cur_pidx_, cur_ridx_);
+    }
+    bool loop_has(LoopLoraTarget t) const { return cur_lada_ && cur_lada_->lora[size_t(t)].present(); }
 
     // MTP NextN runners (blk.64)
     Result<void> mtp_catchup_and_step(const int32_t* tokens, const float* h_ptr, size_t n_catchup,

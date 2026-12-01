@@ -281,6 +281,25 @@ bool use_generic_engine(const std::wstring& path, const std::string& arch, bool 
     return t != static_cast<uint32_t>(GGMLType::Q8_0);
 }
 
+// Looped-depth adapter options shared by run / bench (--loop-adapter <file.safetensors> [--loop T] [--loop-cd w]).
+struct LoopCli {
+    std::wstring adapter;
+    uint32_t passes = 0;
+    float omega = -1.0f;
+    bool parse(const std::string& a, int& i, int argc, char** argv) {
+        if (a == "--loop-adapter" && i + 1 < argc) { adapter = utf8_to_wide(argv[++i]); return true; }
+        if (a == "--loop" && i + 1 < argc) { passes = static_cast<uint32_t>(std::atoi(argv[++i])); return true; }
+        if (a == "--loop-cd" && i + 1 < argc) { omega = static_cast<float>(std::atof(argv[++i])); return true; }
+        return false;
+    }
+    void apply(Qwen35RunConfig& rc) const {
+        rc.loop_adapter = adapter;
+        rc.loop_passes = passes;
+        rc.loop_cd_omega = omega;
+    }
+};
+LoopCli g_loop_cli;
+
 int cmd_run(int argc, char** argv) {
     std::string model_path;
     std::string prompt = "Hello";
@@ -315,6 +334,7 @@ int cmd_run(int argc, char** argv) {
         else if ((a == "-t" || a == "--threads") && i + 1 < argc) threads = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
+        else if (g_loop_cli.parse(a, i, argc, argv)) {}
         else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
         else if (a == "--gpu" && i + 1 < argc) gpu_mode = parse_gpu_flag(argv[++i]);
         else if (a == "--moe-cache-mb" && i + 1 < argc) moe_cache_mb = static_cast<uint32_t>(std::atoi(argv[++i]));
@@ -389,6 +409,7 @@ int cmd_run(int argc, char** argv) {
         rcfg.mem_mode = mem_mode;
         rcfg.use_mtp = use_mtp;
         rcfg.mtp_draft_steps = mtp_steps;
+        g_loop_cli.apply(rcfg);
         rcfg.moe_cache_mb = moe_cache_mb;
         rcfg.moe_cache_slots = moe_cache_slots;
         rcfg.moe_spec_prefetch = moe_spec;
@@ -520,6 +541,7 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
     rcfg.moe_cache_mb = moe_cache_mb;
     rcfg.moe_cache_slots = moe_cache_slots;
     rcfg.moe_spec_prefetch = moe_spec;
+    g_loop_cli.apply(rcfg);
     rcfg.moe_buffered_io = moe_buffered;
     rcfg.profile = profile;
     rcfg.gpu_mode = gpu_mode;
@@ -650,6 +672,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "-t" && i + 1 < argc) threads = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
+        else if (g_loop_cli.parse(a, i, argc, argv)) {}
         else if (a == "--mem-mode" && i + 1 < argc) mem_mode = parse_mem_mode_flag(argv[++i]);
         else if (a == "--gpu" && i + 1 < argc) gpu_mode = parse_gpu_flag(argv[++i]);
         else if (a == "--moe-cache-mb" && i + 1 < argc) moe_cache_mb = static_cast<uint32_t>(std::atoi(argv[++i]));

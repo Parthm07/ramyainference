@@ -58,6 +58,7 @@ add_library(winfer_core STATIC
     src/models/qwen3.cpp
     src/models/qwen35.cpp
     src/models/inkling2.cpp
+    src/models/looped_adapter.cpp
     src/speculative/suffix_decoder.cpp
     src/gpu_vk/vk_backend.cpp
     src/gpu_cuda/cuda_driver.cpp
