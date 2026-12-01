@@ -308,3 +308,14 @@ Back-to-back vs `llama-bench b12669 -t 4 -dev none`, same `-d`:
 | Qwen3-0.6B Q8_0 | `pp512 / tg32 @ d4096` | `143.85 ± 2.75` / `31.47 ± 8.11` | `101.14 ± 1.78` / `14.76 ± 0.54` |
 | Qwen3-8B Q4_K_M | `pp512 / tg32 @ d2048` (2 alternating pairs) | `28.83 ± 5.40` / `6.24 ± 0.42`; `32.21 ± 3.43` / `7.37 ± 0.36` | `25.31 ± 0.03` / `5.51 ± 0.25`; `23.28 ± 0.15` / `5.56 ± 0.02` |
 
+### 2026-12-01 (night) — First head-to-head with Strata (CPU-only Inkling engine)
+
+Strata (github.com/Niko1221/Strata, MIT, C++) has a CPU-only backend in its Inkling engine (`strata-inkling --cpu`) that reads the same Unsloth GGUF we use. Built from source on this laptop with MSVC + OpenMP (`/arch:AVX2`/`AVX512` per target, `-openmp`), CUDA off. Same file `Inkling-2-Mini-UD-Q4_K_M.gguf`, prompt 64 / gen 64, alternating:
+
+| Engine | Prefill | Decode |
+|---|---|---|
+| Strata `--bench --cpu` | 1.5–1.6 t/s | 0.8–1.3 t/s (0.3 on a 32-token run) |
+| ramyainfer | 30.98 t/s | 5.88 t/s |
+
+Strata's peak working set was only 1.93 GB (4.77 GB private): its experts are memory-mapped and re-faulted from the SSD every token. Its docs ask for 16–32 GB of RAM for Inkling on CPU, so this 16 GB laptop with a 16.6 GB model is outside what its CPU path is built for. Its intended setup is a discrete GPU holding the trunk and an expert cache in VRAM with all experts in RAM, and no GPU was available here to test that.
+
