@@ -238,33 +238,33 @@
   - NVRL vs old layout (same session): `pp64 43.14 ± 0.96` vs `17.07 ± 2.21 t/s`, `tg32 4.49 ± 0.20` vs `2.49 ± 1.14 t/s`.
 - **Back-to-back vs llama.cpp b12669 (`-t 4 -dev none`):** `pp64 35.39 ± 3.12` vs `7.10 ± 0.42 t/s` (**5.0×**); `tg32 3.17 ± 0.06` vs `4.27 ± 0.75 t/s` — decode still behind: the 16.6 GB model exceeds RAM, decode is expert-I/O bound and sensitive to cache state (llama.cpp ran first and owned the page cache). Next: improve decode expert residency/prefetch for Inkling.
 
-### 2026-12-01 ~15:30 — MoE decode beyond RAM: diagnosis; look-ahead expert prefetch made opt-in
+### 2026-12-01 (afternoon) — MoE decode beyond RAM: diagnosis; look-ahead expert prefetch made opt-in
 
 - **Inkling 2 Mini decode profile** (`--profile`, warm, default cache 4.5 GB): ~205 ms/token = expert I/O wait 65 + expert compute 62 + attention 48 + LM head 10. Hit rate 94.4% (~21 misses/token × 4.5 MB).
 - **Cache capacity is the dominant lever:** `--moe-cache-mb` 4532 → 5596 → 6598 MiB gave `tg64 4.88 → 5.73 → 6.47 t/s` (hit 94.4 → 96.1 → 97.0%, I/O wait 65 → 40 → 31 ms). The automatic size keeps the 1.6 GB desktop headroom on purpose, so the default stays; users with free RAM can raise `--moe-cache-mb`.
 - **Look-ahead (router pre-evaluation) prefetch was a net loss:** only ~34% of speculative reads were used; the rest competed with demand reads for SSD bandwidth and evicted useful experts (throughput fell run over run). Alternating A/B, `-n 128 -r 3` Inkling: spec ON `4.53 ± 1.65`, `3.56 ± 0.11` vs OFF `5.26 ± 0.36`, `4.85 ± 0.56 t/s`; Qwen3.6-35B-A3B `-n 96 -r 2`: ON `2.83`, `3.08` vs OFF `3.41`, `3.39 t/s`. It is now opt-in (`--moe-spec`; `--no-moe-spec` still accepted). Outputs unchanged (Inkling still byte-identical to llama.cpp); all 7 suites pass, cache tests still exercise the prefetch path explicitly.
 - Absolute numbers drift down over a long session (thermal throttling; same config 6.56 → 3.56 t/s across the session), so only alternating A/B comparisons are used for decisions.
 
-### 2026-12-01 ~16:00 — Expert-cache misses read through the OS file cache (llama.cpp's mmap advantage, kept our pinned cache)
+### 2026-12-01 (afternoon) — Expert-cache misses read through the OS file cache (llama.cpp's mmap advantage, kept our pinned cache)
 
 - **Diagnosis:** late in the session the NVMe drive had throttled to ~0.8 GB/s at 1 MiB reads (`bench-io`; 3.4 GB/s at session start), and our decode fell to 2.5 t/s while llama.cpp held ~4.2 t/s: llama.cpp reads experts through mmap, so its pages stay in Windows standby memory (all free RAM, persists across runs), while our cache read misses unbuffered from the SSD every time and started cold in each process.
 - **Change:** expert-cache misses now use a second, buffered handle (`FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`, same aligned IoRing requests); dense weights keep the unbuffered handle. Two levels: our frequency-protected pinned cache, then the OS standby list. `--moe-unbuffered` restores the old path.
 - **Alternating A/B (`-n 128 -r 2`, Inkling):** buffered `7.59 ± 0.79` (I/O wait 12 ms) vs unbuffered `5.97 ± 0.27 t/s` (64 ms); second pair `5.02 ± 0.84` vs `4.86 ± 0.77`. Qwen3.6-35B-A3B (`-n 96 -r 2`): `3.63 ± 0.46` vs `3.32 ± 0.65 t/s`. Same bytes are read, outputs unchanged (Inkling still byte-identical to llama.cpp); all 7 suites pass.
 
-### 2026-12-01 ~16:45 — Expert cache gives memory back under pressure (elastic shrink); aggressive sizing rejected
+### 2026-12-01 (afternoon) — Expert cache gives memory back under pressure (elastic shrink); aggressive sizing rejected
 
 - `MoEExpertCache::shrink(bytes)`: decommits never-used capacity first, then the coldest slots (probation, then protected tails) into a retired tier, keeping at least `max(2·K, 8)` live slots; protected/probation caps rescaled. Both MoE models call it between tokens (rate-limited to 250 ms) when Windows' available RAM falls below `max(512 MB, RAM/32)`, and log what they released. `Qwen35Model::release_moe_cache()` exposes it.
 - New `test_slice3` check (Q8_0 and Q4_K experts): shrinking the cache to its minimum mid-decode leaves tokens unchanged (3.38 → 1.69 MiB, 2.06 → 1.03 MiB).
 - Tried and rejected: sizing the cache with a ~0.8 GB reserve instead of the 1.6 GB desktop headroom (6.0–6.2 GB cache). Alternating A/B vs the old 5.4 GB size was mixed (4.85 vs 4.42, then 3.46 vs 4.51 t/s): near-zero available memory slowed even attention (40 → 70 ms/token) and squeezed out the OS standby cache that buffered misses use. Auto sizing keeps the headroom; the shrink hook remains as a safety net (it fired once in testing, releasing 283 MiB).
 - All 7 suites pass; Inkling greedy output still byte-identical to llama.cpp.
 
-### 2026-12-01 ~17:15 — Fix: expert cache silently disabled when a model is reloaded right after a previous run
+### 2026-12-01 (afternoon) — Fix: expert cache silently disabled when a model is reloaded right after a previous run
 
 - **Bug:** cache sizing sampled available RAM once. Starting a run right after the previous process exited (Windows still reclaiming its ~6 GB) could size the cache tiny or disable it entirely, silently: Inkling decode fell to 1.7 t/s with `moe hit=0/0` (normal ~6.5 t/s in the same session).
 - **Fix:** sizing re-samples every 200 ms while the RAM budget is still rising (one extra check when settled, at most ~3 s), and a disabled cache is now reported on stderr. Verified with three back-to-back Inkling loads: 1315 / 1333 / 1359 slots (~5.9 GB), load ~2.7 s each, none disabled. All 7 suites pass; Inkling output still byte-identical to llama.cpp.
-- Note: the laptop switched to battery power during this session (BatteryStatus 1, ~90%); performance numbers taken after ~16:50 are invalid and benchmarking is paused until AC power returns.
+- Note: the laptop switched to battery power during this session (BatteryStatus 1, ~90%); performance numbers taken while on battery are invalid and benchmarking is paused until AC power returns.
 
-### 2026-12-01 ~17:45 — MoE-beyond-RAM decode now ahead of llama.cpp (on AC power again)
+### 2026-12-01 (afternoon) — MoE-beyond-RAM decode ahead of llama.cpp (throttled SSD; see the healthy-SSD re-measurement below)
 
 All of today's MoE changes together (opt-in look-ahead prefetch, buffered expert misses, settled cache sizing, shrink under pressure), `llama-bench b12669 -t 4 -dev none`, `tg64 -r 2`:
 
@@ -275,4 +275,15 @@ All of today's MoE changes together (opt-in look-ahead prefetch, buffered expert
 | Qwen3-30B-A3B Q4_K_M | `9.46 ± 4.69`, `8.04 ± 5.49` (runs up to 12.8) | `2.92 ± 1.32`, `3.18 ± 2.27` | alternating ours/llama ×2 |
 
 Earlier today llama.cpp reached 4.3–4.9 t/s on Inkling; the NVMe drive has since throttled (~0.8 GB/s at 1 MiB), which hurts llama.cpp's page-fault-driven reads far more than our cached/batched path. Variance is large for both engines; the ranking held in every pair.
+
+### 2026-12-01 16:40 — Re-measured after a reboot (SSD healthy again: 3.15 GB/s at 1 MiB, on AC)
+
+The previous entry's margins were inflated by the throttled SSD (it hurt llama.cpp's page-fault reads far more than our cache). With the drive healthy, alternating ours/llama ×2, `tg64 -r 2`:
+
+| Model | Ours | llama.cpp b12669 |
+|---|---|---|
+| Inkling-2-Mini UD-Q4_K_M | `5.30 ± 0.16`, `6.36 ± 0.18` | `4.80 ± 1.12`, `5.01 ± 0.77` → **+10–27%** |
+| Qwen3-30B-A3B Q4_K_M | `11.38 ± 3.16`, `7.44 ± 5.73` | `3.18 ± 1.16`, `2.65 ± 2.25` → **~2.8–3.5×** |
+
+README updated to these numbers.
 
