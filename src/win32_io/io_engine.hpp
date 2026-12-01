@@ -72,8 +72,9 @@ public:
 
     IoCapabilities capabilities() const { return caps_; }
 
-    // Opens a file with FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED.
-    Result<int> open_file(const std::wstring& path, bool writable = false);
+    // Opens a file with FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, or (buffered = true) FILE_FLAG_OVERLAPPED |
+    // FILE_FLAG_RANDOM_ACCESS through the OS file cache. Requests stay 4 KiB-aligned either way.
+    Result<int> open_file(const std::wstring& path, bool writable = false, bool buffered = false);
     void close_file(int fd);
     Result<uint64_t> file_size(int fd) const;
 

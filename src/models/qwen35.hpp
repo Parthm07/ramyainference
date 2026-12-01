@@ -84,6 +84,7 @@ struct Qwen35RunConfig {
     uint32_t      moe_cache_mb = 0;    // 0 = Auto (MemoryGovernor); >0 overrides MoE expert cache budget in MiB
     uint32_t      moe_cache_slots = 0; // 0 = Auto from moe_cache_mb; >0 forces exact slot count (testing)
     bool          moe_spec_prefetch = false; // P2 look-ahead expert prefetch; opt-in (--moe-spec), measured net loss by default
+    bool          moe_buffered_io = true;    // expert misses through the OS file cache (--moe-unbuffered to disable)
     bool          profile = false;
     vk::GpuMode   gpu_mode = vk::GpuMode::Auto;
 };
@@ -287,6 +288,7 @@ private:
     MemoryGovernor gov_;
     IoEngine io_;
     int io_fd_ = -1;
+    int moe_fd_ = -1; // expert-miss reads (buffered by default, see moe_buffered_io)
     JitCodeArena jit_arena_;
     JitKernels jit_;
     ComputePool pool_;

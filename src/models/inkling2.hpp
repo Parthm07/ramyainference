@@ -70,6 +70,7 @@ struct Inkling2RunConfig {
     uint32_t     moe_cache_mb = 0;
     uint32_t     moe_cache_slots = 0;
     bool         moe_spec_prefetch = false; // opt-in (--moe-spec): mispredicted reads cost more than hits save
+    bool         moe_buffered_io = true;    // expert misses through the OS file cache (--moe-unbuffered to disable)
     std::wstring packed_override;
     vk::GpuMode  gpu_mode = vk::GpuMode::Auto;
 };
@@ -206,6 +207,7 @@ private:
     void* map_h_ = nullptr;
     const uint8_t* map_base_ = nullptr;
     int   io_fd_ = -1;
+    int   moe_fd_ = -1; // expert-miss reads (buffered by default, see moe_buffered_io)
 
     Arena dense_arena_;
     Arena kv_arena_;

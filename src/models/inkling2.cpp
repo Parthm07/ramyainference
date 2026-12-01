@@ -151,6 +151,8 @@ void Inkling2Model::shutdown() {
     gpu_.reset();
     gpu_init_attempted_ = false;
     moe_cache_.shutdown(gov_, io_, moe_cache_arena_);
+    if (moe_fd_ >= 0 && moe_fd_ != io_fd_) io_.close_file(moe_fd_);
+    moe_fd_ = -1;
     if (io_fd_ >= 0) { io_.close_file(io_fd_); io_fd_ = -1; }
     if (map_base_) { UnmapViewOfFile(map_base_); map_base_ = nullptr; }
     if (map_h_) { CloseHandle(static_cast<HANDLE>(map_h_)); map_h_ = nullptr; }
@@ -563,6 +565,13 @@ Result<void> Inkling2Model::load(const std::wstring& model_path, const Inkling2R
         L.u_q_clip = unpack_to_f32_rowmajor(L.attn_q_clip);
         L.u_rel_clip = unpack_to_f32_rowmajor(L.attn_rel_clip);
         L.u_rel_bias = unpack_to_f32_rowmajor(L.attn_rel_bias);
+    }
+
+    // Expert-cache misses read through the OS file cache (llama.cpp-style mmap benefit): experts evicted from our
+    // pinned cache often still sit in Windows standby memory, which uses all free RAM and survives restarts.
+    moe_fd_ = io_fd_;
+    if (io_fd_ >= 0 && cfg.moe_buffered_io) {
+        if (auto bf = io_.open_file(open_path, false, true); bf) moe_fd_ = *bf;
     }
 
     // Setup MoEExpertCache across physical layers 0..n_phys-1 (weight looped passes 3x so they stay pinned in fast class 0!)
@@ -1213,7 +1222,7 @@ Result<void> Inkling2Model::run_moe_ffn(uint32_t phys_il, size_t M, const float*
         };
         std::vector<uint32_t> grp_experts(n_grps);
         for (size_t gi = 0; gi < n_grps; ++gi) grp_experts[gi] = static_cast<uint32_t>(grps[gi].e);
-        if (auto r = moe_cache_.dispatch_layer(io_, io_fd_, phys_il, M, grp_experts.data(), n_grps, cb,
+        if (auto r = moe_cache_.dispatch_layer(io_, moe_fd_, phys_il, M, grp_experts.data(), n_grps, cb,
                                                prof, qpf_, timing_.moe_hits, timing_.moe_misses, timing_.moe_io_ms); !r) {
             return r.error();
         }
@@ -1255,7 +1264,7 @@ void Inkling2Model::moe_spec_prefetch_next(uint32_t next_phys_il) {
                       [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
     std::vector<uint32_t> top_e(topk);
     for (size_t k = 0; k < topk; ++k) top_e[k] = static_cast<uint32_t>(pr[k].second);
-    moe_cache_.issue_spec(io_, io_fd_, next_phys_il, top_e.data(), topk, timing_.moe_spec_issued);
+    moe_cache_.issue_spec(io_, moe_fd_, next_phys_il, top_e.data(), topk, timing_.moe_spec_issued);
 }
 
 Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t phys_il, size_t M, uint32_t pos0,

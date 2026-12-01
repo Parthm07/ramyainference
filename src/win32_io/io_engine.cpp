@@ -128,10 +128,10 @@ void IoEngine::shutdown() {
     }
 }
 
-Result<int> IoEngine::open_file(const std::wstring& path, bool writable) {
+Result<int> IoEngine::open_file(const std::wstring& path, bool writable, bool buffered) {
     DWORD access = writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
     DWORD share = writable ? FILE_SHARE_READ : (FILE_SHARE_READ | FILE_SHARE_WRITE);
-    DWORD flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED;
+    DWORD flags = buffered ? (FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS) : (FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
     HANDLE h = CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING, flags, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         return fail("CreateFileW(NO_BUFFERING|OVERLAPPED) failed with error " + std::to_string(GetLastError()));

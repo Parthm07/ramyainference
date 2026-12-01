@@ -484,6 +484,8 @@ void Qwen35Model::shutdown() {
     gpu_.reset();
     gpu_init_attempted_ = false;
     moe_cache_.shutdown(gov_, io_, moe_cache_arena_);
+    if (moe_fd_ >= 0 && moe_fd_ != io_fd_) io_.close_file(moe_fd_);
+    moe_fd_ = -1;
     if (io_fd_ >= 0) {
         io_.close_file(io_fd_);
         io_fd_ = -1;
@@ -1557,6 +1559,12 @@ Result<void> Qwen35Model::init_moe_runtime(const Qwen35RunConfig& cfg, uint64_t 
         if (!fd_r) return fd_r.error();
         io_fd_ = *fd_r;
     }
+    // Expert-cache misses read through the OS file cache (llama.cpp-style mmap benefit): experts evicted from our
+    // pinned cache often still sit in Windows standby memory, which uses all free RAM and survives restarts.
+    moe_fd_ = io_fd_;
+    if (cfg.moe_buffered_io) {
+        if (auto bf = io_.open_file(packed_path_, false, true); bf) moe_fd_ = *bf;
+    }
 
     // 1. Pin all dense non-expert trunk (+ optional MoE MTP) weights (attention, norms, router, shared expert)
     //    into moe_dense_arena_ via unbuffered aligned reads so cold expert streaming never evicts dense weights.
@@ -1704,7 +1712,7 @@ void Qwen35Model::moe_spec_prefetch_next(uint32_t next_il) {
                       [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
     std::vector<uint32_t> top_e(topk);
     for (size_t k = 0; k < topk; ++k) top_e[k] = static_cast<uint32_t>(pr[k].second);
-    moe_cache_.issue_spec(io_, io_fd_, next_il, top_e.data(), topk, timing_.moe_spec_issued);
+    moe_cache_.issue_spec(io_, moe_fd_, next_il, top_e.data(), topk, timing_.moe_spec_issued);
 }
 
 Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
@@ -1965,7 +1973,7 @@ Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
         };
         std::vector<uint32_t> grp_experts(n_grps);
         for (size_t gi = 0; gi < n_grps; ++gi) grp_experts[gi] = static_cast<uint32_t>(grps[gi].e);
-        if (auto r = moe_cache_.dispatch_layer(io_, io_fd_, il, M, grp_experts.data(), n_grps, cb,
+        if (auto r = moe_cache_.dispatch_layer(io_, moe_fd_, il, M, grp_experts.data(), n_grps, cb,
                                                prof, qpf, timing_.moe_hits, timing_.moe_misses, timing_.moe_io_ms); !r) {
             return r.error();
         }

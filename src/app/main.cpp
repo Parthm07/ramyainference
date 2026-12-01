@@ -287,6 +287,7 @@ int cmd_run(int argc, char** argv) {
     uint32_t moe_cache_mb = 0;
     uint32_t moe_cache_slots = 0;
     bool moe_spec = false; // look-ahead expert prefetch is opt-in: measured net loss (see progress.md)
+    bool moe_buffered = true; // expert misses through the OS file cache
     vk::GpuMode gpu_mode = vk::GpuMode::Auto;
 
     for (int i = 2; i < argc; ++i) {
@@ -309,6 +310,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--moe-cache-slots" && i + 1 < argc) moe_cache_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-moe-spec") moe_spec = false;
         else if (a == "--moe-spec") moe_spec = true;
+        else if (a == "--moe-unbuffered") moe_buffered = false;
         else if (a == "--mtp-steps" && i + 1 < argc) mtp_steps = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-mtp") use_mtp = false;
         else if (a == "--profile") profile = true;
@@ -329,6 +331,7 @@ int cmd_run(int argc, char** argv) {
         rcfg.moe_cache_mb = moe_cache_mb;
         rcfg.moe_cache_slots = moe_cache_slots;
         rcfg.moe_spec_prefetch = moe_spec;
+    rcfg.moe_buffered_io = moe_buffered;
         rcfg.enable_timing = profile;
         rcfg.gpu_mode = gpu_mode;
 
@@ -378,6 +381,7 @@ int cmd_run(int argc, char** argv) {
         rcfg.moe_cache_mb = moe_cache_mb;
         rcfg.moe_cache_slots = moe_cache_slots;
         rcfg.moe_spec_prefetch = moe_spec;
+    rcfg.moe_buffered_io = moe_buffered;
         rcfg.profile = profile;
         rcfg.gpu_mode = gpu_mode;
 
@@ -478,7 +482,7 @@ template <typename MeanFn>
 int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int reps,
                      uint32_t threads, uint32_t max_ctx, IsaTier max_isa,
                      Qwen35MemMode mem_mode, vk::GpuMode gpu_mode, bool use_mtp, bool profile,
-                     uint32_t moe_cache_mb, uint32_t moe_cache_slots, bool moe_spec,
+                     uint32_t moe_cache_mb, uint32_t moe_cache_slots, bool moe_spec, bool moe_buffered,
                      MeanFn&& mean_std) {
     Qwen35RunConfig rcfg;
     rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_prompt + n_gen + 64));
@@ -489,6 +493,7 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
     rcfg.moe_cache_mb = moe_cache_mb;
     rcfg.moe_cache_slots = moe_cache_slots;
     rcfg.moe_spec_prefetch = moe_spec;
+    rcfg.moe_buffered_io = moe_buffered;
     rcfg.profile = profile;
     rcfg.gpu_mode = gpu_mode;
 
@@ -598,6 +603,7 @@ int cmd_bench(int argc, char** argv) {
     uint32_t moe_cache_mb = 0;
     uint32_t moe_cache_slots = 0;
     bool moe_spec = false; // look-ahead expert prefetch is opt-in: measured net loss (see progress.md)
+    bool moe_buffered = true; // expert misses through the OS file cache
     vk::GpuMode gpu_mode = vk::GpuMode::Auto;
 
     for (int i = 2; i < argc; ++i) {
@@ -615,6 +621,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--moe-cache-slots" && i + 1 < argc) moe_cache_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-moe-spec") moe_spec = false;
         else if (a == "--moe-spec") moe_spec = true;
+        else if (a == "--moe-unbuffered") moe_buffered = false;
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--generic") force_generic = true;
         else if (a == "--profile") profile = true;
@@ -644,6 +651,7 @@ int cmd_bench(int argc, char** argv) {
         rcfg.moe_cache_mb = moe_cache_mb;
         rcfg.moe_cache_slots = moe_cache_slots;
         rcfg.moe_spec_prefetch = moe_spec;
+    rcfg.moe_buffered_io = moe_buffered;
         rcfg.enable_timing = profile;
         rcfg.gpu_mode = gpu_mode;
 
@@ -728,7 +736,7 @@ int cmd_bench(int argc, char** argv) {
     }
     if (use_generic_engine(wpath, arch, force_generic)) {
         return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, gpu_mode, use_mtp, profile,
-                                moe_cache_mb, moe_cache_slots, moe_spec, mean_std);
+                                moe_cache_mb, moe_cache_slots, moe_spec, moe_buffered, mean_std);
     }
 
     Qwen3RunConfig rcfg;
