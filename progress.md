@@ -263,3 +263,16 @@
 - **Bug:** cache sizing sampled available RAM once. Starting a run right after the previous process exited (Windows still reclaiming its ~6 GB) could size the cache tiny or disable it entirely, silently: Inkling decode fell to 1.7 t/s with `moe hit=0/0` (normal ~6.5 t/s in the same session).
 - **Fix:** sizing re-samples every 200 ms while the RAM budget is still rising (one extra check when settled, at most ~3 s), and a disabled cache is now reported on stderr. Verified with three back-to-back Inkling loads: 1315 / 1333 / 1359 slots (~5.9 GB), load ~2.7 s each, none disabled. All 7 suites pass; Inkling output still byte-identical to llama.cpp.
 - Note: the laptop switched to battery power during this session (BatteryStatus 1, ~90%); performance numbers taken after ~16:50 are invalid and benchmarking is paused until AC power returns.
+
+### 2026-12-01 ~17:45 — MoE-beyond-RAM decode now ahead of llama.cpp (on AC power again)
+
+All of today's MoE changes together (opt-in look-ahead prefetch, buffered expert misses, settled cache sizing, shrink under pressure), `llama-bench b12669 -t 4 -dev none`, `tg64 -r 2`:
+
+| Model | Ours | llama.cpp | Conditions |
+|---|---|---|---|
+| Inkling-2-Mini UD-Q4_K_M | `6.88 ± 0.80`, `6.19 ± 0.64` | `2.91 ± 1.84`, `3.14 ± 1.87` | alternating ours/llama ×2 |
+| Inkling-2-Mini UD-Q4_K_M | `7.13 ± 1.65`, `7.18 ± 2.88` (runs up to 9.2) | `2.84 ± 2.18`, `2.85 ± 2.21` | each engine twice in a row (warm page cache for llama.cpp) |
+| Qwen3-30B-A3B Q4_K_M | `9.46 ± 4.69`, `8.04 ± 5.49` (runs up to 12.8) | `2.92 ± 1.32`, `3.18 ± 2.27` | alternating ours/llama ×2 |
+
+Earlier today llama.cpp reached 4.3–4.9 t/s on Inkling; the NVMe drive has since throttled (~0.8 GB/s at 1 MiB), which hurts llama.cpp's page-fault-driven reads far more than our cached/batched path. Variance is large for both engines; the ranking held in every pair.
+
