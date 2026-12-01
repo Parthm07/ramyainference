@@ -87,6 +87,11 @@ const DriverApi* load_driver(std::string* why_not) {
             all &= bind(api.lib, api.cuModuleGetFunction, "cuModuleGetFunction");
             all &= bind(api.lib, api.cuLaunchKernel, "cuLaunchKernel");
             bind(api.lib, api.cuGetErrorString, "cuGetErrorString");
+            all &= bind(api.lib, api.cuEventCreate, "cuEventCreate");
+            all &= bind(api.lib, api.cuEventRecord, "cuEventRecord");
+            all &= bind(api.lib, api.cuEventSynchronize, "cuEventSynchronize");
+            all &= bind(api.lib, api.cuEventElapsedTime, "cuEventElapsedTime");
+            all &= bind(api.lib, api.cuEventDestroy, "cuEventDestroy", "cuEventDestroy_v2");
             if (!all) {
                 reason = "NVIDIA driver too old (missing driver API entry points)";
             } else if (api.cuInit(0) != CUDA_SUCCESS) {

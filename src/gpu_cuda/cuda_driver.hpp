@@ -17,10 +17,12 @@ struct CUctx_st;
 struct CUmod_st;
 struct CUfunc_st;
 struct CUstream_st;
+struct CUevent_st;
 using CUcontext = CUctx_st*;
 using CUmodule = CUmod_st*;
 using CUfunction = CUfunc_st*;
 using CUstream = CUstream_st*;
+using CUevent = CUevent_st*;
 
 constexpr CUresult CUDA_SUCCESS = 0;
 
@@ -71,6 +73,11 @@ struct DriverApi {
     CUresult (*cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
                                unsigned int, unsigned int, CUstream, void**, void**) = nullptr;
     CUresult (*cuGetErrorString)(CUresult, const char**) = nullptr;
+    CUresult (*cuEventCreate)(CUevent*, unsigned int) = nullptr;
+    CUresult (*cuEventRecord)(CUevent, CUstream) = nullptr;
+    CUresult (*cuEventSynchronize)(CUevent) = nullptr;
+    CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent) = nullptr;
+    CUresult (*cuEventDestroy)(CUevent) = nullptr;
     void* lib = nullptr;
 };
 

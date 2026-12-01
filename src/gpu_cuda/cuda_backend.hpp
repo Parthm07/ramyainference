@@ -44,6 +44,8 @@ public:
                                     uint32_t K, bool static_weight);
     void clear_weight_cache();
     uint64_t dispatch_count() const { return dispatches_; }
+    // GPU time of the kernels in the most recent matmul call (CUDA events; excludes PCIe copies).
+    double last_kernel_ms() const { return last_kernel_ms_; }
     uint64_t cached_weight_bytes() const { return cache_bytes_; }
 
 private:
@@ -71,6 +73,8 @@ private:
     CUmodule mod_ = nullptr;
     CUstream stream_ = nullptr;
     CUfunction fn_q8p8_gemm_ = nullptr, fn_q8p8_gemv_ = nullptr, fn_f32_gemm_ = nullptr;
+    CUevent ev0_ = nullptr, ev1_ = nullptr;
+    double last_kernel_ms_ = 0.0;
     CudaDeviceInfo info_;
 
     DevBuf x_buf_, y_buf_, w_scratch_;

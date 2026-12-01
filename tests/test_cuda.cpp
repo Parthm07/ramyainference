@@ -129,18 +129,31 @@ int main() {
         std::vector<float> X(size_t(64) * K), Y(size_t(64) * N);
         for (auto& v : X) v = xd(rng);
         (void)cb.matmul_q8_0_panel8(X.data(), w.packed.data(), Y.data(), 1, N, K, true); // upload + warm
-        const int reps = 50;
-        double t0 = now_s();
-        for (int i = 0; i < reps; ++i) (void)cb.matmul_q8_0_panel8(X.data(), w.packed.data(), Y.data(), 1, N, K, true);
-        const double gemv_s = (now_s() - t0) / reps;
+        const double peak = cb.info().peak_dram_gbps > 0 ? cb.info().peak_dram_gbps : 1.0;
         const double bytes = double(w.packed.size());
-        std::printf("[3] GEMV M=1 %ux%u Q8_0: %.3f ms -> %.0f GB/s of ~%.0f GB/s peak (%.0f%%, includes launch + PCIe for X/Y)\n",
-                    N, K, gemv_s * 1e3, bytes / gemv_s / 1e9, cb.info().peak_dram_gbps,
-                    100.0 * bytes / gemv_s / 1e9 / (cb.info().peak_dram_gbps > 0 ? cb.info().peak_dram_gbps : 1));
-        t0 = now_s();
-        for (int i = 0; i < 10; ++i) (void)cb.matmul_q8_0_panel8(X.data(), w.packed.data(), Y.data(), 64, N, K, true);
+        for (uint32_t M : {1u, 4u}) {
+            const int reps = 50;
+            double kms = 0.0;
+            double t0 = now_s();
+            for (int i = 0; i < reps; ++i) {
+                (void)cb.matmul_q8_0_panel8(X.data(), w.packed.data(), Y.data(), M, N, K, true);
+                kms += cb.last_kernel_ms();
+            }
+            const double wall_s = (now_s() - t0) / reps;
+            kms /= reps;
+            std::printf("[3] GEMV M=%u %ux%u Q8_0 (%.0f MiB): kernel %.3f ms -> %.0f GB/s = %.0f%% of ~%.0f GB/s peak | end-to-end %.3f ms (with PCIe X/Y + launch)\n",
+                        M, N, K, bytes / 1048576.0, kms, bytes / (kms * 1e-3) / 1e9, 100.0 * bytes / (kms * 1e-3) / 1e9 / peak, peak, wall_s * 1e3);
+        }
+        double gk = 0.0;
+        double t0 = now_s();
+        for (int i = 0; i < 10; ++i) {
+            (void)cb.matmul_q8_0_panel8(X.data(), w.packed.data(), Y.data(), 64, N, K, true);
+            gk += cb.last_kernel_ms();
+        }
         const double gemm_s = (now_s() - t0) / 10;
-        std::printf("    GEMM M=64: %.3f ms -> %.2f TFLOP/s (fp32 FMA)\n", gemm_s * 1e3, 2.0 * 64 * N * double(K) / gemm_s / 1e12);
+        gk /= 10;
+        std::printf("    GEMM M=64: kernel %.3f ms -> %.2f TFLOP/s (fp32 FMA) | end-to-end %.3f ms\n", gk,
+                    2.0 * 64 * N * double(K) / (gk * 1e-3) / 1e12, gemm_s * 1e3);
     }
 
     std::printf(g_fail ? "CUDA TESTS FAILED (%d)\n" : "ALL CUDA TESTS PASSED.\n", g_fail);

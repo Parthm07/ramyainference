@@ -84,6 +84,8 @@ Result<void> CudaBackend::init() {
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemv_, mod_, "q8p8_gemv"), "get q8p8_gemv"); !r) return r;
     if (auto r = check(api_->cuModuleGetFunction(&fn_f32_gemm_, mod_, "f32_gemm"), "get f32_gemm"); !r) return r;
     if (auto r = check(api_->cuStreamCreate(&stream_, 1 /*non-blocking*/), "cuStreamCreate"); !r) return r;
+    if (auto r = check(api_->cuEventCreate(&ev0_, 0), "cuEventCreate"); !r) return r;
+    if (auto r = check(api_->cuEventCreate(&ev1_, 0), "cuEventCreate"); !r) return r;
 
     size_t free_b = 0, total_b = 0;
     api_->cuMemGetInfo(&free_b, &total_b);
@@ -105,6 +107,9 @@ void CudaBackend::shutdown() {
     if (host_stage_) api_->cuMemFreeHost(host_stage_);
     host_stage_ = nullptr;
     host_stage_bytes_ = 0;
+    if (ev0_) api_->cuEventDestroy(ev0_);
+    if (ev1_) api_->cuEventDestroy(ev1_);
+    ev0_ = ev1_ = nullptr;
     if (stream_) api_->cuStreamDestroy(stream_);
     stream_ = nullptr;
     if (mod_) api_->cuModuleUnload(mod_);
@@ -198,6 +203,7 @@ Result<void> CudaBackend::run_matmul(CUfunction gemm, CUfunction gemv, const flo
     std::memcpy(host_stage_, X, x_bytes);
     if (auto r = check(api_->cuMemcpyHtoDAsync(x_buf_.ptr, host_stage_, x_bytes, stream_), "upload X"); !r) return r;
 
+    api_->cuEventRecord(ev0_, stream_);
     if (M >= 4 || !gemv) {
         CUdeviceptr xp = x_buf_.ptr, yp = y_buf_.ptr;
         void* args[] = {&xp, &w, &yp, &M, &N, &K};
@@ -206,20 +212,24 @@ Result<void> CudaBackend::run_matmul(CUfunction gemm, CUfunction gemv, const flo
             return r;
         }
     } else {
-        // One warp per output row, up to 8 activation rows per launch.
-        for (uint32_t m0 = 0; m0 < M; m0 += 8) {
-            uint32_t mc = std::min<uint32_t>(8, M - m0);
+        // One warp per 8-row panel (4 warps per 128-thread block), up to 4 activation rows per launch.
+        for (uint32_t m0 = 0; m0 < M; m0 += 4) {
+            uint32_t mc = std::min<uint32_t>(4, M - m0);
             CUdeviceptr xp = x_buf_.ptr + size_t(m0) * K * sizeof(float);
             CUdeviceptr yp = y_buf_.ptr + size_t(m0) * N * sizeof(float);
             void* args[] = {&xp, &w, &yp, &mc, &N, &K};
-            const unsigned blocks = (N + 7) / 8; // 8 warps per 256-thread block
-            if (auto r = check(api_->cuLaunchKernel(gemv, blocks, 1, 1, 256, 1, 1, 0, stream_, args, nullptr), "launch gemv"); !r) {
+            const unsigned panels = (N + 7) / 8;
+            const unsigned blocks = (panels + 3) / 4;
+            if (auto r = check(api_->cuLaunchKernel(gemv, blocks, 1, 1, 128, 1, 1, 0, stream_, args, nullptr), "launch gemv"); !r) {
                 return r;
             }
         }
     }
+    api_->cuEventRecord(ev1_, stream_);
     if (auto r = check(api_->cuMemcpyDtoHAsync(host_stage_, y_buf_.ptr, y_bytes, stream_), "download Y"); !r) return r;
     if (auto r = check(api_->cuStreamSynchronize(stream_), "cuStreamSynchronize"); !r) return r;
+    float kms = 0.0f;
+    if (api_->cuEventElapsedTime(&kms, ev0_, ev1_) == CUDA_SUCCESS) last_kernel_ms_ = kms;
     std::memcpy(Y, host_stage_, y_bytes);
     ++dispatches_;
     return {};
