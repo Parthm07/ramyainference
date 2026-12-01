@@ -257,3 +257,9 @@
 - New `test_slice3` check (Q8_0 and Q4_K experts): shrinking the cache to its minimum mid-decode leaves tokens unchanged (3.38 → 1.69 MiB, 2.06 → 1.03 MiB).
 - Tried and rejected: sizing the cache with a ~0.8 GB reserve instead of the 1.6 GB desktop headroom (6.0–6.2 GB cache). Alternating A/B vs the old 5.4 GB size was mixed (4.85 vs 4.42, then 3.46 vs 4.51 t/s): near-zero available memory slowed even attention (40 → 70 ms/token) and squeezed out the OS standby cache that buffered misses use. Auto sizing keeps the headroom; the shrink hook remains as a safety net (it fired once in testing, releasing 283 MiB).
 - All 7 suites pass; Inkling greedy output still byte-identical to llama.cpp.
+
+### 2026-12-01 ~17:15 — Fix: expert cache silently disabled when a model is reloaded right after a previous run
+
+- **Bug:** cache sizing sampled available RAM once. Starting a run right after the previous process exited (Windows still reclaiming its ~6 GB) could size the cache tiny or disable it entirely, silently: Inkling decode fell to 1.7 t/s with `moe hit=0/0` (normal ~6.5 t/s in the same session).
+- **Fix:** sizing re-samples every 200 ms while the RAM budget is still rising (one extra check when settled, at most ~3 s), and a disabled cache is now reported on stderr. Verified with three back-to-back Inkling loads: 1315 / 1333 / 1359 slots (~5.9 GB), load ~2.7 s each, none disabled. All 7 suites pass; Inkling output still byte-identical to llama.cpp.
+- Note: the laptop switched to battery power during this session (BatteryStatus 1, ~90%); performance numbers taken after ~16:50 are invalid and benchmarking is paused until AC power returns.

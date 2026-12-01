@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <cstdio>
 
 namespace winfer {
 
@@ -112,17 +113,33 @@ Result<void> MoEExpertCache::init(MemoryGovernor& gov, const MoECacheConfig& cfg
             plan_counts(target_b, cnt);
         }
     } else {
-        auto s3 = gov.sample();
         // Keep the full desktop headroom: a smaller reserve was measured to push Windows into memory pressure
         // (slower attention, less standby cache for buffered misses). Under real pressure shrink() gives memory back.
-        const uint64_t reserve = s3.headroom_ram;
-        const uint64_t avail_room = (s3.avail_phys > reserve + (256ull << 20))
-            ? (s3.avail_phys - reserve - (256ull << 20)) : 0;
-        const uint64_t commit_room = (s3.commit_limit > s3.commit_total + (256ull << 20))
-            ? (s3.commit_limit - s3.commit_total - (256ull << 20)) : 0;
-        const uint64_t budget = (std::min)(avail_room, commit_room);
+        auto budget_of = [](const MemorySnapshot& s3) -> uint64_t {
+            const uint64_t reserve = s3.headroom_ram;
+            const uint64_t avail_room = (s3.avail_phys > reserve + (256ull << 20))
+                ? (s3.avail_phys - reserve - (256ull << 20)) : 0;
+            const uint64_t commit_room = (s3.commit_limit > s3.commit_total + (256ull << 20))
+                ? (s3.commit_limit - s3.commit_total - (256ull << 20)) : 0;
+            return (std::min)(avail_room, commit_room);
+        };
+        uint64_t budget = budget_of(gov.sample());
+        // Memory of a process that just exited (e.g. the previous run of this model) returns to Windows over a
+        // second or two; sizing inside that window silently shrank or even disabled the cache (decode ~4x slower).
+        // Re-sample while availability is still rising (one 200 ms check when settled, at most ~3 s).
+        for (int i = 0; i < 15; ++i) {
+            Sleep(200);
+            const uint64_t b2 = budget_of(gov.sample());
+            if (b2 <= budget + (64ull << 20)) break;
+            budget = b2;
+        }
         const uint64_t min_need = staging_b + static_cast<uint64_t>(min_slots) * staging_slot_bytes_;
-        if (budget <= min_need) return {};
+        if (budget <= min_need) {
+            std::fprintf(stderr, "[moe cache] DISABLED: only %.0f MiB of RAM budget available (need > %.0f MiB); "
+                                 "experts will be read through the file mapping (much slower)\n",
+                         budget / 1048576.0, min_need / 1048576.0);
+            return {};
+        }
         plan_counts(budget - staging_b, cnt);
     }
 
@@ -143,7 +160,11 @@ Result<void> MoEExpertCache::init(MemoryGovernor& gov, const MoECacheConfig& cfg
             ca_r = gov.alloc_cache_arena(static_cast<size_t>(arena_bytes_for(cnt)));
         }
     }
-    if (!ca_r) return {};
+    if (!ca_r) {
+        std::fprintf(stderr, "[moe cache] DISABLED: cache arena allocation failed (%s); experts will be read through "
+                             "the file mapping (much slower)\n", ca_r.error().message.c_str());
+        return {};
+    }
 
     out_arena = *ca_r;
     uint8_t* ptr = static_cast<uint8_t*>(out_arena.base);
