@@ -8,14 +8,14 @@ A Windows-first, C++20 LLM inference engine designed from bare-metal physics to 
 
 ## Slices 3–5 Status: MoE (>RAM), Hybrid Qwen3.5, Ternary Bonsai 27B, Inkling-2-Mini & Vulkan GPU
 
-All numbers are measured back-to-back on Windows 11 x64 (`i5-13420H` 4P+4E, 16 GiB DDR5-4800, Intel UHD Graphics, NVMe SSD; CPU `-t 4` for reference engines); details and full verification logs in [progress.md](progress.md).
+Decode on MoE models larger than RAM is bound by expert reads from the SSD and varies strongly with page-cache state; it is the main open performance item. All numbers are measured back-to-back on Windows 11 x64 (`i5-13420H` 4P+4E, 16 GiB DDR5-4800, Intel UHD Graphics, NVMe SSD; CPU `-t 4` for reference engines); details and full verification logs in [progress.md](progress.md).
 
 | Model | Arch / Format | Test | ramyainfer | Reference engine (`llama.cpp`) | Delta |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `pp64` | **70.95 t/s** (`46.18` cold `-r 1`) | 1.94 t/s (`9.62` `-r 1`) | **36.6×** (`4.8×`) |
-| **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `tg32` / `tg128` | **6.52** / **7.60 t/s** | 4.28 / 3.70 t/s | **1.52× / 2.05×** |
-| **Inkling-2-Mini** (Looped MoE > RAM) | `inkling2_loop` / NVFP4+Q5_K | `pp64` / `tg32` | **16.94** / **6.01 t/s** | 10.84 / 6.29 t/s | **+56%–75%** / parity |
-| **Qwen3-30B-A3B** (MoE > RAM) | `qwen3moe` / Q4_K_M | `pp64` | **64.56 t/s** | 9.77 t/s | **6.6×** |
+| **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `pp64` (cold, `-r 1`) | **46.18 t/s** | 9.62 t/s | **4.8×** |
+| **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `tg32` / `tg128` | **6.52 ± 1.62** / **7.60 t/s** | 4.28 ± 3.38 / 3.70 t/s | **~1.5× / 2.05×** (high variance, I/O bound) |
+| **Inkling-2-Mini** (Looped MoE > RAM) | `inkling2_loop` / NVFP4+Q5_K | `pp64` / `tg32` | **35.39** / 3.17 t/s | 7.10 / **4.27 ± 0.75** t/s | **5.0×** / **behind (−26%)**, decode is expert-I/O bound |
+| **Qwen3-30B-A3B** (MoE > RAM) | `qwen3moe` / Q4_K_M | `pp64` / `tg128` | **64.56** / 4.99 t/s | 9.77 / **6.52 ± 3.93** t/s | **6.6×** / **behind**, decode SSD-bound |
 | **Ternary-Bonsai-2.5-27B** | `qwen35` / `PQ2_0` | `pp64` / gen (MTP) | **23.44** / **8.45 t/s** | 10.45 / 3.82 `tg32` (PrismML) | **2.2× / 2.2×** |
 | **Ternary-Bonsai-2.5-27B** | `qwen35` / `PTQ1_0` | `pp64` / `tg32` | **17.54** / **5.09 t/s** | 2.32 / 1.68 (PrismML) | **7.6× / 3.0×** |
 | **Qwen3-8B** | `qwen3` / Q4_K_M | `pp512` / `tg128` | **37.10** (`42.68`) / **8.27 t/s** | 27.53 / 7.54 t/s | **+35% / +10%** |
