@@ -287,3 +287,9 @@ The previous entry's margins were inflated by the throttled SSD (it hurt llama.c
 
 README updated to these numbers.
 
+### 2026-12-01 (evening) — Qwen3.6-35B-A3B decode re-measured; attention-projection investigation
+
+Qwen3.6-35B-A3B UD-Q4_K_M, healthy SSD (3.4 GB/s at 1 MiB), on AC, `tg64 -r 2`, alternating with `llama-bench b12669 -t 4 -dev none`: ours `6.24 ± 0.74`, `6.63 ± 1.60`, `7.66 ± 3.05`, `6.58 ± 4.25` t/s vs llama.cpp `4.48 ± 1.44`, `1.93 ± 0.97` t/s (**~1.5–3.4×**). The README row (older tg32/tg128 numbers from a throttled-SSD session) now shows these.
+
+Inkling decode attention profile (per virtual layer, 48 per token): projections 0.70 ms, O-proj 0.30 ms, input mixing/control/norm 0.12 ms, conv/clip/KV 0.01 ms, attention core 0.03 ms. The projections and O-proj stream Q8_0 weights at ~30 and ~25 GB/s in the model; a standalone micro-benchmark (12 distinct layers, M=1) reproduces 31–47 GB/s, while one large 60 MB Q8_0 GEMV streams at 50–54 GB/s. Tried and rejected (no consistent gain, within run-to-run noise of ±20%): other P/E chunk sizes and E-core cutoffs, and guided (shrinking) chunk scheduling.
+

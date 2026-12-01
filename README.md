@@ -13,7 +13,7 @@ Decode on MoE models larger than RAM depends on expert reads from the SSD and va
 | Model | Arch / Format | Test | ramyainfer | Reference engine (`llama.cpp`) | Delta |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `pp64` (cold, `-r 1`) | **46.18 t/s** | 9.62 t/s | **4.8×** |
-| **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `tg32` / `tg128` | **6.52 ± 1.62** / **7.60 t/s** | 4.28 ± 3.38 / 3.70 t/s | **~1.5× / 2.05×** (high variance, I/O bound) |
+| **Qwen3.6-35B-A3B** (MoE > RAM) | `qwen35moe` / UD-Q4_K_M | `tg64` | **6.24–7.66 t/s** | 1.93–4.48 t/s | **~1.5–3.4×** (healthy SSD, alternating runs; high variance, I/O bound) |
 | **Inkling-2-Mini** (Looped MoE > RAM) | `inkling2_loop` / NVFP4+Q5_K | `pp64` / `tg64` | **35.39** / **5.30–6.36 t/s** | 7.10 / 4.80–5.01 t/s | **5.0×** / **+10–27%** (healthy SSD, alternating runs) |
 | **Qwen3-30B-A3B** (MoE > RAM) | `qwen3moe` / Q4_K_M | `pp64` / `tg64` | **64.56** / **7.44–11.38 t/s** | 9.77 / 2.65–3.18 t/s | **6.6×** / **~2.8–3.5×** (healthy SSD, alternating runs) |
 | **Ternary-Bonsai-2.5-27B** | `qwen35` / `PQ2_0` | `pp64` / gen (MTP) | **23.44** / **8.45 t/s** | 10.45 / 3.82 `tg32` (PrismML) | **2.2× / 2.2×** |
