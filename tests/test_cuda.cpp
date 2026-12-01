@@ -76,6 +76,8 @@ double now_s() {
 } // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0); // live progress in notebooks / pipes
+    std::printf("CUDA test: initializing driver + JIT-compiling kernels...\n");
     cuda::CudaBackend cb;
     if (auto r = cb.init(); !r) {
         std::printf("[SKIP] %s\n", r.error().message.c_str());
@@ -103,6 +105,7 @@ int main() {
             if (!(e < 2e-5f)) std::fprintf(stderr, "  q8 M=%u N=%u K=%u cached=%d rel_err=%.3g\n", s.M, s.N, s.K, cached, e);
             CHECK(e < 2e-5f, "q8p8 matmul mismatch vs CPU reference");
         }
+        std::printf("  q8 M=%u N=%u K=%u checked\n", s.M, s.N, s.K);
     }
     std::printf("[1] q8_0 panel8 GEMV/GEMM vs reference: %s\n", g_fail ? "FAIL" : "PASS");
 
