@@ -32,6 +32,7 @@ enum WpkPackType : uint16_t {
     P_BF16_EXP4     = 3,
     P_ROWPANEL8_PQ2PL = 4, // PQ2_0 RowPanel8 with bit-plane row-lane full panels (see packed_format.cpp)
     P_ROWPANEL8_KQ    = 5, // Q4_K/Q5_K/Q6_K row-lane panel superblocks (see kernels/kquant.hpp)
+    P_ROWPANEL8_NVRL  = 6, // NVFP4 RowPanel8 with direct row-lane panels ([32B d][4*(V0[32], V1[32])]; tail AoS)
 };
 
 enum WpkTensorFlags : uint32_t {

@@ -41,6 +41,12 @@ struct Q8ActBatch {
     mutable std::vector<int32_t> kn16_rl;
     mutable size_t kq_rl_nt = 0;
     mutable bool kq_rl_valid = false;
+    // Token-interleaved Q8_0 subblocks for row-lane NVFP4 tiles: [kb64][s=0..3][t][16] qs, [t] dx, [t] (-12*sum_s) xs.
+    mutable std::vector<int8_t>  nv_qs_rl;
+    mutable std::vector<float>   nv_dx_rl;
+    mutable std::vector<int32_t> nv_xs_rl;
+    mutable size_t nv_rl_nt = 0;
+    mutable bool nv_rl_valid = false;
 
     void resize(size_t tokens, size_t cols);
 };
@@ -127,6 +133,20 @@ struct Nvfp4TileArgs {
 };
 using Nvfp4GemmTile4x3Fn = void(*)(const Nvfp4TileArgs* args);
 
+// Direct row-lane NVFP4 tile over P_ROWPANEL8_NVRL (0-bounce register unpack) x NT interleaved tokens.
+struct Nvfp4RlArgs {
+    const uint8_t* w;          // +0  P_ROWPANEL8_NVRL panel ptr ([n_panels][n_kb][288])
+    size_t         n_kb;       // +8  cols / 64
+    const float*   lut;        // +16 nvfp4_ue4m3_half_lut() (256 floats)
+    const int8_t*  xq;         // +24 [n_kb][4][4][NT][4] interleaved Q8 activations
+    const float*   xd;         // +32 [n_kb][4][NT] activation scales
+    const int32_t* xs;         // +40 [n_kb][4][NT] -12 * sum(xq[s]) corrections
+    float*         out;        // +48 first panel row 0, token 0 output
+    size_t         out_stride; // +56 bytes between tokens' outputs
+    size_t         n_panels;   // +64 sequential 8-row panels (1 for NT>=2, panel range for NT==1)
+};
+using Nvfp4RlTileFn = void(*)(const Nvfp4RlArgs* args);
+
 // Row-lane PQ2_0 tile over one bit-plane panel (P_ROWPANEL8_PQ2PL) x NT interleaved tokens.
 struct Pq2RlArgs {
     const uint8_t* w;          // +0  panel base (K-block 0)
@@ -174,12 +194,16 @@ struct JitKernels {
     UnpackPq2KBlkFn   unpack_pq2_kblk = nullptr;
     GemmU8Tile4x3Fn   gemm_u8_tile4x3 = nullptr;
     GemvPairPanel8Fn      gemv_pq2_panel8_pair = nullptr;
-    Nvfp4GemvPanel8Fn     gemv_nvfp4_panel8 = nullptr;
+    Nvfp4GemvPanel8Fn      gemv_nvfp4_panel8 = nullptr;
     Nvfp4GemvPanel8MultiFn gemv_nvfp4_panel8_multi = nullptr;
-    Nvfp4GemmTile4x3Fn    gemm_nvfp4_tile4x3 = nullptr;
+    Nvfp4GemmTile4x3Fn     gemm_nvfp4_tile4x3 = nullptr;
+    Nvfp4RlTileFn          nvfp4_rl_tile[7] = {};
+    uint32_t               nvfp4_rl_nt_max = 0;
 
     Result<void> init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTier max_tier = IsaTier::AVX10_2);
 };
+
+void ensure_nvfp4_rl_layout(ComputePool& pool, const Q8ActBatch& act, size_t nt);
 
 // Quantizes [n_tokens, k] floats into Q8ActBatch (matching quantize_row_q8_0_ref bit-for-bit).
 void prepare_q8_activations(const float* x, size_t n_tokens, size_t k, Q8ActBatch& out, ComputePool* pool = nullptr);

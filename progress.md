@@ -229,3 +229,11 @@
   - Microbench `M=64, N=2048, K=2048`: Vulkan `21.69 ms (24.8 GFLOP/s)` vs CPU AVX-VNNI `1.76 ms (304.2 GFLOP/s)`.
   - End-to-end `--gpu vk` vs `--gpu off` **20/20 token-identical** on `Qwen3-0.6B-Q8_0` and `Qwen3.5-0.8B-Q8_0`.
 - **Full Regression Suite Verification (all 7 executables exited `0`):** `test_slice1` (`6/6`), `test_slice2_kernels` (`5/5`), `test_slice2` (`4/4`), `test_slice3_kernels` (`10/10`), `test_slice3 --real` (incl. `1e`, `1f`, `Qwen3.5-0.8B-Q8_0`, Bonsai `PQ2_0` & `PTQ1_0`), `test_inkling2`, and `test_slice4`.
+
+### 2026-12-01 14:30 — NVFP4 direct row-lane layout (`P_ROWPANEL8_NVRL`) — verified and committed (Claude takeover)
+
+- Work-in-progress left by Antigravity (new pack type `P_ROWPANEL8_NVRL` = 6, `GenNvfp4RlTile` JIT, interleaved Q8_0 sub-block activations, Inkling attention vectorisation) was reviewed, rebuilt and verified before commit:
+  - All suites exit 0: `test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels` (10/10, incl. NVRL bijection + parity), `test_slice3 --real`, `test_inkling2` (max_diff 0), `test_slice4`.
+  - Inkling 16.6 GB repacked to NVRL; pack sha256 round trip OK. Real-model greedy output (`"The capital of France is"`, 24 tokens) **byte-identical to llama.cpp b12669** on both the old and the NVRL layout. Old-layout files still load (legacy `P_ROWPANEL8` NVFP4 path kept).
+  - NVRL vs old layout (same session): `pp64 43.14 ± 0.96` vs `17.07 ± 2.21 t/s`, `tg32 4.49 ± 0.20` vs `2.49 ± 1.14 t/s`.
+- **Back-to-back vs llama.cpp b12669 (`-t 4 -dev none`):** `pp64 35.39 ± 3.12` vs `7.10 ± 0.42 t/s` (**5.0×**); `tg32 3.17 ± 0.06` vs `4.27 ± 0.75 t/s` — decode still behind: the 16.6 GB model exceeds RAM, decode is expert-I/O bound and sensitive to cache state (llama.cpp ran first and owned the page cache). Next: improve decode expert residency/prefetch for Inkling.

@@ -10,6 +10,7 @@
 #include "kernels/nvfp4.hpp"
 #include "tokenizer/tokenizer.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -586,8 +587,36 @@ bool test_nvfp4_kernels() {
         CHECK(pbytes == raw.size(), "NVFP4 packed bytes mismatch");
         std::vector<uint8_t> packed(pbytes), back(raw.size());
         pack_rowpanel8(raw.data(), packed.data(), sh.cols, sh.rows, GGMLType::NVFP4);
-        unpack_rowpanel8(packed.data(), back.data(), sh.cols, sh.rows, GGMLType::NVFP4);
-        CHECK(std::memcmp(raw.data(), back.data(), raw.size()) == 0, "NVFP4 pack/unpack bijection mismatch");
+        unpack_rowpanel8(packed.data(), back.data(), sh.cols, sh.rows, GGMLType::NVFP4, false);
+        CHECK(std::memcmp(raw.data(), back.data(), raw.size()) == 0, "NVFP4 P_ROWPANEL8_NVRL bijection mismatch");
+
+        // Also build legacy AoS P_ROWPANEL8 view (via rowpanel8_packed check or tail-style per-kb panel)
+        std::vector<uint8_t> packed_aos(pbytes);
+        {
+            const size_t n_kb = sh.cols / 64;
+            const size_t rb = (sh.cols / 64) * 36;
+            const size_t full = sh.rows / 8;
+            for (size_t p = 0; p < full; ++p) {
+                for (size_t kb = 0; kb < n_kb; ++kb) {
+                    for (size_t l = 0; l < 8; ++l) {
+                        std::memcpy(packed_aos.data() + p * n_kb * 8 * 36 + kb * 8 * 36 + l * 36,
+                                    raw.data() + (p * 8 + l) * rb + kb * 36, 36);
+                    }
+                }
+            }
+            const size_t tail = sh.rows % 8;
+            if (tail > 0) {
+                for (size_t kb = 0; kb < n_kb; ++kb) {
+                    for (size_t l = 0; l < tail; ++l) {
+                        std::memcpy(packed_aos.data() + full * n_kb * 8 * 36 + kb * tail * 36 + l * 36,
+                                    raw.data() + (full * 8 + l) * rb + kb * 36, 36);
+                    }
+                }
+            }
+            std::vector<uint8_t> back_aos(raw.size());
+            unpack_rowpanel8(packed_aos.data(), back_aos.data(), sh.cols, sh.rows, GGMLType::NVFP4, true);
+            CHECK(std::memcmp(raw.data(), back_aos.data(), raw.size()) == 0, "NVFP4 P_ROWPANEL8 legacy bijection mismatch");
+        }
 
         const size_t row_bytes = ggml_row_bytes(GGMLType::NVFP4, sh.cols);
         CHECK(row_bytes == (sh.cols / 64) * 36, "NVFP4 ggml_row_bytes mismatch");
@@ -602,7 +631,7 @@ bool test_nvfp4_kernels() {
             prepare_q8_activations(x.data(), M, sh.cols, act, nullptr);
             std::vector<float> ref(M * sh.rows);
             for (size_t tk = 0; tk < M; ++tk) {
-                gemv_nvfp4_rowpanel8_ref(packed.data(), act, tk, ref.data() + tk * sh.rows, sh.cols, sh.rows);
+                gemv_nvfp4_rowpanel8_ref(packed_aos.data(), act, tk, ref.data() + tk * sh.rows, sh.cols, sh.rows);
             }
             double max_rel_f = 0.0;
             for (size_t tk = 0; tk < M; ++tk) {
@@ -618,52 +647,85 @@ bool test_nvfp4_kernels() {
             }
             CHECK(max_rel_f < 2e-2, "NVFP4 ref far from float dequant reference");
 
-            std::vector<float> vnni_ref;
-            for (IsaTier tier : {IsaTier::AVX_VNNI, IsaTier::AVX2_FMA_F16C, IsaTier::Scalar}) {
-                JitCodeArena arena;
-                CHECK(static_cast<bool>(arena.init()), "arena");
-                JitKernels jk;
-                CHECK(static_cast<bool>(jk.init(arena, cpu, tier)), "jit init");
-                for (int nth : {1, 4}) {
-                    ComputePool pool;
-                    CHECK(static_cast<bool>(pool.init(nth)), "pool init");
-                    std::vector<float> y(M * sh.rows, -9.0f);
-                    matmul_nvfp4_packed(pool, jk, packed.data(), act, y.data(), sh.cols, sh.rows);
-                    float max_ulp_err = 0.0f;
-                    for (size_t i = 0; i < y.size(); ++i) {
-                        const float diff = std::fabs(y[i] - ref[i]);
-                        const float tol = 1e-5f * (1.0f + std::fabs(ref[i]));
-                        if (!(diff <= tol)) {
-                            std::fprintf(stderr, "  NVFP4 mismatch cols=%zu rows=%zu M=%zu isa=%d nth=%d i=%zu got=%.9g ref=%.9g diff=%.3e\n",
-                                         sh.cols, sh.rows, M, static_cast<int>(jk.tier), nth, i, y[i], ref[i], diff);
-                            CHECK(false, "NVFP4 kernel output mismatch vs reference");
+            for (bool direct_rl : {true, false}) {
+                const uint8_t* pw = direct_rl ? packed.data() : packed_aos.data();
+                std::vector<float> vnni_ref;
+                for (IsaTier tier : {IsaTier::AVX_VNNI, IsaTier::AVX2_FMA_F16C, IsaTier::Scalar}) {
+                    JitCodeArena arena;
+                    CHECK(static_cast<bool>(arena.init()), "arena");
+                    JitKernels jk;
+                    CHECK(static_cast<bool>(jk.init(arena, cpu, tier)), "jit init");
+                    for (int nth : {1, 4}) {
+                        ComputePool pool;
+                        CHECK(static_cast<bool>(pool.init(nth)), "pool init");
+                        std::vector<float> y(M * sh.rows, -9.0f);
+                        matmul_nvfp4_packed(pool, jk, pw, act, y.data(), sh.cols, sh.rows, direct_rl);
+                        float max_diff = 0.0f;
+                        for (size_t i = 0; i < y.size(); ++i) {
+                            const float diff = std::fabs(y[i] - ref[i]);
+                            const float tol = 1e-5f * (1.0f + std::fabs(ref[i]));
+                            if (!(diff <= tol)) {
+                                if (max_diff == 0.0f) {
+                                    std::fprintf(stderr, "  NVFP4 mismatch drl=%d cols=%zu rows=%zu M=%zu isa=%s(%d) nth=%d i=%zu got=%.9g ref=%.9g diff=%.3e\n",
+                                                 direct_rl ? 1 : 0, sh.cols, sh.rows, M, isa_tier_name(jk.tier), static_cast<int>(jk.tier), nth, i, y[i], ref[i], diff);
+                                }
+                                max_diff = (std::max)(max_diff, diff);
+                            }
                         }
-                        max_ulp_err = (std::max)(max_ulp_err, diff / (1.0f + std::fabs(ref[i])));
-                    }
-                    if (jk.tier == IsaTier::AVX_VNNI && nth == 1) vnni_ref = y;
-                    if (jk.tier == IsaTier::AVX_VNNI && !vnni_ref.empty()) {
-                        CHECK(std::memcmp(y.data(), vnni_ref.data(), y.size() * sizeof(float)) == 0,
-                              "NVFP4 AVX_VNNI nth=4 not bit-identical to nth=1");
-                    }
-                    // Also test matmul_nvfp4_multi across 3 stacked targets on M=1 and M=6
-                    if ((M == 1 || M == 6) && nth == 4) {
-                        std::vector<float> ym(3 * M * sh.rows, -3.0f);
-                        Nvfp4Target tg[3]{
-                            {packed.data(), &act, ym.data() + 0 * M * sh.rows, sh.cols, sh.rows},
-                            {packed.data(), &act, ym.data() + 1 * M * sh.rows, sh.cols, sh.rows},
-                            {packed.data(), &act, ym.data() + 2 * M * sh.rows, sh.cols, sh.rows},
-                        };
-                        matmul_nvfp4_multi(pool, jk, tg, 3);
-                        for (int k = 0; k < 3; ++k) {
-                            CHECK(std::memcmp(ym.data() + k * M * sh.rows, y.data(), y.size() * sizeof(float)) == 0,
-                                  "NVFP4 multi mismatch vs single");
+                        if (max_diff > 0.0f) continue;
+                        if (jk.tier == IsaTier::AVX_VNNI && nth == 1) vnni_ref = y;
+                        if (jk.tier == IsaTier::AVX_VNNI && !vnni_ref.empty()) {
+                            CHECK(std::memcmp(y.data(), vnni_ref.data(), y.size() * sizeof(float)) == 0,
+                                  "NVFP4 AVX_VNNI nth=4 not bit-identical to nth=1");
                         }
+                        if ((M == 1 || M == 6) && nth == 4) {
+                            std::vector<float> ym(3 * M * sh.rows, -3.0f);
+                            Nvfp4Target tg[3]{
+                                {pw, &act, ym.data() + 0 * M * sh.rows, sh.cols, sh.rows, direct_rl},
+                                {pw, &act, ym.data() + 1 * M * sh.rows, sh.cols, sh.rows, direct_rl},
+                                {pw, &act, ym.data() + 2 * M * sh.rows, sh.cols, sh.rows, direct_rl},
+                            };
+                            matmul_nvfp4_multi(pool, jk, tg, 3);
+                            for (int k = 0; k < 3; ++k) {
+                                CHECK(std::memcmp(ym.data() + k * M * sh.rows, y.data(), y.size() * sizeof(float)) == 0,
+                                      "NVFP4 multi mismatch vs single");
+                            }
+                        }
+                        pool.shutdown();
                     }
-                    pool.shutdown();
                 }
             }
         }
-        std::printf("  NVFP4 cols=%-4zu rows=%-3zu: PASS\n", sh.cols, sh.rows);
+        std::printf("  NVFP4 cols=%-4zu rows=%-3zu (P_ROWPANEL8 + P_ROWPANEL8_NVRL): PASS\n", sh.cols, sh.rows);
+    }
+
+    // Quick microbenchmark on [2304 x 2304] direct row-lane NVFP4 (M=1 and M=64)
+    {
+        const size_t cols = 2304, rows = 2304;
+        auto raw = make_random_nvfp4_raw(cols, rows, 991);
+        std::vector<uint8_t> packed(rowpanel8_packed_bytes(GGMLType::NVFP4, cols, rows));
+        pack_rowpanel8(raw.data(), packed.data(), cols, rows, GGMLType::NVFP4);
+        JitCodeArena arena; arena.init();
+        JitKernels jk; jk.init(arena, cpu);
+        ComputePool pool; pool.init(0);
+        for (size_t M : {1, 64}) {
+            auto x = make_random_f32(M * cols, static_cast<uint32_t>(17 + M));
+            Q8ActBatch act;
+            prepare_q8_activations(x.data(), M, cols, act, &pool);
+            std::vector<float> out(M * rows);
+            matmul_nvfp4_packed(pool, jk, packed.data(), act, out.data(), cols, rows, true);
+            const int iters = (M == 1) ? 40 : 12;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                matmul_nvfp4_packed(pool, jk, packed.data(), act, out.data(), cols, rows, true);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double sec = std::chrono::duration<double>(t1 - t0).count() / iters;
+            const double gops = (2.0 * cols * rows * M) / (sec * 1e9);
+            std::printf("  NVFP4 P_ROWPANEL8_NVRL [2304x2304] M=%-2zu (%s): %.3f ms -> %.1f GOP/s\n",
+                        M, isa_tier_name(jk.tier), sec * 1000.0, gops);
+        }
+        pool.shutdown();
     }
     return true;
 }

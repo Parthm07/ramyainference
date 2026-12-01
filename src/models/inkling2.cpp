@@ -773,7 +773,7 @@ void Inkling2Model::matmul_quant_weight(const InkTensorRef& w, const Q8ActBatch&
         vk::matmul_q8_0_dispatch((w.pack_type == P_ROWPANEL8) ? gpu_.get() : nullptr,
                                  jit_, pool_, w.ptr, act, out, cols, rows, true);
     } else if (w.type == GGMLType::NVFP4) {
-        matmul_nvfp4_packed(pool_, jit_, w.ptr, act, out, cols, rows);
+        matmul_nvfp4_packed(pool_, jit_, w.ptr, act, out, cols, rows, w.pack_type == P_ROWPANEL8_NVRL);
     } else if (is_kquant(w.type)) {
         matmul_kq_packed(pool_, jit_, w.ptr, act, out, cols, rows, w.type);
     }
@@ -1114,11 +1114,12 @@ Result<void> Inkling2Model::run_moe_ffn(uint32_t phys_il, size_t M, const float*
 
         // 1. gate_up projection (batched multi-target when NVFP4 or KQ!)
         if (gu_is_nvfp4) {
+            const bool gu_nvrl = (L.ffn_gate_up_exps.pack_type == P_ROWPANEL8_NVRL);
             std::vector<Nvfp4Target> tg(n_sub);
             for (size_t k = 0; k < n_sub; ++k) {
                 const size_t gi = sub_idx[k];
                 const Grp& g = grps[gi];
-                tg[k] = {ep(gi, 0), grp_in_acts[gi], moe_gu_.data() + g.off * 2 * F, E, 2 * F};
+                tg[k] = {ep(gi, 0), grp_in_acts[gi], moe_gu_.data() + g.off * 2 * F, E, 2 * F, gu_nvrl};
             }
             matmul_nvfp4_multi(pool_, jit_, tg.data(), n_sub);
         } else if (gu_is_kq) {
@@ -1159,16 +1160,17 @@ Result<void> Inkling2Model::run_moe_ffn(uint32_t phys_il, size_t M, const float*
                 else prepare_q8_activations(moe_h_.data() + g.off * F, g.m, F, moe_down_acts_[gi], nullptr);
             }
         };
-        if (pool_.num_threads() > 1 && n_sub >= 4 && sub_rows * F >= 32768) pool_.parallel_for_range(n_sub, 1, situ_prep);
+        if (pool_.num_threads() > 1 && n_sub >= 4 && (sub_rows * F >= 8192)) pool_.parallel_for_range(n_sub, 1, situ_prep);
         else situ_prep(0, n_sub, 0);
 
         // 3. down projection
         if (dn_is_nvfp4) {
+            const bool dn_nvrl = (L.ffn_down_exps.pack_type == P_ROWPANEL8_NVRL);
             std::vector<Nvfp4Target> tg(n_sub);
             for (size_t k = 0; k < n_sub; ++k) {
                 const size_t gi = sub_idx[k];
                 const Grp& g = grps[gi];
-                tg[k] = {ep(gi, 1), &moe_down_acts_[gi], moe_y_.data() + g.off * E, F, E};
+                tg[k] = {ep(gi, 1), &moe_down_acts_[gi], moe_y_.data() + g.off * E, F, E, dn_nvrl};
             }
             matmul_nvfp4_multi(pool_, jit_, tg.data(), n_sub);
         } else if (dn_is_kq) {
@@ -1448,8 +1450,31 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
         std::vector<float> lb_heap;
         float* local_bias = lb_stk;
         if (max_dist > 1024) { lb_heap.resize(max_dist); local_bias = lb_heap.data(); }
-        for (size_t d = 0; d < max_dist; ++d) {
-            local_bias[d] = dot_f32_avx2(L.u_rel_bias.data() + d * n_rel, rp, n_rel) - sink;
+        if (n_rel == 16) {
+            const __m256 r0 = _mm256_loadu_ps(rp);
+            const __m256 r1 = _mm256_loadu_ps(rp + 8);
+            const __m256 vsink = _mm256_set1_ps(sink);
+            size_t d = 0;
+            const float* rb = L.u_rel_bias.data();
+            for (; d + 4 <= max_dist; d += 4) {
+                const float* p0 = rb + d * 16;
+                __m256 a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0 + 8),  r1, _mm256_mul_ps(_mm256_loadu_ps(p0 + 0),  r0));
+                __m256 a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p0 + 24), r1, _mm256_mul_ps(_mm256_loadu_ps(p0 + 16), r0));
+                __m256 a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p0 + 40), r1, _mm256_mul_ps(_mm256_loadu_ps(p0 + 32), r0));
+                __m256 a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p0 + 56), r1, _mm256_mul_ps(_mm256_loadu_ps(p0 + 48), r0));
+                __m256 h01 = _mm256_hadd_ps(a0, a1);
+                __m256 h23 = _mm256_hadd_ps(a2, a3);
+                __m256 h0123 = _mm256_hadd_ps(h01, h23);
+                __m128 sum = _mm_add_ps(_mm256_castps256_ps128(h0123), _mm256_extractf128_ps(h0123, 1));
+                _mm_storeu_ps(local_bias + d, _mm_sub_ps(sum, _mm256_castps256_ps128(vsink)));
+            }
+            for (; d < max_dist; ++d) {
+                local_bias[d] = dot_f32_avx2(rb + d * 16, rp, 16) - sink;
+            }
+        } else {
+            for (size_t d = 0; d < max_dist; ++d) {
+                local_bias[d] = dot_f32_avx2(L.u_rel_bias.data() + d * n_rel, rp, n_rel) - sink;
+            }
         }
         const float oob_bias = 0.0f - sink;
 
@@ -1493,9 +1518,13 @@ Result<void> Inkling2Model::run_virtual_layer(uint32_t il, uint32_t ip, uint32_t
         const float inv = 1.0f / sum_e;
         const float* gp = attn_gate_buf_.data() + (t * H + h) * D;
         float* op = attn_out_buf_.data() + (t * H + h) * D;
-        for (size_t d = 0; d < D; ++d) {
-            op[d] = (acc_v[d] * inv) / (1.0f + std::exp(-gp[d]));
+        const __m256 vinv = _mm256_set1_ps(inv);
+        size_t d = 0;
+        for (; d + 8 <= D; d += 8) {
+            _mm256_storeu_ps(op + d, _mm256_mul_ps(_mm256_loadu_ps(acc_v + d), vinv));
         }
+        for (; d < D; ++d) op[d] = acc_v[d] * inv;
+        vec_mul_sigmoid_f32_avx2(op, gp, D);
     };
 
     const size_t total_th = M * H;

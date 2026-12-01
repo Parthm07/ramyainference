@@ -178,7 +178,7 @@ Result<void> verify_packed_hash(const PackedFile& pf, const Sha256Digest& expect
             CloseHandle(h);
             return fail("XXH3-128 checksum mismatch on packed tensor");
         }
-        if (t->pack_type == P_ROWPANEL8 || t->pack_type == P_ROWPANEL8_PQ2PL || t->pack_type == P_ROWPANEL8_KQ) {
+        if (t->pack_type == P_ROWPANEL8 || t->pack_type == P_ROWPANEL8_PQ2PL || t->pack_type == P_ROWPANEL8_KQ || t->pack_type == P_ROWPANEL8_NVRL) {
             raw_buf.resize(static_cast<size_t>(t->src_bytes));
             unpack_rowpanel8(packed_buf.data(), raw_buf.data(), t->shape[0], panel_rows_of(t->shape, t->ndim),
                              static_cast<GGMLType>(t->src_type),
@@ -389,6 +389,35 @@ void rowpanel8_group_xform(uint8_t* raw_base, size_t raw_row_bytes,
         }
         return;
     }
+    if (type == GGMLType::NVFP4 && lanes == 8 && !legacy_pq2) {
+        // Direct row-lane layout (P_ROWPANEL8_NVRL) per 64-col K-block (288 B):
+        //   [32 B]: d[s=0..3][lane=0..7] UE4M3 scales
+        //   [4 x 64 B]: for s=0..3, V0[32] then V1[32], where:
+        //     V0[lane*4 + p] = raw blk.qs[s*8 + 0 + p] (low nibble = col s*16+p,   high nibble = col s*16+8+p)
+        //     V1[lane*4 + p] = raw blk.qs[s*8 + 4 + p] (low nibble = col s*16+4+p, high nibble = col s*16+12+p)
+        for (size_t kb = 0; kb < n_kb; ++kb) {
+            const size_t kb_off = kb * 36;
+            uint8_t* kp  = packed_ptr + kb * 8 * 36;
+            uint8_t* p_d = kp;
+            uint8_t* p_v = kp + 32;
+            for (size_t lane = 0; lane < 8; ++lane) {
+                uint8_t* blk = raw_base + (base_r + lane) * raw_row_bytes + kb_off;
+                for (size_t s = 0; s < 4; ++s) {
+                    uint8_t* vs = p_v + s * 64;
+                    if constexpr (kPack) {
+                        p_d[s * 8 + lane] = blk[s];
+                        std::memcpy(vs + 0  + lane * 4, blk + 4 + s * 8 + 0, 4);
+                        std::memcpy(vs + 32 + lane * 4, blk + 4 + s * 8 + 4, 4);
+                    } else {
+                        blk[s] = p_d[s * 8 + lane];
+                        std::memcpy(blk + 4 + s * 8 + 0, vs + 0  + lane * 4, 4);
+                        std::memcpy(blk + 4 + s * 8 + 4, vs + 32 + lane * 4, 4);
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (type == GGMLType::PQ2_0) {
         // Legacy SoA per 128-col K-block (tail panels, and P_ROWPANEL8 files written before the bit-plane
         // layout): [uint16_t d[lanes]], then 4 sub-blocks s=0..3 of [uint8_t qs[lanes][8]].
@@ -472,7 +501,9 @@ void unpack_rowpanel8(const uint8_t* src, uint8_t* dst, uint64_t cols, uint64_t 
 
 uint16_t rowpanel8_pack_type(GGMLType type) {
     if (is_kquant(type)) return P_ROWPANEL8_KQ;
-    return (type == GGMLType::PQ2_0 || type == GGMLType::PTQ1_0) ? P_ROWPANEL8_PQ2PL : P_ROWPANEL8;
+    if (type == GGMLType::PQ2_0 || type == GGMLType::PTQ1_0) return P_ROWPANEL8_PQ2PL;
+    if (type == GGMLType::NVFP4) return P_ROWPANEL8_NVRL;
+    return P_ROWPANEL8;
 }
 
 uint64_t rowpanel8_packed_bytes(GGMLType type, uint64_t cols, uint64_t rows) {
@@ -1181,7 +1212,7 @@ Result<PackStats> unpack_to_gguf(const std::wstring& packed_path, const std::wst
         if (auto r = read_at(hp, t->off, pbuf.data(), pbuf.size()); !r) {
             CloseHandle(hp); CloseHandle(ho); DeleteFileW(tmp_out.c_str()); return r.error();
         }
-        if (t->pack_type == P_ROWPANEL8 || t->pack_type == P_ROWPANEL8_PQ2PL || t->pack_type == P_ROWPANEL8_KQ) {
+        if (t->pack_type == P_ROWPANEL8 || t->pack_type == P_ROWPANEL8_PQ2PL || t->pack_type == P_ROWPANEL8_KQ || t->pack_type == P_ROWPANEL8_NVRL) {
             ubuf.resize(static_cast<size_t>(t->src_bytes));
             unpack_rowpanel8(pbuf.data(), ubuf.data(), t->shape[0], panel_rows_of(t->shape, t->ndim),
                              static_cast<GGMLType>(t->src_type),

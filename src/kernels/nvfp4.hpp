@@ -20,7 +20,8 @@ void gemv_nvfp4_rowpanel8_ref(const uint8_t* packed_w, const Q8ActBatch& act, si
 
 // out[t * rows + r] for all Q8_0 tokens in act. cols % 64 == 0.
 void matmul_nvfp4_packed(ComputePool& pool, const JitKernels& jk, const uint8_t* packed_w,
-                         const Q8ActBatch& act, float* out, size_t cols, size_t rows);
+                         const Q8ActBatch& act, float* out, size_t cols, size_t rows,
+                         bool direct_rl = false);
 
 struct Nvfp4Target {
     const uint8_t*    w = nullptr;
@@ -28,6 +29,7 @@ struct Nvfp4Target {
     float*            out = nullptr;
     size_t            cols = 0;
     size_t            rows = 0;
+    bool              direct_rl = false;
 };
 void matmul_nvfp4_multi(ComputePool& pool, const JitKernels& jk, const Nvfp4Target* targets, size_t n_targets);
 

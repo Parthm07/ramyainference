@@ -19,6 +19,7 @@ void Q8ActBatch::resize(size_t tokens, size_t cols) {
     xsum128.resize(tokens * n_kb);
     pq2_valid = false;
     rl_valid = false;
+    nv_rl_valid = false;
 }
 
 namespace {
@@ -947,8 +948,8 @@ struct GenGemmQ4Tile4x3Gen : Xbyak::CodeGenerator {
     }
 };
 
-alignas(32) const int8_t kNvfp4Consts[96] = {
-    // +0: kFp4Values x 2 (low/high 128-bit lanes)
+alignas(32) const int8_t kNvfp4Consts[160] = {
+    // +0: kFp4Values x 2 (signed -12..+12)
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
     // +32: 0x0F mask (32 bytes)
@@ -957,44 +958,61 @@ alignas(32) const int8_t kNvfp4Consts[96] = {
     // +64: 16 x int16(1) for AVX2 vpmaddwd
     1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,
     1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,
+    // +96: kFp4Unsigned x 2 = kFp4Values + 12 (all unsigned [0..24])
+    12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+    12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+    // +128: 32 x uint8(12) for 12 * sum(x_s)
+    12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,
+    12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,
 };
 
-// Emit NVFP4 nibble-decode + 2-subblock dot for one row:
-// Input: Ymm(8) = x_q8[32], Ymm(14) = kFp4Values, Xmm(15) = [dy,dy,...], r14 = kNvfp4Consts, r9 = ue4m3_lut
-// Clobbers: ymm9..ymm13, eax, r15d; updates Xmm(acc_xmm)[0..1] += [sub0*s0*dy, sub1*s1*dy]
-inline void emit_nvfp4_row_half(Xbyak::CodeGenerator& g, bool use_vnni, int acc_xmm, int blk_off, int d_off, int qs_off) {
+// Emit 4-row-grouped NVFP4 M=1 half (32 cols -> two 16-col subblocks) using unsigned w+12 weights:
+// Input: Ymm(8)=x_q8[32], Ymm(14)=0x0F mask, Ymm(15)=kFp4Unsigned, Ymm(13)=12*xsum, Ymm(12)=[dx*8],
+// r9=ue4m3_lut, r14=kNvfp4Consts, rcx=w_blk. Accumulates rows [r_base..r_base+3] into Ymm(acc_grp).
+inline void emit_nvfp4_group4_half(Xbyak::CodeGenerator& g, bool use_vnni, int acc_grp,
+                                   int r_base, int d_off, int qs_off) {
     using namespace Xbyak;
-    g.vmovdqu(g.xmm9, g.ptr[g.rcx + blk_off + qs_off]);
-    g.vmovdqu(g.xmm13, g.ptr[g.r14 + 32]); // 0x0F mask
-    g.vpsrlw(g.xmm10, g.xmm9, 4);
-    g.vpand(g.xmm9, g.xmm9, g.xmm13);
-    g.vpand(g.xmm10, g.xmm10, g.xmm13);
-    g.vpunpcklqdq(g.xmm11, g.xmm9, g.xmm10);
-    g.vpunpckhqdq(g.xmm12, g.xmm9, g.xmm10);
-    g.vinserti128(g.ymm9, g.ymm11, g.xmm12, 1);
-    g.vpshufb(g.ymm9, g.ymm14, g.ymm9);         // 32 signed E2M1x2 weights
-
-    g.vpabsb(g.ymm10, g.ymm9);
-    g.vpsignb(g.ymm11, g.ymm8, g.ymm9);
-    if (use_vnni) {
-        g.vxorps(g.ymm12, g.ymm12, g.ymm12);
-        g.vpdpbusd(g.ymm12, g.ymm10, g.ymm11);
-    } else {
-        g.vpmaddubsw(g.ymm10, g.ymm10, g.ymm11);
-        g.vmovdqu(g.ymm13, g.ptr[g.r14 + 64]);
-        g.vpmaddwd(g.ymm12, g.ymm10, g.ymm13);
+    // Dot 4 rows with x_q8 using u = w + 12 (zero vpabsb/vpsignb!)
+    for (int k = 0; k < 4; ++k) {
+        const int row_off = (r_base + k) * 36;
+        g.vmovdqu(g.xmm9, g.ptr[g.rcx + row_off + qs_off]);
+        g.vpsrlw(g.xmm10, g.xmm9, 4);
+        g.vpand(g.xmm9, g.xmm9, g.xmm14);
+        g.vpand(g.xmm10, g.xmm10, g.xmm14);
+        g.vpunpcklqdq(g.xmm11, g.xmm9, g.xmm10);
+        g.vpunpckhqdq(g.xmm6,  g.xmm9, g.xmm10);
+        g.vinserti128(g.ymm9, g.ymm11, g.xmm6, 1);
+        g.vpshufb(g.ymm9, g.ymm15, g.ymm9); // [u_s0[16] | u_s1[16]] unsigned [0..24]
+        const Ymm dst(2 + k);
+        if (use_vnni) {
+            g.vxorps(dst, dst, dst);
+            g.vpdpbusd(dst, g.ymm9, g.ymm8);
+        } else {
+            g.vpmaddubsw(g.ymm10, g.ymm9, g.ymm8);
+            g.vpmaddwd(dst, g.ymm10, g.ptr[g.r14 + 64]);
+        }
     }
-    g.vextracti128(g.xmm11, g.ymm12, 1);
-    g.vphaddd(g.xmm12, g.xmm12, g.xmm11);
-    g.vphaddd(g.xmm12, g.xmm12, g.xmm12);       // [sum_s0, sum_s1, sum_s0, sum_s1]
-    g.vcvtdq2ps(g.xmm12, g.xmm12);
+    // Reduce 4 rows x 2 subblocks using just 3 vphaddd (vs 8 vphaddd + 4 vextracti128!)
+    g.vphaddd(g.ymm2, g.ymm2, g.ymm3); // [r0s0_01, r0s0_23, r1s0_01, r1s0_23 | r0s1.., r1s1..]
+    g.vphaddd(g.ymm4, g.ymm4, g.ymm5); // [r2s0_01, r2s0_23, r3s0_01, r3s0_23 | r2s1.., r3s1..]
+    g.vphaddd(g.ymm2, g.ymm2, g.ymm4); // [r0_s0, r1_s0, r2_s0, r3_s0 | r0_s1, r1_s1, r2_s1, r3_s1]
+    g.vpsubd(g.ymm2, g.ymm2, g.ymm13); // exact int32 subtract 12 * sum(x)
+    g.vcvtdq2ps(g.ymm2, g.ymm2);
 
-    g.movzx(g.eax,  g.byte[g.rcx + blk_off + d_off + 0]);
-    g.movzx(g.r15d, g.byte[g.rcx + blk_off + d_off + 1]);
-    g.vmovss(g.xmm10, g.ptr[g.r9 + g.rax * 4]);
-    g.vinsertps(g.xmm10, g.xmm10, g.ptr[g.r9 + g.r15 * 4], 0x1C);
-    g.vmulps(g.xmm10, g.xmm10, g.xmm15);
-    g.vfmadd231ps(Xmm(acc_xmm), g.xmm12, g.xmm10);
+    // Load 4 scales for subblock even -> xmm9, subblock odd -> xmm10, combine into ymm9
+    g.movzx(g.eax,  g.byte[g.rcx + (r_base + 0) * 36 + d_off + 0]); g.vmovss(g.xmm9, g.ptr[g.r9 + g.rax * 4]);
+    g.movzx(g.r15d, g.byte[g.rcx + (r_base + 1) * 36 + d_off + 0]); g.vinsertps(g.xmm9, g.xmm9, g.ptr[g.r9 + g.r15 * 4], 0x10);
+    g.movzx(g.eax,  g.byte[g.rcx + (r_base + 2) * 36 + d_off + 0]); g.vinsertps(g.xmm9, g.xmm9, g.ptr[g.r9 + g.rax * 4], 0x20);
+    g.movzx(g.r15d, g.byte[g.rcx + (r_base + 3) * 36 + d_off + 0]); g.vinsertps(g.xmm9, g.xmm9, g.ptr[g.r9 + g.r15 * 4], 0x30);
+
+    g.movzx(g.eax,  g.byte[g.rcx + (r_base + 0) * 36 + d_off + 1]); g.vmovss(g.xmm10, g.ptr[g.r9 + g.rax * 4]);
+    g.movzx(g.r15d, g.byte[g.rcx + (r_base + 1) * 36 + d_off + 1]); g.vinsertps(g.xmm10, g.xmm10, g.ptr[g.r9 + g.r15 * 4], 0x10);
+    g.movzx(g.eax,  g.byte[g.rcx + (r_base + 2) * 36 + d_off + 1]); g.vinsertps(g.xmm10, g.xmm10, g.ptr[g.r9 + g.rax * 4], 0x20);
+    g.movzx(g.r15d, g.byte[g.rcx + (r_base + 3) * 36 + d_off + 1]); g.vinsertps(g.xmm10, g.xmm10, g.ptr[g.r9 + g.r15 * 4], 0x30);
+
+    g.vinsertf128(g.ymm9, g.ymm9, g.xmm10, 1);
+    g.vmulps(g.ymm9, g.ymm9, g.ymm12);
+    g.vfmadd231ps(Ymm(acc_grp), g.ymm2, g.ymm9);
 }
 
 // K1/K1_multi NVFP4: 8 rows x 1 token over P_ROWPANEL8 (288 B per 64-col K-block).
@@ -1020,27 +1038,35 @@ struct GenGemvNvfp4Panel8Gen : Xbyak::CodeGenerator {
             mov(rbx, rdx); mov(rsi, r8); mov(rdi, r11); mov(r12, rax);
         }
         mov(r14, reinterpret_cast<uintptr_t>(kNvfp4Consts));
-        vmovdqu(ymm14, ptr[r14 + 0]);
+        vmovdqu(ymm14, ptr[r14 + 32]); // 0x0F mask
+        vmovdqu(ymm15, ptr[r14 + 96]); // kFp4Unsigned
 
         if (multi) {
             L("panel_loop");
             mov(rdx, rbx); mov(r8, rsi); mov(r11, rdi);
         }
-        for (int r = 0; r < 8; ++r) vxorps(Xmm(r), Xmm(r), Xmm(r));
+        vxorps(ymm0, ymm0, ymm0);
+        vxorps(ymm1, ymm1, ymm1);
 
         L("kb_loop");
         prefetcht0(ptr[rcx + 576]);
-        // Half 0 (cols 0..31: subblocks 0 & 1)
-        vmovdqu(ymm8, ptr[rdx + 0]);
-        vbroadcastss(xmm15, ptr[r8 + 0]);
-        for (int r = 0; r < 8; ++r) {
-            emit_nvfp4_row_half(*this, use_vnni, r, r * 36, 0, 4);
-        }
-        // Half 1 (cols 32..63: subblocks 2 & 3)
-        vmovdqu(ymm8, ptr[rdx + 32]);
-        vbroadcastss(xmm15, ptr[r8 + 4]);
-        for (int r = 0; r < 8; ++r) {
-            emit_nvfp4_row_half(*this, use_vnni, r, r * 36, 2, 20);
+        for (int half = 0; half < 2; ++half) {
+            vmovdqu(ymm8, ptr[rdx + half * 32]);
+            vbroadcastss(xmm12, ptr[r8 + half * 4]);
+            vinsertf128(ymm12, ymm12, xmm12, 1); // [dx x 8]
+            vmovdqu(ymm13, ptr[r14 + 128]);      // u12 (32 x 12)
+            if (use_vnni) {
+                vpxor(ymm9, ymm9, ymm9);
+                vpdpbusd(ymm9, ymm13, ymm8);
+            } else {
+                vpmaddubsw(ymm9, ymm13, ymm8);
+                vpmaddwd(ymm9, ymm9, ptr[r14 + 64]);
+            }
+            vphaddd(ymm9, ymm9, ymm9);
+            vphaddd(ymm13, ymm9, ymm9); // [12*sum(x_s0) x 4 | 12*sum(x_s1) x 4]
+
+            emit_nvfp4_group4_half(*this, use_vnni, 0, 0, half * 2, 4 + half * 16);
+            emit_nvfp4_group4_half(*this, use_vnni, 1, 4, half * 2, 4 + half * 16);
         }
 
         add(rcx, 288);
@@ -1049,15 +1075,13 @@ struct GenGemvNvfp4Panel8Gen : Xbyak::CodeGenerator {
         dec(r11);
         jnz("kb_loop", T_NEAR);
 
-        vpunpcklqdq(xmm0, xmm0, xmm1);
-        vpunpcklqdq(xmm2, xmm2, xmm3);
-        vhaddps(xmm0, xmm0, xmm2);
+        vextractf128(xmm2, ymm0, 1);
+        vaddps(xmm0, xmm0, xmm2);
         vmovups(ptr[r10 + 0], xmm0);
 
-        vpunpcklqdq(xmm4, xmm4, xmm5);
-        vpunpcklqdq(xmm6, xmm6, xmm7);
-        vhaddps(xmm4, xmm4, xmm6);
-        vmovups(ptr[r10 + 16], xmm4);
+        vextractf128(xmm3, ymm1, 1);
+        vaddps(xmm1, xmm1, xmm3);
+        vmovups(ptr[r10 + 16], xmm1);
 
         if (multi) {
             add(r10, 32);
@@ -1935,6 +1959,139 @@ struct GenPq2RlTile : Xbyak::CodeGenerator {
     }
 };
 
+// Direct row-lane NVFP4 tile over P_ROWPANEL8_NVRL (288 B per 64-col K-block: 32 B scales + 4*(V0[32], V1[32])).
+// Zero stack bounce: nibbles are unpacked in YMM registers into u=w+12 and reused across NT tokens.
+struct GenNvfp4RlTile : Xbyak::CodeGenerator {
+    GenNvfp4RlTile(bool use_vnni, int NT) : Xbyak::CodeGenerator(32768) {
+        using namespace Xbyak;
+        setDefaultEncoding(VexEncoding);
+        auto acc = [&](int t) { return Ymm(t); };
+        auto dot = [&](int t) { return Ymm(NT + t); };
+        const Ymm r_w(2 * NT + 0);
+        const Ymm r_x(2 * NT + 1);
+        const Ymm r_tmp(2 * NT + 2);
+        const bool has_rv = (NT <= 4) || use_vnni;
+        const Ymm r_v((use_vnni && NT == 5) ? 15 : (2 * NT + 3));
+        const Ymm r_u12(13);
+        const Ymm r_m0f(14);
+        const Ymm r_ones(15);
+
+        push(rbx); push(rbp); push(rsi); push(rdi); push(r12); push(r13); push(r14); push(r15);
+        sub(rsp, 168);
+        for (int i = 6; i <= 15; ++i) vmovdqu(ptr[rsp + (i - 6) * 16], Xmm(i));
+
+        mov(rdi, rcx); // const Nvfp4RlArgs*
+        mov(r8,  ptr[rdi + offsetof(Nvfp4RlArgs, w)]);
+        mov(r9,  ptr[rdi + offsetof(Nvfp4RlArgs, lut)]);
+        mov(r13, ptr[rdi + offsetof(Nvfp4RlArgs, out)]);
+        mov(r14, ptr[rdi + offsetof(Nvfp4RlArgs, out_stride)]);
+        mov(rbx, ptr[rdi + offsetof(Nvfp4RlArgs, n_panels)]);
+        mov(rbp, reinterpret_cast<uintptr_t>(kNvfp4Consts));
+        vmovdqu(r_m0f, ptr[rbp + 32]); // 0x0F mask
+        vmovdqu(r_u12, ptr[rbp + 96]); // kFp4Unsigned = w + 12
+        if (!use_vnni) vmovdqu(r_ones, ptr[rbp + 64]); // 16 x int16(1)
+
+        test(rbx, rbx);
+        jz("done_all", T_NEAR);
+
+        auto dot_tokens = [&](int xq_g_off) {
+            for (int t = 0; t < NT; ++t) {
+                vpbroadcastd(r_x, ptr[r10 + t * 16 + xq_g_off]);
+                if (use_vnni) {
+                    vpdpbusd(dot(t), r_w, r_x);
+                } else {
+                    vpmaddubsw(r_tmp, r_w, r_x);
+                    vpmaddwd(r_tmp, r_tmp, r_ones);
+                    vpaddd(dot(t), dot(t), r_tmp);
+                }
+            }
+        };
+
+        L("panel_loop");
+        for (int t = 0; t < NT; ++t) vxorps(acc(t), acc(t), acc(t));
+        mov(r15, ptr[rdi + offsetof(Nvfp4RlArgs, n_kb)]);
+        mov(r10, ptr[rdi + offsetof(Nvfp4RlArgs, xq)]);
+        mov(r11, ptr[rdi + offsetof(Nvfp4RlArgs, xd)]);
+        mov(r12, ptr[rdi + offsetof(Nvfp4RlArgs, xs)]);
+        test(r15, r15);
+        jz("store_panel", T_NEAR);
+
+        L("kb_loop");
+        for (int s = 0; s < 4; ++s) {
+            for (int t = 0; t < NT; ++t) vpbroadcastd(dot(t), ptr[r12 + t * 4]);
+            for (int h = 0; h < 2; ++h) {
+                const int v_off = 32 + s * 64 + h * 32;
+                const int g_lo = h;
+                const int g_hi = h + 2;
+                if (has_rv) {
+                    vmovdqu(r_v, ptr[r8 + v_off]);
+                    vpand(r_w, r_v, r_m0f);
+                    vpshufb(r_w, r_u12, r_w);
+                    dot_tokens(g_lo * 4);
+                    vpsrlw(r_w, r_v, 4);
+                    vpand(r_w, r_w, r_m0f);
+                    vpshufb(r_w, r_u12, r_w);
+                    dot_tokens(g_hi * 4);
+                } else {
+                    vpand(r_w, r_m0f, ptr[r8 + v_off]);
+                    vpshufb(r_w, r_u12, r_w);
+                    dot_tokens(g_lo * 4);
+                    vmovdqu(r_w, ptr[r8 + v_off]);
+                    vpsrlw(r_w, r_w, 4);
+                    vpand(r_w, r_w, r_m0f);
+                    vpshufb(r_w, r_u12, r_w);
+                    dot_tokens(g_hi * 4);
+                }
+            }
+            const Xmm x_w(r_w.getIdx());
+            const Xmm x_t(r_tmp.getIdx());
+            movzx(eax, byte[r8 + s * 8 + 0]); vmovss(x_w, ptr[r9 + rax * 4]);
+            movzx(ecx, byte[r8 + s * 8 + 1]); vinsertps(x_w, x_w, ptr[r9 + rcx * 4], 0x10);
+            movzx(edx, byte[r8 + s * 8 + 2]); vinsertps(x_w, x_w, ptr[r9 + rdx * 4], 0x20);
+            movzx(esi, byte[r8 + s * 8 + 3]); vinsertps(x_w, x_w, ptr[r9 + rsi * 4], 0x30);
+            movzx(eax, byte[r8 + s * 8 + 4]); vmovss(x_t, ptr[r9 + rax * 4]);
+            movzx(ecx, byte[r8 + s * 8 + 5]); vinsertps(x_t, x_t, ptr[r9 + rcx * 4], 0x10);
+            movzx(edx, byte[r8 + s * 8 + 6]); vinsertps(x_t, x_t, ptr[r9 + rdx * 4], 0x20);
+            movzx(esi, byte[r8 + s * 8 + 7]); vinsertps(x_t, x_t, ptr[r9 + rsi * 4], 0x30);
+            vinsertf128(r_w, r_w, x_t, 1);
+
+            for (int t = 0; t < NT; ++t) {
+                vcvtdq2ps(dot(t), dot(t));
+                vbroadcastss(r_x, ptr[r11 + t * 4]);
+                vmulps(r_x, r_w, r_x);
+                vfmadd231ps(acc(t), dot(t), r_x);
+            }
+            add(r10, NT * 16);
+            add(r11, NT * 4);
+            add(r12, NT * 4);
+        }
+        add(r8, 288);
+        dec(r15);
+        jnz("kb_loop", T_NEAR);
+
+        L("store_panel");
+        if (NT == 1) {
+            vmovups(ptr[r13], acc(0));
+        } else {
+            mov(rax, r13);
+            for (int t = 0; t < NT; ++t) {
+                vmovups(ptr[rax], acc(t));
+                add(rax, r14);
+            }
+        }
+        add(r13, 32);
+        dec(rbx);
+        jnz("panel_loop", T_NEAR);
+
+        L("done_all");
+        vzeroupper();
+        for (int i = 6; i <= 15; ++i) vmovdqu(Xmm(i), ptr[rsp + (i - 6) * 16]);
+        add(rsp, 168);
+        pop(r15); pop(r14); pop(r13); pop(r12); pop(rdi); pop(rsi); pop(rbp); pop(rbx);
+        ret();
+    }
+};
+
 alignas(32) const uint8_t kKqConst[128] = {
     0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F,
     0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F,
@@ -2150,12 +2307,18 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         for (uint32_t nt = 1; nt <= pq2_rl_nt_max; ++nt) {
             if (auto r = emit_jit_fn(arena, GenPq2RlTile(use_vnni, static_cast<int>(nt)), pq2_rl_tile[nt]); !r) return r.error();
         }
+        nvfp4_rl_nt_max = 6u;
+        for (uint32_t nt = 1; nt <= nvfp4_rl_nt_max; ++nt) {
+            if (auto r = emit_jit_fn(arena, GenNvfp4RlTile(use_vnni, static_cast<int>(nt)), nvfp4_rl_tile[nt]); !r) return r.error();
+        }
     } else {
         tier = IsaTier::Scalar;
         gemv_panel8 = nullptr; gemv_panel8_multi = nullptr;
         gemm_panel4x3 = nullptr; gemm_tile4x3 = nullptr;
         gemv_q4_panel8 = nullptr; gemv_q4_panel8_multi = nullptr; gemm_q4_tile4x3 = nullptr;
         gemv_nvfp4_panel8 = nullptr; gemv_nvfp4_panel8_multi = nullptr; gemm_nvfp4_tile4x3 = nullptr;
+        nvfp4_rl_nt_max = 0;
+        for (auto& f : nvfp4_rl_tile) f = nullptr;
         gemv_pq2_panel8 = nullptr; gemv_pq2_panel8_multi = nullptr; gemm_pq2_tile4x3 = nullptr;
         unpack_pq2_kblk = nullptr; gemm_u8_tile4x3 = nullptr; gemv_pq2_panel8_pair = nullptr;
         pq2_rl_nt_max = 0;
@@ -2829,6 +2992,49 @@ void matmul_pq2_0_multi_packed(const JitKernels& jk, ComputePool& pool,
     dispatch_rowpanel8_multi(ops_pq2_0(jk), pool, targets, n_targets, act, cols);
 }
 
+void ensure_nvfp4_rl_layout(ComputePool& pool, const Q8ActBatch& act, size_t nt) {
+    if (act.nv_rl_valid && act.nv_rl_nt == nt) return;
+    const size_t M = act.n_tokens, K = act.k;
+    const size_t n_kb = K / 64;
+    const size_t n_sub = n_kb * 4;
+    act.nv_qs_rl.resize(M * K);
+    act.nv_dx_rl.resize(M * n_sub);
+    act.nv_xs_rl.resize(M * n_sub);
+    const size_t n_tiles = (M + nt - 1) / nt;
+    const __m128i ones16 = _mm_set1_epi16(1);
+    auto work = [&](uint64_t b, uint64_t e, uint32_t) {
+        for (uint64_t T = b; T < e; ++T) {
+            const size_t t0 = static_cast<size_t>(T) * nt;
+            const size_t n = (std::min)(nt, M - t0);
+            int8_t*  q = act.nv_qs_rl.data() + t0 * K;
+            float*   d = act.nv_dx_rl.data() + t0 * n_sub;
+            int32_t* x = act.nv_xs_rl.data() + t0 * n_sub;
+            for (size_t sb = 0; sb < n_sub; ++sb) {
+                const size_t kb32 = sb >> 1;
+                const size_t col_off = sb * 16;
+                for (size_t t = 0; t < n; ++t) {
+                    const int8_t* src = act.qs.data() + (t0 + t) * K + col_off;
+                    __m128i vq = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(q + (sb * n + t) * 16), vq);
+                    __m128i lo = _mm_cvtepi8_epi16(vq);
+                    __m128i hi = _mm_cvtepi8_epi16(_mm_srli_si128(vq, 8));
+                    __m128i s16 = _mm_add_epi16(lo, hi);
+                    __m128i s32 = _mm_madd_epi16(s16, ones16);
+                    __m128i s64 = _mm_hadd_epi32(s32, s32);
+                    s64 = _mm_hadd_epi32(s64, s64);
+                    const int32_t sum = _mm_cvtsi128_si32(s64);
+                    x[sb * n + t] = -12 * sum;
+                    d[sb * n + t] = act.dx[(t0 + t) * act.n_kb + kb32];
+                }
+            }
+        }
+    };
+    if (n_tiles >= 4 && pool.num_threads() > 1) pool.parallel_for_range(n_tiles, 1, work);
+    else work(0, n_tiles, 0);
+    act.nv_rl_nt = nt;
+    act.nv_rl_valid = true;
+}
+
 void rmsnorm_quantize_q8_f32_avx2(ComputePool& pool, const float* x, const float* w, Q8ActBatch& out,
                                   size_t n_tokens, size_t k, float eps) {
     out.resize(n_tokens, k);
@@ -3027,6 +3233,8 @@ void attn_decode_gqa2_fast(ComputePool& pool, const float* q,
     if (direct_q8) {
         q8_out->pq2_valid = false;
         q8_out->rl_valid = false;
+        q8_out->kq_rl_valid = false;
+        q8_out->nv_rl_valid = false;
     }
 
     pool.parallel_for_range(n_kv_heads, 1, [&](uint64_t kb_h, uint64_t ke_h, uint32_t) {
@@ -3318,6 +3526,8 @@ void attn_decode_chunked_avx2(ComputePool& pool, const float* q,
     if (q8_out) {
         q8_out->pq2_valid = false;
         q8_out->rl_valid = false;
+        q8_out->kq_rl_valid = false;
+        q8_out->nv_rl_valid = false;
     }
 
     pool.parallel_for_range(n_kv_heads, 1, [&](uint64_t kb_h, uint64_t ke_h, uint32_t) {
