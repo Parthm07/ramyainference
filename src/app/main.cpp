@@ -478,14 +478,30 @@ int cmd_run(int argc, char** argv) {
     return 0;
 }
 
+// llama-bench style depth (-d N): before each timed pp/tg run, N context tokens are prefilled
+// (untimed) so the measurement runs against an N-token KV cache.
+inline std::string depth_tag(int n_depth) {
+    return n_depth > 0 ? (" @ d" + std::to_string(n_depth)) : std::string();
+}
+
+template <class Model>
+bool bench_prefill_depth(Model& model, int n_depth, uint32_t vocab_mod) {
+    if (n_depth <= 0) return true;
+    std::vector<int32_t> toks(static_cast<size_t>(n_depth));
+    for (int i = 0; i < n_depth; ++i) toks[static_cast<size_t>(i)] = static_cast<int32_t>((1000 + 7 * i) % vocab_mod);
+    auto r = model.eval_tokens(toks.data(), toks.size(), 0, false);
+    if (!r) { std::fprintf(stderr, "depth prefill failed: %s\n", r.error().message.c_str()); return false; }
+    return true;
+}
+
 template <typename MeanFn>
 int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int reps,
                      uint32_t threads, uint32_t max_ctx, IsaTier max_isa,
                      Qwen35MemMode mem_mode, vk::GpuMode gpu_mode, bool use_mtp, bool profile,
                      uint32_t moe_cache_mb, uint32_t moe_cache_slots, bool moe_spec, bool moe_buffered,
-                     MeanFn&& mean_std) {
+                     int n_depth, MeanFn&& mean_std) {
     Qwen35RunConfig rcfg;
-    rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_prompt + n_gen + 64));
+    rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_depth + (std::max)(n_prompt, n_gen) + 64));
     rcfg.threads = threads;
     rcfg.max_isa = max_isa;
     rcfg.mem_mode = mem_mode;
@@ -522,21 +538,25 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
         if (ls.gpu_info != gpu0) std::printf("  [gpu] %s\n", ls.gpu_info.c_str());
         std::vector<double> tps_list;
         model.reset_timing();
+        const uint32_t pp_pos = static_cast<uint32_t>((std::max)(0, n_depth));
         for (int r = 0; r < reps; ++r) {
             model.reset_state();
+            if (!bench_prefill_depth(model, n_depth, 5000u)) return 1;
+            if (n_depth > 0) model.reset_timing();
             double t0 = now_ms();
-            if (auto er = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true); !er) return 1;
+            if (auto er = model.eval_tokens(pp_toks.data(), pp_toks.size(), pp_pos, true); !er) return 1;
             tps_list.push_back(1000.0 * n_prompt / (now_ms() - t0));
         }
+        const int pp_div = n_depth > 0 ? 1 : reps;
         auto [m, sd] = mean_std(tps_list);
-        std::printf("  pp%-5d : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, m, sd, 1000.0 * n_prompt / m);
+        std::printf("  pp%-5d%s : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, depth_tag(n_depth).c_str(), m, sd, 1000.0 * n_prompt / m);
         if (profile) {
             const auto& tm = model.timing();
             std::printf("    [pp prof/run] gdn=%.1f | attn=%.1f | ffn=%.1f (cmp=%.1f io=%.1f) | lm=%.1f | pin_L=%.1f | map_L=%.1f ms | pf=%llu\n",
-                        tm.decode_gdn_ms / reps, tm.decode_attn_ms / reps, tm.decode_ffn_ms / reps,
-                        tm.moe_compute_ms / reps, tm.moe_io_ms / reps,
-                        tm.decode_lm_head_ms / reps, tm.pin_layers_ms / reps, tm.map_layers_ms / reps,
-                        static_cast<unsigned long long>(tm.eval_page_faults / reps));
+                        tm.decode_gdn_ms / pp_div, tm.decode_attn_ms / pp_div, tm.decode_ffn_ms / pp_div,
+                        tm.moe_compute_ms / pp_div, tm.moe_io_ms / pp_div,
+                        tm.decode_lm_head_ms / pp_div, tm.pin_layers_ms / pp_div, tm.map_layers_ms / pp_div,
+                        static_cast<unsigned long long>(tm.eval_page_faults / pp_div));
             if (tm.moe_hits + tm.moe_misses > 0) {
                 const double hr = 100.0 * static_cast<double>(tm.moe_hits) / static_cast<double>(tm.moe_hits + tm.moe_misses);
                 std::printf("    [pp moe] hits=%llu misses=%llu (hit=%.1f%%)\n",
@@ -553,21 +573,23 @@ int run_qwen35_bench(const std::wstring& wpath, int n_prompt, int n_gen, int rep
         std::vector<double> tps_list;
         for (int r = 0; r < reps; ++r) {
             model.reset_state();
+            if (!bench_prefill_depth(model, n_depth, 5000u)) return 1;
+            if (n_depth > 0) model.reset_timing();
             int32_t cur = 9707;
             double t0 = now_ms();
             for (int step = 0; step < n_gen; ++step) {
-                if (auto er = model.eval_tokens(&cur, 1, static_cast<uint32_t>(step), true); !er) return 1;
+                if (auto er = model.eval_tokens(&cur, 1, static_cast<uint32_t>((std::max)(0, n_depth) + step), true); !er) return 1;
                 cur = static_cast<int32_t>(model.sample_greedy());
             }
             tps_list.push_back(1000.0 * n_gen / (now_ms() - t0));
         }
         auto [m, sd] = mean_std(tps_list);
-        std::printf("  tg%-5d : %8.2f +- %5.2f t/s  (%.2f ms/tok) [runs:", n_gen, m, sd, 1000.0 / m);
+        std::printf("  tg%-5d%s : %8.2f +- %5.2f t/s  (%.2f ms/tok) [runs:", n_gen, depth_tag(n_depth).c_str(), m, sd, 1000.0 / m);
         for (double v : tps_list) std::printf(" %.1f", v);
         std::printf("]\n");
         if (profile) {
             const auto& tm = model.timing();
-            const double d = static_cast<double>(reps * n_gen);
+            const double d = static_cast<double>((n_depth > 0 ? 1 : reps) * n_gen);
             std::printf("    [tg prof/tok] gdn=%.2f | attn=%.2f | ffn=%.2f (cmp=%.2f io=%.2f) | lm=%.2f | pin_L=%.2f | map_L=%.2f ms/tok | pf=%.0f/tok\n",
                         tm.decode_gdn_ms / d, tm.decode_attn_ms / d, tm.decode_ffn_ms / d,
                         tm.moe_compute_ms / d, tm.moe_io_ms / d,
@@ -593,6 +615,7 @@ int cmd_bench(int argc, char** argv) {
     int n_prompt = 512;
     int n_gen = 128;
     int reps = 3;
+    int n_depth = 0;
     uint32_t threads = 0;
     uint32_t max_ctx = 4096;
     bool profile = false;
@@ -612,6 +635,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "-p" && i + 1 < argc) n_prompt = std::atoi(argv[++i]);
         else if (a == "-n" && i + 1 < argc) n_gen = std::atoi(argv[++i]);
         else if (a == "-r" && i + 1 < argc) reps = std::atoi(argv[++i]);
+        else if (a == "-d" && i + 1 < argc) n_depth = (std::max)(0, std::atoi(argv[++i]));
         else if (a == "-t" && i + 1 < argc) threads = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--isa" && i + 1 < argc) max_isa = parse_isa_flag(argv[++i]);
@@ -627,7 +651,7 @@ int cmd_bench(int argc, char** argv) {
         else if (a == "--profile") profile = true;
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--moe-spec] [--mtp] [--profile]\n");
+        std::fprintf(stderr, "Usage: ramyainfer bench -m <model.packed|gguf> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--moe-cache-mb N] [--moe-spec] [--mtp] [--profile]\n");
         return 1;
     }
 
@@ -645,7 +669,7 @@ int cmd_bench(int argc, char** argv) {
     const std::string arch = detect_model_arch(wpath);
     if (is_inkling2_arch(arch)) {
         Inkling2RunConfig rcfg;
-        rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_prompt + n_gen + 64));
+        rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_depth + (std::max)(n_prompt, n_gen) + 64));
         rcfg.threads = threads;
         rcfg.max_isa = max_isa;
         rcfg.moe_cache_mb = moe_cache_mb;
@@ -680,17 +704,20 @@ int cmd_bench(int argc, char** argv) {
             model.reset_timing();
             for (int r = 0; r < reps; ++r) {
                 model.reset_kv();
+                if (!bench_prefill_depth(model, n_depth, vocab_mod)) return 1;
+                if (n_depth > 0) model.reset_timing();
                 double t0 = now_ms();
-                if (auto er = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true); !er) return 1;
+                if (auto er = model.eval_tokens(pp_toks.data(), pp_toks.size(), static_cast<uint32_t>(n_depth), true); !er) return 1;
                 tps_list.push_back(1000.0 * n_prompt / (now_ms() - t0));
             }
+            const int pp_div = n_depth > 0 ? 1 : reps;
             auto [m, sd] = mean_std(tps_list);
-            std::printf("  pp%-5d : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, m, sd, 1000.0 * n_prompt / m);
+            std::printf("  pp%-5d%s : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, depth_tag(n_depth).c_str(), m, sd, 1000.0 * n_prompt / m);
             if (profile) {
                 const auto& tm = model.timing();
                 std::printf("    [pp prof/run] embd=%.1f | attn=%.1f | ffn=%.1f (cmp=%.1f io=%.1f) | lm=%.1f ms\n",
-                            tm.embd_ms / reps, tm.attn_ms / reps, tm.ffn_ms / reps,
-                            tm.moe_compute_ms / reps, tm.moe_io_ms / reps, tm.lm_head_ms / reps);
+                            tm.embd_ms / pp_div, tm.attn_ms / pp_div, tm.ffn_ms / pp_div,
+                            tm.moe_compute_ms / pp_div, tm.moe_io_ms / pp_div, tm.lm_head_ms / pp_div);
                 if (tm.moe_hits + tm.moe_misses > 0) {
                     const double hr = 100.0 * static_cast<double>(tm.moe_hits) / static_cast<double>(tm.moe_hits + tm.moe_misses);
                     std::printf("    [pp moe] hits=%llu misses=%llu (hit=%.1f%%)\n",
@@ -707,21 +734,23 @@ int cmd_bench(int argc, char** argv) {
             std::vector<double> tps_list;
             for (int r = 0; r < reps; ++r) {
                 model.reset_kv();
+                if (!bench_prefill_depth(model, n_depth, vocab_mod)) return 1;
+                if (n_depth > 0) model.reset_timing();
                 int32_t cur = seed_tok;
                 double t0 = now_ms();
                 for (int step = 0; step < n_gen; ++step) {
-                    if (auto er = model.eval_tokens(&cur, 1, static_cast<uint32_t>(step), true); !er) return 1;
+                    if (auto er = model.eval_tokens(&cur, 1, static_cast<uint32_t>(n_depth + step), true); !er) return 1;
                     cur = static_cast<int32_t>(model.sample_greedy());
                 }
                 tps_list.push_back(1000.0 * n_gen / (now_ms() - t0));
             }
             auto [m, sd] = mean_std(tps_list);
-            std::printf("  tg%-5d : %8.2f +- %5.2f t/s  (%.2f ms/tok) [runs:", n_gen, m, sd, 1000.0 / m);
+            std::printf("  tg%-5d%s : %8.2f +- %5.2f t/s  (%.2f ms/tok) [runs:", n_gen, depth_tag(n_depth).c_str(), m, sd, 1000.0 / m);
             for (double v : tps_list) std::printf(" %.1f", v);
             std::printf("]\n");
             if (profile) {
                 const auto& tm = model.timing();
-                const double d = static_cast<double>(reps * n_gen);
+                const double d = static_cast<double>((n_depth > 0 ? 1 : reps) * n_gen);
                 const double hr = (tm.moe_hits + tm.moe_misses) > 0
                     ? (100.0 * static_cast<double>(tm.moe_hits) / static_cast<double>(tm.moe_hits + tm.moe_misses)) : 0.0;
                 const double shr = tm.moe_spec_issued > 0
@@ -736,11 +765,11 @@ int cmd_bench(int argc, char** argv) {
     }
     if (use_generic_engine(wpath, arch, force_generic)) {
         return run_qwen35_bench(wpath, n_prompt, n_gen, reps, threads, max_ctx, max_isa, mem_mode, gpu_mode, use_mtp, profile,
-                                moe_cache_mb, moe_cache_slots, moe_spec, moe_buffered, mean_std);
+                                moe_cache_mb, moe_cache_slots, moe_spec, moe_buffered, n_depth, mean_std);
     }
 
     Qwen3RunConfig rcfg;
-    rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_prompt + n_gen + 64));
+    rcfg.max_context = (std::max)(max_ctx, static_cast<uint32_t>(n_depth + (std::max)(n_prompt, n_gen) + 64));
     rcfg.threads = threads;
     rcfg.enable_timing = profile;
     rcfg.max_isa = max_isa;
@@ -774,19 +803,22 @@ int cmd_bench(int argc, char** argv) {
         std::vector<double> tps_list;
         for (int r = 0; r < reps; ++r) {
             model.reset_kv();
+            if (!bench_prefill_depth(model, n_depth, 5000u)) return 1;
+            if (n_depth > 0) model.reset_timing();
             double t0 = now_ms();
-            auto er = model.eval_tokens(pp_toks.data(), pp_toks.size(), 0, true);
+            auto er = model.eval_tokens(pp_toks.data(), pp_toks.size(), static_cast<uint32_t>(n_depth), true);
             if (!er) return 1;
             double dt = now_ms() - t0;
             tps_list.push_back(1000.0 * n_prompt / dt);
         }
+        const int pp_div = n_depth > 0 ? 1 : reps;
         auto [m, sd] = mean_std(tps_list);
-        std::printf("  pp%-5d : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, m, sd, 1000.0 * n_prompt / m);
+        std::printf("  pp%-5d%s : %8.2f +- %5.2f t/s  (%.2f ms)\n", n_prompt, depth_tag(n_depth).c_str(), m, sd, 1000.0 * n_prompt / m);
         if (profile) {
             const auto& tm = model.timing();
             std::printf("    [pp prof avg/run] embd=%.2f | qkv=%.2f | qkn+rope+kv=%.2f | attn=%.2f | o=%.2f | ffn=%.2f | lm=%.2f ms\n",
-                        tm.embd_ms / reps, tm.qkv_ms / reps, tm.qk_norm_rope_kv_ms / reps,
-                        tm.attn_ms / reps, tm.o_proj_ms / reps, tm.ffn_ms / reps, tm.lm_head_ms / reps);
+                        tm.embd_ms / pp_div, tm.qkv_ms / pp_div, tm.qk_norm_rope_kv_ms / pp_div,
+                        tm.attn_ms / pp_div, tm.o_proj_ms / pp_div, tm.ffn_ms / pp_div, tm.lm_head_ms / pp_div);
         }
     }
 
@@ -799,10 +831,12 @@ int cmd_bench(int argc, char** argv) {
         std::vector<double> tps_list;
         for (int r = 0; r < reps; ++r) {
             model.reset_kv();
+            if (!bench_prefill_depth(model, n_depth, 5000u)) return 1;
+            if (n_depth > 0) model.reset_timing();
             int32_t cur = 9707;
             double t0 = now_ms();
             for (int step = 0; step < n_gen; ++step) {
-                auto er = model.eval_tokens(&cur, 1, static_cast<uint32_t>(step), true);
+                auto er = model.eval_tokens(&cur, 1, static_cast<uint32_t>(n_depth + step), true);
                 if (!er) return 1;
                 cur = static_cast<int32_t>(model.sample_greedy());
             }
@@ -810,12 +844,12 @@ int cmd_bench(int argc, char** argv) {
             tps_list.push_back(1000.0 * n_gen / dt);
         }
         auto [m, sd] = mean_std(tps_list);
-        std::printf("  tg%-5d : %8.2f +- %5.2f t/s  (%.2f ms/tok) [runs:", n_gen, m, sd, 1000.0 / m);
+        std::printf("  tg%-5d%s : %8.2f +- %5.2f t/s  (%.2f ms/tok) [runs:", n_gen, depth_tag(n_depth).c_str(), m, sd, 1000.0 / m);
         for (double v : tps_list) std::printf(" %.1f", v);
         std::printf("]\n");
         if (profile) {
             const auto& tm = model.timing();
-            const double denom = static_cast<double>(reps * n_gen);
+            const double denom = static_cast<double>((n_depth > 0 ? 1 : reps) * n_gen);
             std::printf("    [tg prof ms/tok] embd=%.3f | qkv=%.3f | qkn+rope+kv=%.3f | attn=%.3f | o=%.3f | ffn=%.3f | lm=%.3f (total=%.3f)\n",
                         tm.embd_ms / denom, tm.qkv_ms / denom, tm.qk_norm_rope_kv_ms / denom,
                         tm.attn_ms / denom, tm.o_proj_ms / denom, tm.ffn_ms / denom, tm.lm_head_ms / denom,
@@ -1276,7 +1310,7 @@ int main(int argc, char** argv) {
                     "  bench-io <large_file>\n"
                     "  bench-hw\n"
                     "  run -m <model> [-p prompt] [-n max_tok] [-t threads] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--speculate] [--no-mtp] [--profile]\n"
-                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--mtp] [--profile]\n");
+                    "  bench -m <model> [-p 512] [-n 128] [-r 3] [-d 0] [-t 0] [--ctx 4096] [--isa auto|avx_vnni|avx2] [--mem-mode auto|ram|hybrid|stream] [--gpu auto|vk|off] [--mtp] [--profile]\n");
         return 0;
     }
     std::string cmd = argv[1];

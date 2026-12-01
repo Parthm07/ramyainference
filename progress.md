@@ -293,3 +293,18 @@ Qwen3.6-35B-A3B UD-Q4_K_M, healthy SSD (3.4 GB/s at 1 MiB), on AC, `tg64 -r 2`, 
 
 Inkling decode attention profile (per virtual layer, 48 per token): projections 0.70 ms, O-proj 0.30 ms, input mixing/control/norm 0.12 ms, conv/clip/KV 0.01 ms, attention core 0.03 ms. The projections and O-proj stream Q8_0 weights at ~30 and ~25 GB/s in the model; a standalone micro-benchmark (12 distinct layers, M=1) reproduces 31–47 GB/s, while one large 60 MB Q8_0 GEMV streams at 50–54 GB/s. Tried and rejected (no consistent gain, within run-to-run noise of ±20%): other P/E chunk sizes and E-core cutoffs, and guided (shrinking) chunk scheduling.
 
+### 2026-12-01 (night) — Prefill attention: correctness fix at chunk boundaries + fast path for GQA 4/8; `bench -d`
+
+- **Bug fixed:** in `attn_prefill_avx2`'s 8-head fast path (then only GQA 2, i.e. Qwen3-0.6B), a query row with no visible keys in a later 256-key chunk got `alpha = beta = 0`, zeroing its accumulated output. It triggers when a query block straddles a chunk boundary, i.e. when the prefill starts at a position that is not a multiple of 4 (continued multi-turn context). Measured error before the fix: max |diff| 0.065 (GQA 2, pos0 = 1, 300 tokens). New test in `test_slice2_kernels` [4]: prefill vs the scalar decode reference over GQA 2/4/8, head dims 128/256, pos0 in {0, 1, 3, 250}, 9 and 300 tokens; max diff now 1.2e-7.
+- **Speed:** the 8-head fast path now covers any block of 8 query heads (GQA 2 → 4 tokens, GQA 4 → 2 tokens, GQA 8 → 1 token), so Qwen3.5/3.6, Qwen3-8B and Qwen3-30B-A3B no longer fall back to the per-dot scalar path. Qwen3.5-0.8B `pp512 @ d4096`: attention 1214 → ~470 ms per run.
+- **`ramyainfer bench -d N`** (llama-bench semantics): N context tokens are prefilled untimed before every timed pp/tg run.
+
+Back-to-back vs `llama-bench b12669 -t 4 -dev none`, same `-d`:
+
+| Model | Test | Ours | llama.cpp |
+|---|---|---|---|
+| Qwen3.5-0.8B Q4_K_M | `pp512 @ d4096` | `353.64 ± 68.34`, `314.86 ± 16.78` (was `190–219` before the fast path) | `219.82 ± 0.10`, `233.03 ± 6.80` |
+| Qwen3.5-0.8B Q4_K_M | `tg32 @ d4096` | `49.34 ± 0.04` | `40.46 ± 1.68` |
+| Qwen3-0.6B Q8_0 | `pp512 / tg32 @ d4096` | `143.85 ± 2.75` / `31.47 ± 8.11` | `101.14 ± 1.78` / `14.76 ± 0.54` |
+| Qwen3-8B Q4_K_M | `pp512 / tg32 @ d2048` | `28.83 ± 5.40` / `6.24 ± 0.42` | `25.31 ± 0.03` / `5.51 ± 0.25` |
+

@@ -3723,7 +3723,9 @@ void attn_prefill_avx2(ComputePool& pool, const float* q_all,
             std::fill_n(acc_d, active_heads, 0.0f);
             std::fill_n(acc_o, active_heads * head_dim, 0.0f);
 
-            const bool fast8 = (active_heads == 8 && gqa == 2);
+            // 8 query heads per block (gqa 2 -> 4 tokens, gqa 4 -> 2 tokens, gqa 8 -> 1 token): each K/V row is
+            // loaded once and reused across all 8 heads from registers.
+            const bool fast8 = (active_heads == 8);
 
             for (size_t c = 0; c < n_chunks; ++c) {
                 const size_t t0 = c * kChunk;
@@ -3778,10 +3780,15 @@ void attn_prefill_avx2(ComputePool& pool, const float* q_all,
                             s6[ti] = sc47[2]; if (sc47[2] > m6) m6 = sc47[2];
                             s7[ti] = sc47[3]; if (sc47[3] > m7) m7 = sc47[3];
                         } else {
-                            if (t <= pos0 + tok0 + 0) { s0[ti] = sc03[0]; if (sc03[0] > m0) m0 = sc03[0]; s1[ti] = sc03[1]; if (sc03[1] > m1) m1 = sc03[1]; }
-                            if (t <= pos0 + tok0 + 1) { s2[ti] = sc03[2]; if (sc03[2] > m2) m2 = sc03[2]; s3[ti] = sc03[3]; if (sc03[3] > m3) m3 = sc03[3]; }
-                            if (t <= pos0 + tok0 + 2) { s4[ti] = sc47[0]; if (sc47[0] > m4) m4 = sc47[0]; s5[ti] = sc47[1]; if (sc47[1] > m5) m5 = sc47[1]; }
-                            if (t <= pos0 + tok0 + 3) { s6[ti] = sc47[2]; if (sc47[2] > m6) m6 = sc47[2]; s7[ti] = sc47[3]; if (sc47[3] > m7) m7 = sc47[3]; }
+                            // Causal edge: query head q belongs to token row q / gqa.
+                            const size_t lim = (t >= pos0 + tok0) ? (t - pos0 - tok0) : 0; // first row allowed to see t
+                            auto put = [&](float* s, float& m, float v, size_t q) {
+                                if (q / gqa >= lim) { s[ti] = v; if (v > m) m = v; }
+                            };
+                            put(s0, m0, sc03[0], 0); put(s1, m1, sc03[1], 1);
+                            put(s2, m2, sc03[2], 2); put(s3, m3, sc03[3], 3);
+                            put(s4, m4, sc47[0], 4); put(s5, m5, sc47[1], 5);
+                            put(s6, m6, sc47[2], 6); put(s7, m7, sc47[3], 7);
                         }
                     }
                     cm[0] = m0; cm[1] = m1; cm[2] = m2; cm[3] = m3;
@@ -3838,7 +3845,9 @@ void attn_prefill_avx2(ComputePool& pool, const float* q_all,
                 }
 
                 if (fast8) {
-                    float alpha[8]{}, beta[8]{};
+                    // A row with no visible keys in this chunk keeps its accumulator unchanged (alpha 1, beta 0;
+                    // its chunk output is 0 since its scores were zero-filled above).
+                    float alpha[8] = {1, 1, 1, 1, 1, 1, 1, 1}, beta[8]{};
                     for (size_t qidx = 0; qidx < 8; ++qidx) {
                         if (c == 0) {
                             acc_m[qidx] = cm[qidx];

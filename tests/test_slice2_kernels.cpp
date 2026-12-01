@@ -286,8 +286,46 @@ int main() {
             CHECK(q8_dir.qs == q8_sep.qs && q8_dir.dx == q8_sep.dx && q8_dir.xsum128 == q8_sep.xsum128,
                   "direct q8_out attention mismatch vs separate prepare_q8_activations");
         }
-        std::printf("[4] PASS: Attention decode (1==4 threads, gqa=2 & gqa=4, direct-q8, diff=%.2e) & prefill (diff=%.2e)\n",
-                    max_diff, max_pd);
+        // Prefill vs scalar decode reference across GQA 2/4/8, unaligned start positions (pos0 % 4 != 0,
+        // i.e. continued multi-turn context) and query blocks straddling the 256-key chunk boundary.
+        float max_pg = 0.0f;
+        {
+            struct Cfg { size_t nq, nkv, hd; };
+            const Cfg cfgs[] = {{16, 8, 128}, {16, 4, 128}, {16, 2, 256}, {8, 2, 256}};
+            const size_t pos0s[] = {0, 1, 3, 250};
+            const size_t ntoks[] = {9, 300};
+            const size_t ms = 640;
+            for (const Cfg& c : cfgs) {
+                std::vector<uint16_t> kc2(c.nkv * ms * c.hd), vc2(c.nkv * ms * c.hd);
+                for (auto& v : kc2) v = fp32_to_bf16(dist(rng));
+                for (auto& v : vc2) v = fp32_to_bf16(dist(rng));
+                const float sc2 = 1.0f / std::sqrt(static_cast<float>(c.hd));
+                for (size_t p0 : pos0s) {
+                    for (size_t nt : ntoks) {
+                        std::vector<float> qa(nt * c.nq * c.hd), po(nt * c.nq * c.hd), ref(c.nq * c.hd);
+                        for (float& v : qa) v = dist(rng);
+                        attn_prefill_avx2(p4, qa.data(), kc2.data(), vc2.data(), po.data(),
+                                          nt, p0, c.nq, c.nkv, c.hd, ms, sc2);
+                        float worst = 0.0f;
+                        for (size_t t = 0; t < nt; ++t) {
+                            attn_decode_chunked_ref(qa.data() + t * c.nq * c.hd, kc2.data(), vc2.data(), ref.data(),
+                                                    c.nq, c.nkv, c.hd, ms, p0 + t + 1, sc2);
+                            for (size_t i = 0; i < c.nq * c.hd; ++i) {
+                                worst = (std::max)(worst, std::fabs(ref[i] - po[t * c.nq * c.hd + i]));
+                            }
+                        }
+                        if (!(worst < 1e-5f)) {
+                            std::fprintf(stderr, "prefill mismatch: nq=%zu nkv=%zu hd=%zu pos0=%zu n_tok=%zu max_diff=%.3g\n",
+                                         c.nq, c.nkv, c.hd, p0, nt, worst);
+                        }
+                        CHECK(worst < 1e-5f, "attn_prefill_avx2 mismatch vs scalar reference (GQA / unaligned pos0 / chunk straddle)");
+                        max_pg = (std::max)(max_pg, worst);
+                    }
+                }
+            }
+        }
+        std::printf("[4] PASS: Attention decode (1==4 threads, gqa=2 & gqa=4, direct-q8, diff=%.2e) & prefill (diff=%.2e; gqa 2/4/8 unaligned diff=%.2e)\n",
+                    max_diff, max_pd, max_pg);
     }
 
     // 5. RMSNorm, RoPE NeoX, and fused FFN SwiGLU checks
