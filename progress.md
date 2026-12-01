@@ -354,3 +354,10 @@ Not yet verified: kernel correctness and speed on a real NVIDIA GPU (none on the
 Bonsai 27B PTQ1_0, 160-token decode (one run each): T=1 5.18 / 6.41 t/s (spec off / MTP), T=2 4.10 / 4.88, T=3 MTP 4.03. MTP acceptance unchanged under the loop (104/194 vs 105/191).
 GSM8K-style x6 (greedy, thinking): 6/6 at T=1, 2, 3; mean thinking tokens 139 / 135 / 152 — not discriminative.
 
+### 2026-12-02 — Adapter authors' tuned MTP head (`--mtp-head`)
+
+- Loads HF-layout MTP heads (`mtp.fc`, `mtp.layers.0.*`, `mtp.norm`, `mtp.pre_fc_norm_*`; BF16/F16/F32) in place of blk.N: matrices -> Q8_0 row panels, norms -> F32 with +1 folded when zero-centered (same >5%-negative probe as the authors' mlx-serve plugin), pinned in RAM. Seeded with the pre-output-norm hidden state (the authors' `mtp_pre_norm` default; llama.cpp's GGUF MTP uses post-norm), `--mtp-postnorm` to flip. `model-mtp.safetensors` SHA-256 matches the published sum.
+- Test 1g: replacement head (pre- and post-norm, folded and unfolded norms) keeps speculation lossless at T=2,3.
+- Bonsai 27B PTQ1_0, 200-token reasoning decode, one run each: T=2 + Bonsai MTP 127/257 accepted; tuned head 118/281 (pre-norm) and 121/275 (post-norm), 4.74 / 4.81 t/s; T=1 + tuned head 117/290 vs Bonsai MTP 127/264. The tuned head (calibrated on full-precision Qwen3.8 states) is worse than Bonsai's own ternary head on Bonsai, and each draft step reads 451 MB instead of a ternary layer, so it stays opt-in.
+- Repeated alternating runs (Bonsai MTP): T=2 MTP 4.76 / 4.79 t/s, T=2 no-spec 3.58 / 3.81, T=1 MTP 7.11 / 5.59 (thermal variance on this laptop is +-15%; an earlier single T=2 MTP reading of 6.21 t/s was an outlier).
+

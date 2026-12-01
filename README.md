@@ -141,6 +141,8 @@ Measured on this laptop (Ternary-Bonsai-2.5-27B PTQ1_0, `v3.1/ckpt_200`, 160-tok
 | looped T=2 | 4.10 t/s (~99% of the T=1 x 0.8 layer-count ceiling) | 4.88 t/s |
 | looped T=3 | — | 4.03 t/s |
 
+`--mtp-head <model-mtp.safetensors>` loads the adapter authors' calibrated BF16 MTP head in place of the model's own (stored as Q8_0, zero-centered norms detected and folded, seeded with the pre-output-norm hidden state like their plugin; `--mtp-postnorm` flips that). On Bonsai it is **not** better than Bonsai's own ternary MTP head (T=2: 42-44% vs 49% draft acceptance, 4.7-4.8 vs 4.8 t/s; it was calibrated on full-precision Qwen3.8), so Bonsai keeps its own head by default; the tuned head is meant for 8-bit/BF16 Qwen3.8 bases.
+
 Quality: on 6 GSM8K-style problems all of T=1/2/3 scored 6/6 with similar thinking length (139 / 135 / 152 tokens) — too easy to separate them; the adapter's published gains are on hard sets (AIME, LiveCodeBench). Teacher-forced NLL on a reasoning passage: 0.7476 (T=1) -> 0.7389 (T=2).
 
 ---

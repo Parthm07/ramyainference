@@ -92,6 +92,10 @@ struct Qwen35RunConfig {
     std::wstring  loop_adapter;
     uint32_t      loop_passes = 0;       // T; 0 = 3 when an adapter is given (the adapter authors' default)
     float         loop_cd_omega = -1.0f; // LoopCD-Hidden extrapolation; < 0 = 0.15 when T >= 2, 0 disables
+    // Replacement MTP (NextN) head in HF safetensors layout (mtp.fc, mtp.layers.0.*, mtp.norm, mtp.pre_fc_norm_*),
+    // e.g. the Looped Qwen3.8-27B authors' calibrated BF16 head (model-mtp.safetensors). Stored as Q8_0.
+    std::wstring  mtp_head;
+    bool          mtp_head_prenorm = true; // seed it with the pre-output-norm hidden state (the authors' convention)
 };
 
 struct Qwen35TensorRef {
@@ -443,6 +447,11 @@ private:
     bool cur_gated_ = false;
     uint32_t cur_pidx_ = 0, cur_ridx_ = 0;
     std::vector<float> loop_anchor_, loop_prev_, loop_prev2_, ffn_gate_buf_;
+    // Replacement MTP head storage + seeding convention
+    std::vector<std::vector<uint8_t>> mtp_head_store_;
+    bool mtp_prenorm_ = false;          // MTP seed = pre-output-norm hidden (true) or post-norm (false)
+    std::vector<float> mtp_seed_h_;     // hidden state that seeds the next MTP draft (last evaluated row)
+    Result<void> load_mtp_head(const std::wstring& path);
     int32_t kv_slot(uint32_t il) const {
         return cur_pass_ == 0 ? layer_kv_idx_[il] : loop_kv_idx_[size_t(cur_pass_) * cfg_.n_layer_all + il];
     }

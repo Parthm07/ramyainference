@@ -1,4 +1,5 @@
 #include "models/qwen35.hpp"
+#include "core/safetensors.hpp"
 #include "core/sampling.hpp"
 #include "kernels/ref_kernels.hpp"
 #include "kernels/kquant.hpp"
@@ -15,9 +16,18 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <unordered_set>
 
 namespace winfer {
+
+namespace {
+std::string posix_name_of(const std::wstring& p) {
+    std::string out;
+    for (wchar_t c : std::filesystem::path(p).filename().wstring()) out.push_back(c < 128 ? static_cast<char>(c) : '?');
+    return out;
+}
+} // namespace
 
 namespace {
 
@@ -1167,6 +1177,15 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     }
     // Q8_0 activations are only needed if some matmul that reads the shared batch is not a K-quant
     // (ssm_alpha/beta read their own batch unless fused with an identically typed attn_qkv).
+    mtp_prenorm_ = false;
+    if (!cfg.mtp_head.empty()) {
+        if (!cfg_.has_mtp || !load_stats_.mtp_loaded) {
+            return fail("--mtp-head needs a model with an MTP (NextN) layer loaded (do not pass --no-mtp)");
+        }
+        if (auto r = load_mtp_head(cfg.mtp_head); !r) return r.error();
+        mtp_prenorm_ = cfg.mtp_head_prenorm;
+    }
+    mtp_seed_h_.assign(cfg_.n_embd, 0.0f);
     {
         bool need_q80 = false;
         auto q80 = [&](const Qwen35TensorRef& r) {
@@ -2271,8 +2290,12 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
         capture_h->resize(n_tokens * E);
         rmsnorm_batch_f32(pool_, hidden_.data(), onw, capture_h->data(), n_tokens, E, cfg_.rms_eps);
         std::memcpy(last_h_.data(), capture_h->data() + (n_tokens - 1) * E, E * sizeof(float));
+        if (mtp_prenorm_) std::memcpy(capture_h->data(), hidden_.data(), n_tokens * E * sizeof(float));
     } else if (compute_logits) {
         rmsnorm_f32_avx2(hidden_.data() + (n_tokens - 1) * E, onw, last_h_.data(), E, cfg_.rms_eps);
+    }
+    if (capture_h || compute_logits) {
+        std::memcpy(mtp_seed_h_.data(), mtp_prenorm_ ? hidden_.data() + (n_tokens - 1) * E : last_h_.data(), E * sizeof(float));
     }
 
     if (compute_logits && output_w_.ptr) {
@@ -2286,6 +2309,141 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
             timing_.eval_page_faults += (pmc.PageFaultCount - pf0);
         }
     }
+    return {};
+}
+
+// Replacement MTP head from HF-layout safetensors (BF16/F16/F32). Matrices -> Q8_0 P_ROWPANEL8 (GGUF Q8_0 rounding),
+// norms -> F32 (with +1 folded in when stored zero-centered, detected like the Looped-Qwen3.8 mlx-serve plugin:
+// > 5% negative values in the probe norms).
+Result<void> Qwen35Model::load_mtp_head(const std::wstring& path) {
+    auto sf = SafetensorsFile::open(path);
+    if (!sf) return fail("--mtp-head: " + sf.error().message);
+    std::map<std::string, const SafetensorInfo*, std::less<>> by;
+    for (const auto& t : sf->tensors) by[t.name] = &t;
+    std::string pfx = by.count("language_model.mtp.fc.weight") ? "language_model.mtp." : "mtp.";
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return fail("--mtp-head: cannot open file");
+    struct Closer { HANDLE h; ~Closer() { CloseHandle(h); } } closer{fh};
+
+    auto read_f32 = [&](const std::string& leaf, std::vector<uint64_t> want, std::vector<float>& out) -> Result<void> {
+        auto it = by.find(pfx + leaf);
+        if (it == by.end()) return fail("--mtp-head: missing " + pfx + leaf);
+        const SafetensorInfo& ti = *it->second;
+        if (ti.shape != want) return fail("--mtp-head: " + leaf + " has an unexpected shape for this model");
+        uint64_t n = 1;
+        for (auto d : want) n *= d;
+        const size_t esz = (ti.dtype == "F32") ? 4 : (ti.dtype == "BF16" || ti.dtype == "F16") ? 2 : 0;
+        if (esz == 0 || ti.byte_size != n * esz) return fail("--mtp-head: " + leaf + " dtype " + ti.dtype + " not supported");
+        std::vector<uint8_t> raw(ti.byte_size);
+        LARGE_INTEGER off{};
+        off.QuadPart = static_cast<LONGLONG>(ti.data_offset);
+        if (!SetFilePointerEx(fh, off, nullptr, FILE_BEGIN)) return fail("--mtp-head: seek failed");
+        for (uint64_t done = 0; done < raw.size();) {
+            DWORD got = 0;
+            const DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(raw.size() - done, 64ull << 20));
+            if (!ReadFile(fh, raw.data() + done, chunk, &got, nullptr) || got == 0) return fail("--mtp-head: read failed");
+            done += got;
+        }
+        out.resize(n);
+        if (esz == 4) {
+            std::memcpy(out.data(), raw.data(), n * 4);
+        } else if (ti.dtype == "BF16") {
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(raw.data());
+            for (uint64_t i = 0; i < n; ++i) { const uint32_t u = uint32_t(p[i]) << 16; std::memcpy(&out[i], &u, 4); }
+        } else {
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(raw.data());
+            for (uint64_t i = 0; i < n; ++i) out[i] = fp16_to_fp32(p[i]);
+        }
+        return {};
+    };
+
+    const uint64_t E = cfg_.n_embd, F = cfg_.n_ff, D = cfg_.head_dim;
+    const uint64_t qd = uint64_t(cfg_.n_head) * D, kvd = uint64_t(cfg_.n_head_kv) * D;
+    auto& L = layers_[cfg_.n_layer];
+
+    // Zero-centered ("delta") norm detection on the probe norms.
+    bool fold = false;
+    for (const char* leaf : {"layers.0.input_layernorm.weight", "layers.0.self_attn.q_norm.weight", "norm.weight"}) {
+        std::vector<float> v;
+        const uint64_t n = std::string_view(leaf).find("q_norm") != std::string_view::npos ? D : E;
+        if (auto r = read_f32(leaf, {n}, v); !r) return r;
+        size_t neg = 0;
+        for (float x : v) neg += (x < 0.0f);
+        if (double(neg) / double(v.size()) > 0.05) fold = true;
+    }
+
+    auto put_norm = [&](const char* leaf, uint64_t n, Qwen35TensorRef& ref) -> Result<void> {
+        std::vector<float> v;
+        if (auto r = read_f32(leaf, {n}, v); !r) return r;
+        if (fold) for (float& x : v) x += 1.0f;
+        mtp_head_store_.emplace_back(n * 4);
+        std::memcpy(mtp_head_store_.back().data(), v.data(), n * 4);
+        ref = Qwen35TensorRef{};
+        ref.type = GGMLType::F32;
+        ref.cols = n;
+        ref.rows = 1;
+        ref.ptr = mtp_head_store_.back().data();
+        ref.bytes = n * 4;
+        ref.layer = cfg_.n_layer;
+        return {};
+    };
+    auto put_matrix = [&](const char* leaf, uint64_t rows, uint64_t cols, Qwen35TensorRef& ref) -> Result<void> {
+        if (cols % 32) return fail(std::string("--mtp-head: ") + leaf + " width is not a multiple of 32");
+        std::vector<float> w;
+        if (auto r = read_f32(leaf, {rows, cols}, w); !r) return r;
+        const uint64_t nkb = cols / 32;
+        std::vector<BlockQ8_0> raw(rows * nkb);
+        for (uint64_t r = 0; r < rows; ++r) {
+            for (uint64_t kb = 0; kb < nkb; ++kb) {
+                const float* x = w.data() + r * cols + kb * 32;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) amax = (std::max)(amax, std::fabs(x[i]));
+                const float d = amax / 127.0f;
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                BlockQ8_0& b = raw[r * nkb + kb];
+                b.d = fp32_to_fp16(d);
+                for (int i = 0; i < 32; ++i) b.qs[i] = static_cast<int8_t>(std::lround(x[i] * id));
+            }
+        }
+        const uint64_t pb = rowpanel8_packed_bytes(GGMLType::Q8_0, cols, rows);
+        mtp_head_store_.emplace_back(pb);
+        pack_rowpanel8(reinterpret_cast<const uint8_t*>(raw.data()), mtp_head_store_.back().data(), cols, rows, GGMLType::Q8_0);
+        ref = Qwen35TensorRef{};
+        ref.type = GGMLType::Q8_0;
+        ref.pack_type = P_ROWPANEL8;
+        ref.cols = cols;
+        ref.rows = rows;
+        ref.ptr = mtp_head_store_.back().data();
+        ref.bytes = pb;
+        ref.layer = cfg_.n_layer;
+        return {};
+    };
+
+    mtp_head_store_.clear();
+    mtp_head_store_.reserve(32);
+    if (auto r = put_matrix("fc.weight", E, 2 * E, L.nextn_eh_proj); !r) return r;
+    if (auto r = put_norm("pre_fc_norm_embedding.weight", E, L.nextn_enorm); !r) return r;
+    if (auto r = put_norm("pre_fc_norm_hidden.weight", E, L.nextn_hnorm); !r) return r;
+    if (auto r = put_norm("norm.weight", E, L.nextn_shared_head_norm); !r) return r;
+    if (auto r = put_norm("layers.0.input_layernorm.weight", E, L.attn_norm); !r) return r;
+    if (auto r = put_norm("layers.0.post_attention_layernorm.weight", E, L.post_attention_norm); !r) return r;
+    if (auto r = put_norm("layers.0.self_attn.q_norm.weight", D, L.attn_q_norm); !r) return r;
+    if (auto r = put_norm("layers.0.self_attn.k_norm.weight", D, L.attn_k_norm); !r) return r;
+    if (auto r = put_matrix("layers.0.self_attn.q_proj.weight", 2 * qd, E, L.attn_q); !r) return r;
+    if (auto r = put_matrix("layers.0.self_attn.k_proj.weight", kvd, E, L.attn_k); !r) return r;
+    if (auto r = put_matrix("layers.0.self_attn.v_proj.weight", kvd, E, L.attn_v); !r) return r;
+    if (auto r = put_matrix("layers.0.self_attn.o_proj.weight", E, qd, L.attn_output); !r) return r;
+    if (auto r = put_matrix("layers.0.mlp.gate_proj.weight", F, E, L.ffn_gate); !r) return r;
+    if (auto r = put_matrix("layers.0.mlp.up_proj.weight", F, E, L.ffn_up); !r) return r;
+    if (auto r = put_matrix("layers.0.mlp.down_proj.weight", E, F, L.ffn_down); !r) return r;
+    L.nextn_shared_head = Qwen35TensorRef{}; // logits through the model's own LM head
+    L.is_moe = false;
+    // The head lives in RAM now: never stream/rebind blk.N from the file again.
+    layer_groups_[cfg_.n_layer].residency = LayerResidency::PinnedHot;
+    uint64_t bytes = 0;
+    for (const auto& b : mtp_head_store_) bytes += b.size();
+    std::fprintf(stderr, "[mtp-head] replaced blk.%u with %s (%.0f MiB as Q8_0%s)\n", cfg_.n_layer,
+                 posix_name_of(path).c_str(), bytes / 1048576.0, fold ? ", +1 folded into zero-centered norms" : "");
     return {};
 }
 
@@ -2438,8 +2596,10 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
 
     std::memcpy(last_h_.data(), h_all.data() + (out_accepted - 1) * E, E * sizeof(float));
     std::memcpy(logits_buf_.data(), logits_all.data() + (out_accepted - 1) * cfg_.vocab_size, cfg_.vocab_size * sizeof(float));
+    const std::vector<float>& h_mtp = mtp_prenorm_ ? hidden_ : h_all; // pre- or post-output-norm rows
+    std::memcpy(mtp_seed_h_.data(), h_mtp.data() + (out_accepted - 1) * E, E * sizeof(float));
     if (out_h_accepted) {
-        out_h_accepted->assign(h_all.begin(), h_all.begin() + static_cast<ptrdiff_t>(out_accepted * E));
+        out_h_accepted->assign(h_mtp.begin(), h_mtp.begin() + static_cast<ptrdiff_t>(out_accepted * E));
     }
     return {};
 }
@@ -2639,7 +2799,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
             }
             // Anchor step at mtp_kv_pos_ == pos - 1: (tok = next_tok, h = last_h_) -> d_1
             int32_t cur_tok = next_tok;
-            std::vector<float> cur_h = last_h_;
+            std::vector<float> cur_h = mtp_seed_h_;
             for (size_t step = 0; step < max_mtp_d && (mtp_kv_pos_ < run_cfg_.max_context); ++step) {
                 const double mt0 = qpc_now_ms(qpf);
                 if (auto r = mtp_catchup_and_step(&cur_tok, cur_h.data(), 1, mtp_kv_pos_, true); !r) {
@@ -2659,7 +2819,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
         if (draft.empty() || pos + 1 + draft.size() > run_cfg_.max_context) {
             if (use_mtp_spec && !anchored_mtp) {
                 mtp_pending_toks.push_back(next_tok);
-                mtp_pending_hs.insert(mtp_pending_hs.end(), last_h_.begin(), last_h_.end());
+                mtp_pending_hs.insert(mtp_pending_hs.end(), mtp_seed_h_.begin(), mtp_seed_h_.end());
             } else if (use_mtp_spec && anchored_mtp) {
                 mtp_kv_pos_ = pos;
             }
@@ -2687,7 +2847,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
         batch.insert(batch.end(), draft.begin(), draft.end());
 
         std::vector<float> pre_last_h;
-        if (use_mtp_spec && !anchored_mtp) pre_last_h = last_h_;
+        if (use_mtp_spec && !anchored_mtp) pre_last_h = mtp_seed_h_;
 
         size_t accepted = 0;
         std::vector<int32_t> preds;

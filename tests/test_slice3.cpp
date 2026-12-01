@@ -631,10 +631,49 @@ bool test_looped_variant(bool stock) {
         }
         CHECK(off == on, "looped: speculative decoding is not lossless");
         CHECK(off == single.toks, "looped: generate() != strict 1-by-1 decoding");
+
+        // Replacement MTP head (HF layout, F32; zero-centered norms in the stock variant to exercise +1 folding),
+        // seeded pre-norm and post-norm: drafting changes, output must not.
+        const auto head_path = tmp_dir / "mtp_head.safetensors";
+        {
+            SynthSafetensors hs;
+            std::mt19937 hr(9);
+            auto rnd = [&](size_t n, float sc) { std::vector<float> v(n); std::uniform_real_distribution<float> d(-sc, sc); for (auto& x : v) x = d(hr); return v; };
+            auto nrm = [&](size_t n) { std::vector<float> v(n); std::uniform_real_distribution<float> d(stock ? -0.2f : 0.8f, stock ? 0.2f : 1.2f); for (auto& x : v) x = d(hr); return v; };
+            hs.add("mtp.fc.weight", {E, 2 * E}, rnd(size_t(E) * 2 * E, 0.03f));
+            hs.add("mtp.pre_fc_norm_embedding.weight", {E}, nrm(E));
+            hs.add("mtp.pre_fc_norm_hidden.weight", {E}, nrm(E));
+            hs.add("mtp.norm.weight", {E}, nrm(E));
+            hs.add("mtp.layers.0.input_layernorm.weight", {E}, nrm(E));
+            hs.add("mtp.layers.0.post_attention_layernorm.weight", {E}, nrm(E));
+            hs.add("mtp.layers.0.self_attn.q_norm.weight", {D}, nrm(D));
+            hs.add("mtp.layers.0.self_attn.k_norm.weight", {D}, nrm(D));
+            hs.add("mtp.layers.0.self_attn.q_proj.weight", {2 * H * D, E}, rnd(size_t(2 * H * D) * E, 0.03f));
+            hs.add("mtp.layers.0.self_attn.k_proj.weight", {Hkv * D, E}, rnd(size_t(Hkv * D) * E, 0.03f));
+            hs.add("mtp.layers.0.self_attn.v_proj.weight", {Hkv * D, E}, rnd(size_t(Hkv * D) * E, 0.03f));
+            hs.add("mtp.layers.0.self_attn.o_proj.weight", {E, H * D}, rnd(size_t(E) * H * D, 0.03f));
+            hs.add("mtp.layers.0.mlp.gate_proj.weight", {FF, E}, rnd(size_t(FF) * E, 0.03f));
+            hs.add("mtp.layers.0.mlp.up_proj.weight", {FF, E}, rnd(size_t(FF) * E, 0.03f));
+            hs.add("mtp.layers.0.mlp.down_proj.weight", {E, FF}, rnd(size_t(E) * FF, 0.03f));
+            CHECK(hs.write(head_path), "write synthetic MTP head");
+        }
+        for (bool prenorm : {true, false}) {
+            Qwen35RunConfig hc = cfg;
+            hc.mtp_head = head_path.wstring();
+            hc.mtp_head_prenorm = prenorm;
+            Qwen35Model hm;
+            auto hl = hm.load(gguf_path, hc);
+            CHECK(static_cast<bool>(hl), hl ? "" : hl.error().message.c_str());
+            std::vector<int32_t> h_on;
+            auto hg = hm.generate_greedy(prompt, 11, true, [&](int32_t t) { h_on.push_back(t); });
+            CHECK(static_cast<bool>(hg), "generate with replacement MTP head failed");
+            CHECK(hg->spec_mtp_drafted > 0, "replacement MTP head produced no drafts");
+            CHECK(h_on == off, "replacement MTP head: speculative output != non-speculative");
+        }
     }
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
-    std::printf("  PASS (zero adapter == stock at T=2,3; random adapter: chunked prefill == 1-by-1 == MTP/suffix speculative at T=2,3)\n");
+    std::printf("  PASS (zero adapter == stock at T=2,3; random adapter: chunked prefill == 1-by-1 == MTP/suffix speculative at T=2,3, incl. replacement MTP head pre/post-norm)\n");
     return true;
 }
 

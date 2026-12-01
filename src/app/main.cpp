@@ -286,7 +286,11 @@ struct LoopCli {
     std::wstring adapter;
     uint32_t passes = 0;
     float omega = -1.0f;
+    std::wstring mtp_head;
+    bool mtp_prenorm = true;
     bool parse(const std::string& a, int& i, int argc, char** argv) {
+        if (a == "--mtp-head" && i + 1 < argc) { mtp_head = utf8_to_wide(argv[++i]); return true; }
+        if (a == "--mtp-postnorm") { mtp_prenorm = false; return true; }
         if (a == "--loop-adapter" && i + 1 < argc) { adapter = utf8_to_wide(argv[++i]); return true; }
         if (a == "--loop" && i + 1 < argc) { passes = static_cast<uint32_t>(std::atoi(argv[++i])); return true; }
         if (a == "--loop-cd" && i + 1 < argc) { omega = static_cast<float>(std::atof(argv[++i])); return true; }
@@ -296,6 +300,8 @@ struct LoopCli {
         rc.loop_adapter = adapter;
         rc.loop_passes = passes;
         rc.loop_cd_omega = omega;
+        rc.mtp_head = mtp_head;
+        rc.mtp_head_prenorm = mtp_prenorm;
     }
 };
 LoopCli g_loop_cli;
