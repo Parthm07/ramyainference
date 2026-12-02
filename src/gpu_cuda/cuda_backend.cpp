@@ -80,6 +80,12 @@ Result<void> CudaBackend::init() {
         shutdown();
         return fail(msg);
     }
+    const CUresult lr2 = api_->cuModuleLoadDataEx(&mod_decode_, kPtx_decode, 2, opts, vals);
+    if (lr2 != CUDA_SUCCESS) {
+        const std::string msg = "cuda: PTX JIT (decode) failed: " + error_string(*api_, lr2) + " " + err_log.data();
+        shutdown();
+        return fail(msg);
+    }
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemm_, mod_, "q8p8_gemm"), "get q8p8_gemm"); !r) return r;
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemv_, mod_, "q8p8_gemv"), "get q8p8_gemv"); !r) return r;
     if (auto r = check(api_->cuModuleGetFunction(&fn_f32_gemm_, mod_, "f32_gemm"), "get f32_gemm"); !r) return r;
@@ -87,13 +93,35 @@ Result<void> CudaBackend::init() {
     if (auto r = check(api_->cuEventCreate(&ev0_, 0), "cuEventCreate"); !r) return r;
     if (auto r = check(api_->cuEventCreate(&ev1_, 0), "cuEventCreate"); !r) return r;
 
+    recompute_cache_budget();
+    ready_ = true;
+    return {};
+}
+
+void CudaBackend::recompute_cache_budget() {
+    clear_weight_cache();
     size_t free_b = 0, total_b = 0;
     api_->cuMemGetInfo(&free_b, &total_b);
     // Weight cache may use free VRAM minus a reserve for activations, the display and other processes.
     const uint64_t reserve = std::max<uint64_t>(512ull << 20, total_b / 10);
     cache_budget_ = free_b > reserve ? free_b - reserve : 0;
-    ready_ = true;
-    return {};
+}
+
+Result<CUfunction> CudaBackend::function(const char* name) const {
+    CUfunction f = nullptr;
+    for (CUmodule m : {mod_, mod_decode_}) {
+        if (m && api_->cuModuleGetFunction(&f, m, name) == CUDA_SUCCESS && f) return f;
+    }
+    return fail(std::string("cuda: kernel not found: ") + name);
+}
+
+void CudaBackend::register_external_weight(const void* host, CUdeviceptr dev, size_t bytes) {
+    external_[host] = DevBuf{dev, bytes};
+}
+
+void CudaBackend::drop_external_weights() {
+    external_.clear();
+    if (api_ && ctx_) recompute_cache_budget();
 }
 
 void CudaBackend::shutdown() {
@@ -114,6 +142,9 @@ void CudaBackend::shutdown() {
     stream_ = nullptr;
     if (mod_) api_->cuModuleUnload(mod_);
     mod_ = nullptr;
+    if (mod_decode_) api_->cuModuleUnload(mod_decode_);
+    mod_decode_ = nullptr;
+    external_.clear();
     if (ctx_) api_->cuDevicePrimaryCtxRelease(dev_);
     ctx_ = nullptr;
     ready_ = false;
@@ -157,6 +188,7 @@ void CudaBackend::clear_weight_cache() {
 }
 
 Result<CUdeviceptr> CudaBackend::weight_on_device(const void* host, size_t bytes, bool static_weight) {
+    if (auto ex = external_.find(host); ex != external_.end() && ex->second.bytes == bytes) return ex->second.ptr;
     if (static_weight) {
         auto it = cache_.find(host);
         if (it != cache_.end() && it->second.buf.bytes == bytes) {

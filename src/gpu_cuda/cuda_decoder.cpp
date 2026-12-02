@@ -1,0 +1,328 @@
+#include "gpu_cuda/cuda_decoder.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
+
+namespace winfer::cuda {
+
+namespace {
+size_t q8p8_bytes(uint32_t rows, uint32_t cols) { return size_t(rows) * (cols / 32) * 34; }
+} // namespace
+
+CudaDenseDecoder::~CudaDenseDecoder() {
+    shutdown();
+}
+
+Result<void> CudaDenseDecoder::check(CUresult r, const char* what) const {
+    if (r == CUDA_SUCCESS) return {};
+    return fail(std::string("cuda decode: ") + what + " failed: " + error_string(*api_, r));
+}
+
+Result<void> CudaDenseDecoder::supports(const DenseDecoderDesc& d) {
+    if (d.n_layer == 0 || d.layers.size() != d.n_layer) return fail("cuda decode: bad layer count");
+    if (d.head_dim != 64 && d.head_dim != 128 && d.head_dim != 256) return fail("cuda decode: head_dim must be 64/128/256");
+    if (d.n_kv == 0 || d.n_head % d.n_kv != 0) return fail("cuda decode: n_head must be a multiple of n_kv");
+    if (d.n_embd % 32 || d.n_ff % 32 || (d.n_head * d.head_dim) % 32) return fail("cuda decode: dims must be multiples of 32");
+    if (!d.rope_inv_freq || !d.output_norm || !d.lm_head) return fail("cuda decode: missing tensors");
+    if (d.max_ctx == 0) return fail("cuda decode: max_ctx is 0");
+    return {};
+}
+
+uint64_t CudaDenseDecoder::vram_bytes(const DenseDecoderDesc& d) {
+    const uint64_t q_dim = uint64_t(d.n_head) * d.head_dim, kv_dim = uint64_t(d.n_kv) * d.head_dim;
+    uint64_t per_layer = q8p8_bytes(uint32_t(q_dim + 2 * kv_dim), d.n_embd) + q8p8_bytes(d.n_embd, uint32_t(q_dim)) +
+                         q8p8_bytes(2 * d.n_ff, d.n_embd) + q8p8_bytes(d.n_embd, d.n_ff) +
+                         (2ull * d.n_embd + 2ull * d.head_dim) * 4;
+    per_layer += 2ull * kv_dim * d.max_ctx * 2; // BF16 K + V
+    const uint64_t acts = (3ull * d.n_embd + q_dim + 2 * kv_dim + q_dim + 3ull * d.n_ff + d.vocab + d.head_dim) * 4 + 4096;
+    return per_layer * d.n_layer + q8p8_bytes(d.vocab, d.n_embd) + d.n_embd * 4ull + acts;
+}
+
+Result<CUdeviceptr> CudaDenseDecoder::alloc(size_t bytes) {
+    CUdeviceptr p = 0;
+    if (auto r = check(api_->cuMemAlloc(&p, bytes), "cuMemAlloc"); !r) return r.error();
+    allocs_.push_back(p);
+    alloc_bytes_ += bytes;
+    return p;
+}
+
+Result<CUdeviceptr> CudaDenseDecoder::upload(const void* host, size_t bytes) {
+    auto p = alloc(bytes);
+    if (!p) return p;
+    if (auto r = check(api_->cuMemcpyHtoDAsync(*p, host, bytes, be_->stream()), "upload"); !r) return r.error();
+    return p;
+}
+
+Result<void> CudaDenseDecoder::init(CudaBackend& be, const DenseDecoderDesc& d) {
+    shutdown();
+    if (auto r = supports(d); !r) return r;
+    if (!be.is_ready()) return fail("cuda decode: backend not ready");
+    be_ = &be;
+    api_ = be.api();
+    d_ = d;
+    if (auto r = be.make_current(); !r) return r;
+
+    // Room check against VRAM that is free once the prefill weight cache is dropped.
+    be.recompute_cache_budget();
+    size_t free_b = 0, total_b = 0;
+    api_->cuMemGetInfo(&free_b, &total_b);
+    const uint64_t need = vram_bytes(d);
+    const uint64_t reserve = 256ull << 20;
+    if (need + reserve > free_b) {
+        return fail("cuda decode: model needs " + std::to_string(need >> 20) + " MiB of VRAM, " +
+                    std::to_string(free_b >> 20) + " MiB free");
+    }
+
+    auto ok = [&]() -> Result<void> {
+        for (const char* nm : {"q8p8_gemv", "rmsnorm_f32", "add_rmsnorm_f32", "qk_norm_rope_kv", "swiglu_f32"}) {
+            auto f = be.function(nm);
+            if (!f) return f.error();
+            CUfunction fn = *f;
+            if (!std::strcmp(nm, "q8p8_gemv")) f_gemv_ = fn;
+            else if (!std::strcmp(nm, "rmsnorm_f32")) f_rms_ = fn;
+            else if (!std::strcmp(nm, "add_rmsnorm_f32")) f_add_rms_ = fn;
+            else if (!std::strcmp(nm, "qk_norm_rope_kv")) f_qk_ = fn;
+            else f_swiglu_ = fn;
+        }
+        const char* attn_name = d.head_dim == 64 ? "attn_decode_hd64" : d.head_dim == 128 ? "attn_decode_hd128" : "attn_decode_hd256";
+        auto fa = be.function(attn_name);
+        if (!fa) return fa.error();
+        f_attn_ = *fa;
+
+        const uint32_t E = d.n_embd, F = d.n_ff, hd = d.head_dim;
+        const uint32_t q_dim = d.n_head * hd, kv_dim = d.n_kv * hd;
+        const size_t qb = q8p8_bytes(q_dim, E), kb = q8p8_bytes(kv_dim, E), gb = q8p8_bytes(F, E);
+        layers_.resize(d.n_layer);
+        for (uint32_t l = 0; l < d.n_layer; ++l) {
+            const auto& hl = d.layers[l];
+            DevLayer& dl = layers_[l];
+            auto a = upload(hl.attn_norm, E * 4); if (!a) return a.error(); dl.attn_norm = *a;
+            a = upload(hl.ffn_norm, E * 4); if (!a) return a.error(); dl.ffn_norm = *a;
+            a = upload(hl.q_norm, hd * 4); if (!a) return a.error(); dl.q_norm = *a;
+            a = upload(hl.k_norm, hd * 4); if (!a) return a.error(); dl.k_norm = *a;
+            // Q|K|V and gate|up are concatenated row-wise (all panels full: dims are multiples of 8), so each
+            // pair/triple is one GEMV; the panel-8 layout makes the concatenation a plain byte append.
+            a = alloc(qb + 2 * kb); if (!a) return a.error(); dl.qkv = *a;
+            CUstream st = be.stream();
+            if (auto r = check(api_->cuMemcpyHtoDAsync(dl.qkv, hl.q, qb, st), "upload q"); !r) return r;
+            if (auto r = check(api_->cuMemcpyHtoDAsync(dl.qkv + qb, hl.k, kb, st), "upload k"); !r) return r;
+            if (auto r = check(api_->cuMemcpyHtoDAsync(dl.qkv + qb + kb, hl.v, kb, st), "upload v"); !r) return r;
+            a = upload(hl.o, q8p8_bytes(E, q_dim)); if (!a) return a.error(); dl.o = *a;
+            a = alloc(2 * gb); if (!a) return a.error(); dl.gate_up = *a;
+            if (auto r = check(api_->cuMemcpyHtoDAsync(dl.gate_up, hl.gate, gb, st), "upload gate"); !r) return r;
+            if (auto r = check(api_->cuMemcpyHtoDAsync(dl.gate_up + gb, hl.up, gb, st), "upload up"); !r) return r;
+            a = upload(hl.down, q8p8_bytes(E, F)); if (!a) return a.error(); dl.down = *a;
+            // Synchronize per layer: source pages may be memory-mapped and pageable copies are staged anyway.
+            if (auto r = check(api_->cuStreamSynchronize(st), "sync"); !r) return r;
+        }
+        auto a = upload(d.output_norm, E * 4); if (!a) return a.error(); out_norm_ = *a;
+        a = upload(d.lm_head, q8p8_bytes(d.vocab, E)); if (!a) return a.error(); lm_head_ = *a;
+        a = upload(d.rope_inv_freq, hd / 2 * 4); if (!a) return a.error(); inv_freq_ = *a;
+
+        kv_layer_elems_ = size_t(d.n_kv) * d.max_ctx * hd;
+        const size_t kv_bytes = kv_layer_elems_ * d.n_layer * 2;
+        a = alloc(kv_bytes); if (!a) return a.error(); k_cache_ = *a;
+        a = alloc(kv_bytes); if (!a) return a.error(); v_cache_ = *a;
+        if (auto r = check(api_->cuMemsetD8Async(k_cache_, 0, kv_bytes, be.stream()), "memset k"); !r) return r;
+        if (auto r = check(api_->cuMemsetD8Async(v_cache_, 0, kv_bytes, be.stream()), "memset v"); !r) return r;
+
+        const std::pair<CUdeviceptr*, size_t> bufs[] = {
+            {&hidden_, E}, {&xn_, E}, {&qkv_, size_t(q_dim) + 2 * kv_dim}, {&attn_, q_dim}, {&proj_, E},
+            {&gu_, 2 * size_t(F)}, {&mid_, F}, {&logits_, d.vocab}, {&pos_, 4}};
+        for (const auto& [dst, n] : bufs) {
+            a = alloc(n * 4); if (!a) return a.error(); *dst = *a;
+        }
+        if (auto r = check(api_->cuMemAllocHost(&host_, 64 + size_t(E) * 4 + size_t(d.vocab) * 4), "cuMemAllocHost"); !r) return r;
+        host_pos_ = static_cast<uint32_t*>(host_);
+        host_x_ = reinterpret_cast<float*>(static_cast<char*>(host_) + 64);
+        host_logits_ = host_x_ + E;
+        if (auto r = check(api_->cuStreamSynchronize(be.stream()), "sync"); !r) return r;
+
+        // Prefill matmuls (CudaBackend::matmul_q8_0_panel8) reuse these copies instead of caching their own.
+        for (uint32_t l = 0; l < d.n_layer; ++l) {
+            const auto& hl = d.layers[l];
+            const DevLayer& dl = layers_[l];
+            be.register_external_weight(hl.q, dl.qkv, qb);
+            be.register_external_weight(hl.k, dl.qkv + qb, kb);
+            be.register_external_weight(hl.v, dl.qkv + qb + kb, kb);
+            be.register_external_weight(hl.o, dl.o, q8p8_bytes(E, q_dim));
+            be.register_external_weight(hl.gate, dl.gate_up, gb);
+            be.register_external_weight(hl.up, dl.gate_up + gb, gb);
+            be.register_external_weight(hl.down, dl.down, q8p8_bytes(E, F));
+        }
+        be.register_external_weight(d.lm_head, lm_head_, q8p8_bytes(d.vocab, E));
+        return {};
+    }();
+    if (!ok) {
+        shutdown();
+        return ok;
+    }
+    be.recompute_cache_budget(); // whatever VRAM is left serves the prefill weight cache
+    ready_ = true;
+    return {};
+}
+
+void CudaDenseDecoder::destroy_graphs() {
+    for (int i = 0; i < 2; ++i) {
+        if (exec_[i] && api_->cuGraphExecDestroy) api_->cuGraphExecDestroy(exec_[i]);
+        if (graph_[i] && api_->cuGraphDestroy) api_->cuGraphDestroy(graph_[i]);
+        exec_[i] = nullptr;
+        graph_[i] = nullptr;
+        graph_tried_[i] = false;
+    }
+    graph_ok_ = false;
+}
+
+void CudaDenseDecoder::shutdown() {
+    if (!api_) return;
+    (void)be_->make_current();
+    destroy_graphs();
+    if (be_ && ready_) be_->drop_external_weights();
+    for (CUdeviceptr p : allocs_) api_->cuMemFree(p);
+    allocs_.clear();
+    alloc_bytes_ = 0;
+    if (host_) api_->cuMemFreeHost(host_);
+    host_ = nullptr;
+    host_pos_ = nullptr;
+    host_x_ = host_logits_ = nullptr;
+    layers_.clear();
+    ready_ = false;
+}
+
+Result<void> CudaDenseDecoder::launch(CUfunction f, unsigned grid, unsigned block, void** args) {
+    return check(api_->cuLaunchKernel(f, grid, 1, 1, block, 1, 1, 0, be_->stream(), args, nullptr), "launch");
+}
+
+Result<void> CudaDenseDecoder::gemv(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, uint32_t n, uint32_t k) {
+    uint32_t m = 1;
+    void* args[] = {&x, &w, &y, &m, &n, &k};
+    const unsigned panels = (n + 7) / 8;
+    return launch(f_gemv_, (panels + 3) / 4, 128, args);
+}
+
+Result<void> CudaDenseDecoder::enqueue_step(bool with_logits) {
+    CUstream st = be_->stream();
+    uint32_t E = d_.n_embd, F = d_.n_ff, hd = d_.head_dim, n_head = d_.n_head, n_kv = d_.n_kv, max_ctx = d_.max_ctx;
+    const uint32_t q_dim = n_head * hd, kv_dim = n_kv * hd;
+    float eps = d_.rms_eps;
+    float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    if (auto r = check(api_->cuMemcpyHtoDAsync(pos_, host_pos_, 4, st), "upload pos"); !r) return r;
+    if (auto r = check(api_->cuMemcpyHtoDAsync(hidden_, host_x_, size_t(E) * 4, st), "upload x"); !r) return r;
+    const unsigned norm_threads = E >= 1024 ? 1024 : ((E + 31) / 32) * 32;
+    {
+        CUdeviceptr w = layers_[0].attn_norm;
+        void* args[] = {&hidden_, &w, &xn_, &E, &eps};
+        if (auto r = launch(f_rms_, 1, norm_threads, args); !r) return r;
+    }
+    for (uint32_t l = 0; l < d_.n_layer; ++l) {
+        const DevLayer& L = layers_[l];
+        if (auto r = gemv(xn_, L.qkv, qkv_, q_dim + 2 * kv_dim, E); !r) return r;
+        {
+            CUdeviceptr qn = L.q_norm, kn = L.k_norm;
+            CUdeviceptr kc = k_cache_ + size_t(l) * kv_layer_elems_ * 2, vc = v_cache_ + size_t(l) * kv_layer_elems_ * 2;
+            void* args[] = {&qkv_, &qn, &kn, &inv_freq_, &pos_, &kc, &vc, &n_head, &n_kv, &hd, &max_ctx, &eps};
+            if (auto r = launch(f_qk_, n_head + 2 * n_kv, hd / 2, args); !r) return r;
+            void* aargs[] = {&qkv_, &kc, &vc, &attn_, &pos_, &n_head, &n_kv, &max_ctx, &scale};
+            if (auto r = launch(f_attn_, n_head, 512, aargs); !r) return r;
+        }
+        if (auto r = gemv(attn_, L.o, proj_, E, q_dim); !r) return r;
+        {
+            CUdeviceptr w = L.ffn_norm;
+            void* args[] = {&hidden_, &proj_, &w, &xn_, &E, &eps};
+            if (auto r = launch(f_add_rms_, 1, norm_threads, args); !r) return r;
+        }
+        if (auto r = gemv(xn_, L.gate_up, gu_, 2 * F, E); !r) return r;
+        {
+            void* args[] = {&gu_, &mid_, &F};
+            if (auto r = launch(f_swiglu_, (F + 255) / 256, 256, args); !r) return r;
+        }
+        if (auto r = gemv(mid_, L.down, proj_, E, F); !r) return r;
+        {
+            CUdeviceptr w = (l + 1 < d_.n_layer) ? layers_[l + 1].attn_norm : out_norm_;
+            void* args[] = {&hidden_, &proj_, &w, &xn_, &E, &eps};
+            if (auto r = launch(f_add_rms_, 1, norm_threads, args); !r) return r;
+        }
+    }
+    if (with_logits) {
+        if (auto r = gemv(xn_, lm_head_, logits_, d_.vocab, E); !r) return r;
+        if (auto r = check(api_->cuMemcpyDtoHAsync(host_logits_, logits_, size_t(d_.vocab) * 4, st), "download logits"); !r) return r;
+    }
+    return {};
+}
+
+Result<void> CudaDenseDecoder::step(const float* x, uint32_t pos, float* logits) {
+    if (!ready_) return fail("cuda decode: not initialized");
+    if (pos >= d_.max_ctx) return fail("cuda decode: position beyond max_ctx");
+    if (auto r = be_->make_current(); !r) return r;
+    std::memcpy(host_x_, x, size_t(d_.n_embd) * 4);
+    *host_pos_ = pos;
+    const int gi = logits ? 1 : 0;
+    CUstream st = be_->stream();
+
+    const char* env = std::getenv("RI_CUDA_GRAPH");
+    const bool graphs_allowed = !(env && env[0] == '0') && api_->cuStreamBeginCapture && api_->cuStreamEndCapture &&
+                                api_->cuGraphInstantiateWithFlags && api_->cuGraphLaunch;
+    if (graphs_allowed && !graph_tried_[gi]) {
+        graph_tried_[gi] = true;
+        // Capture once; replays read the new position and embedding from the same pinned buffers.
+        if (api_->cuStreamBeginCapture(st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS) {
+            auto er = enqueue_step(logits != nullptr);
+            CUgraph g = nullptr;
+            const CUresult ec = api_->cuStreamEndCapture(st, &g);
+            if (er && ec == CUDA_SUCCESS && g) {
+                CUgraphExec ex = nullptr;
+                if (api_->cuGraphInstantiateWithFlags(&ex, g, 0) == CUDA_SUCCESS && ex) {
+                    graph_[gi] = g;
+                    exec_[gi] = ex;
+                    graph_ok_ = true;
+                } else if (api_->cuGraphDestroy) {
+                    api_->cuGraphDestroy(g);
+                }
+            } else if (g && api_->cuGraphDestroy) {
+                api_->cuGraphDestroy(g);
+            }
+        }
+    }
+    if (exec_[gi]) {
+        if (auto r = check(api_->cuGraphLaunch(exec_[gi], st), "cuGraphLaunch"); !r) return r;
+    } else {
+        if (auto r = enqueue_step(logits != nullptr); !r) return r;
+    }
+    if (auto r = check(api_->cuStreamSynchronize(st), "sync step"); !r) return r;
+    if (logits) std::memcpy(logits, host_logits_, size_t(d_.vocab) * 4);
+    return {};
+}
+
+Result<void> CudaDenseDecoder::upload_kv(const uint16_t* k_host, const uint16_t* v_host, uint32_t p0, uint32_t p1) {
+    if (!ready_ || p1 <= p0) return {};
+    if (auto r = be_->make_current(); !r) return r;
+    CUstream st = be_->stream();
+    const size_t hd = d_.head_dim, bytes = size_t(p1 - p0) * hd * 2;
+    for (uint32_t l = 0; l < d_.n_layer; ++l) {
+        for (uint32_t h = 0; h < d_.n_kv; ++h) {
+            const size_t off = (size_t(l) * kv_layer_elems_ + (size_t(h) * d_.max_ctx + p0) * hd);
+            if (auto r = check(api_->cuMemcpyHtoDAsync(k_cache_ + off * 2, k_host + off, bytes, st), "upload k"); !r) return r;
+            if (auto r = check(api_->cuMemcpyHtoDAsync(v_cache_ + off * 2, v_host + off, bytes, st), "upload v"); !r) return r;
+        }
+    }
+    return check(api_->cuStreamSynchronize(st), "sync kv upload");
+}
+
+Result<void> CudaDenseDecoder::download_kv(uint16_t* k_host, uint16_t* v_host, uint32_t p0, uint32_t p1) {
+    if (!ready_ || p1 <= p0) return {};
+    if (auto r = be_->make_current(); !r) return r;
+    CUstream st = be_->stream();
+    const size_t hd = d_.head_dim, bytes = size_t(p1 - p0) * hd * 2;
+    for (uint32_t l = 0; l < d_.n_layer; ++l) {
+        for (uint32_t h = 0; h < d_.n_kv; ++h) {
+            const size_t off = (size_t(l) * kv_layer_elems_ + (size_t(h) * d_.max_ctx + p0) * hd);
+            if (auto r = check(api_->cuMemcpyDtoHAsync(k_host + off, k_cache_ + off * 2, bytes, st), "download k"); !r) return r;
+            if (auto r = check(api_->cuMemcpyDtoHAsync(v_host + off, v_cache_ + off * 2, bytes, st), "download v"); !r) return r;
+        }
+    }
+    return check(api_->cuStreamSynchronize(st), "sync kv download");
+}
+
+} // namespace winfer::cuda

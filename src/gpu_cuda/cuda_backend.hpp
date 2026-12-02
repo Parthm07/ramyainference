@@ -48,6 +48,19 @@ public:
     double last_kernel_ms() const { return last_kernel_ms_; }
     uint64_t cached_weight_bytes() const { return cache_bytes_; }
 
+    // ---- Low-level access for device-resident model code (cuda_decoder) ----
+    const DriverApi* api() const { return api_; }
+    CUstream stream() const { return stream_; }
+    Result<void> make_current() const;
+    // Kernel by name from any embedded module (matmul.cu, decode.cu).
+    Result<CUfunction> function(const char* name) const;
+    // Lets matmul_*() reuse weights another component already holds in VRAM (keyed by host pointer, not owned:
+    // never evicted or freed here). Dropping them also recomputes the weight-cache budget from free VRAM.
+    void register_external_weight(const void* host, CUdeviceptr dev, size_t bytes);
+    void drop_external_weights();
+    // Frees the LRU weight cache and re-derives its budget from the VRAM that is free now.
+    void recompute_cache_budget();
+
 private:
     struct DevBuf {
         CUdeviceptr ptr = 0;
@@ -58,7 +71,6 @@ private:
         std::list<const void*>::iterator lru_it;
     };
 
-    Result<void> make_current() const;
     Result<void> ensure(DevBuf& b, size_t bytes);
     Result<void> ensure_host(size_t bytes);
     Result<CUdeviceptr> weight_on_device(const void* host, size_t bytes, bool static_weight);
@@ -71,6 +83,7 @@ private:
     CUdevice dev_ = 0;
     CUcontext ctx_ = nullptr;
     CUmodule mod_ = nullptr;
+    CUmodule mod_decode_ = nullptr;
     CUstream stream_ = nullptr;
     CUfunction fn_q8p8_gemm_ = nullptr, fn_q8p8_gemv_ = nullptr, fn_f32_gemm_ = nullptr;
     CUevent ev0_ = nullptr, ev1_ = nullptr;
@@ -83,6 +96,7 @@ private:
 
     std::unordered_map<const void*, CachedWeight> cache_;
     std::list<const void*> lru_; // front = most recently used
+    std::unordered_map<const void*, DevBuf> external_;
     uint64_t cache_bytes_ = 0;
     uint64_t cache_budget_ = 0;
     uint64_t dispatches_ = 0;

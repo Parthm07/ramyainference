@@ -116,6 +116,7 @@ public:
 
     // True when matmuls run on the CUDA backend (NVIDIA) instead of Vulkan.
     bool using_cuda() const { return cuda_ != nullptr; }
+    cuda::CudaBackend* cuda() { return cuda_.get(); }
 
 private:
     struct BufferSlot {

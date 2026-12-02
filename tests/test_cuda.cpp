@@ -5,6 +5,11 @@
 #include "core/packed_format.hpp"
 #include "core/types.hpp"
 #include "gpu_cuda/cuda_backend.hpp"
+#include "models/qwen3.hpp"
+#include "test_paths.hpp"
+
+#include <algorithm>
+#include <filesystem>
 
 #include <chrono>
 #include <cmath>
@@ -71,6 +76,91 @@ float rel_err(const std::vector<float>& a, const std::vector<float>& b) {
 
 double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// [4] Whole-model GPU decode (weights + KV in VRAM) vs the CPU engine on real Qwen3-0.6B, teacher-forced on the
+// CPU's greedy tokens. Also exercises the KV hand-off: GPU decode -> CPU batch (downloads KV) -> GPU decode
+// (uploads KV). The engines differ in activation precision (CPU quantizes activations to Q8, the GPU keeps F32),
+// so logits are compared with a tolerance and greedy-token agreement, not bit-exactly.
+void test_qwen3_decode() {
+    const wchar_t* path = model_file(L"Qwen3-0.6B-Q8_0.packed");
+    if (!std::filesystem::exists(path)) {
+        std::printf("[4] whole-model GPU decode: SKIP (Qwen3-0.6B-Q8_0.packed not found; run after the model cells)\n");
+        return;
+    }
+    Qwen3RunConfig cc, gc;
+    cc.gpu_mode = vk::GpuMode::Off;
+    gc.gpu_mode = vk::GpuMode::Cuda;
+    cc.max_context = gc.max_context = 512;
+    Qwen3Model cpu, gpu;
+    if (auto r = cpu.load(path, cc); !r) { CHECK(false, r.error().message.c_str()); return; }
+    if (auto r = gpu.load(path, gc); !r) { CHECK(false, r.error().message.c_str()); return; }
+    const uint32_t V = cpu.config().vocab_size;
+
+    std::vector<int32_t> prompt(24);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>(100 + 37 * i);
+    int n_cmp = 0, n_agree = 0;
+    double worst = 0.0, sum_rel = 0.0;
+    auto compare = [&](const char* what) {
+        const float* a = cpu.logits();
+        const float* b = gpu.logits();
+        double num = 0.0, den = 0.0;
+        for (uint32_t i = 0; i < V; ++i) {
+            num = std::max(num, double(std::fabs(a[i] - b[i])));
+            den = std::max(den, double(std::fabs(a[i])));
+        }
+        const double rel = num / (den > 0 ? den : 1.0);
+        worst = std::max(worst, rel);
+        sum_rel += rel;
+        ++n_cmp;
+        if (cpu.sample_greedy() == gpu.sample_greedy()) ++n_agree;
+        if (!std::isfinite(rel)) std::fprintf(stderr, "  non-finite logits at %s\n", what);
+    };
+    auto both = [&](const int32_t* t, size_t n, uint32_t pos) -> bool {
+        auto r1 = cpu.eval_tokens(t, n, pos, true);
+        auto r2 = gpu.eval_tokens(t, n, pos, true);
+        CHECK(static_cast<bool>(r1), r1 ? "" : r1.error().message.c_str());
+        CHECK(static_cast<bool>(r2), r2 ? "" : r2.error().message.c_str());
+        return r1 && r2;
+    };
+    if (!both(prompt.data(), prompt.size(), 0)) return;
+    compare("prefill");
+    uint32_t pos = static_cast<uint32_t>(prompt.size());
+    for (int s = 0; s < 32; ++s, ++pos) { // GPU decode steps
+        const int32_t tok = static_cast<int32_t>(cpu.sample_greedy());
+        if (!both(&tok, 1, pos)) return;
+        compare("decode");
+    }
+    std::printf("    gpu: %s\n", gpu.load_stats().gpu_info.c_str());
+    {   // CPU batch after GPU decode: the GPU model must download KV [24, 56) first.
+        int32_t four[4];
+        for (int i = 0; i < 4; ++i) four[i] = static_cast<int32_t>(500 + 11 * i);
+        if (!both(four, 4, pos)) return;
+        compare("cpu batch after gpu decode");
+        pos += 4;
+    }
+    for (int s = 0; s < 8; ++s, ++pos) { // GPU decode again: uploads KV [56, 60)
+        const int32_t tok = static_cast<int32_t>(cpu.sample_greedy());
+        if (!both(&tok, 1, pos)) return;
+        compare("decode after cpu batch");
+    }
+    const double agree = double(n_agree) / n_cmp;
+    std::printf("[4] whole-model GPU decode vs CPU engine (Qwen3-0.6B, %d steps): greedy agreement %.1f%%, logit rel err mean %.4f worst %.4f\n",
+                n_cmp, 100.0 * agree, sum_rel / n_cmp, worst);
+    CHECK(agree >= 0.9, "GPU decode greedy tokens disagree with the CPU engine too often");
+    CHECK(worst < 0.1, "GPU decode logits too far from the CPU engine");
+
+    // Speed: 128 GPU decode steps (logits downloaded every step, as in generation).
+    const int steps = 128;
+    int32_t tok = static_cast<int32_t>(gpu.sample_greedy());
+    const double t0 = now_s();
+    for (int s = 0; s < steps && pos < 512; ++s, ++pos) {
+        if (auto r = gpu.eval_tokens(&tok, 1, pos, true); !r) { CHECK(false, r.error().message.c_str()); return; }
+        tok = static_cast<int32_t>(gpu.sample_greedy());
+    }
+    const double dt = now_s() - t0;
+    std::printf("    GPU decode speed: %.1f tok/s (%.3f ms/token, incl. embedding upload + logits download + argmax)\n",
+                steps / dt, dt * 1e3 / steps);
 }
 
 } // namespace
@@ -155,6 +245,8 @@ int main() {
         std::printf("    GEMM M=64: kernel %.3f ms -> %.2f TFLOP/s (fp32 FMA) | end-to-end %.3f ms\n", gk,
                     2.0 * 64 * N * double(K) / (gk * 1e-3) / 1e12, gemm_s * 1e3);
     }
+
+    test_qwen3_decode();
 
     std::printf(g_fail ? "CUDA TESTS FAILED (%d)\n" : "ALL CUDA TESTS PASSED.\n", g_fail);
     return g_fail ? 1 : 0;

@@ -127,7 +127,7 @@ Status: all 7 test suites pass on Linux (Ubuntu 26.04, GCC 15, under WSL2), incl
 
 `--gpu cuda` (and `--gpu auto` when an NVIDIA driver is present) routes prefill matmuls to a CUDA backend. No CUDA toolkit is needed to build or run it: the kernels (`src/gpu_cuda/kernels/*.cu`) are compiled to PTX by `scripts/gen_cuda_ptx.py` (NVRTC from pip), embedded in the binary, and JIT-compiled by the installed driver for the GPU it finds — Turing (T4) through Blackwell (RTX 50) from one binary. Machines without an NVIDIA driver report it as unavailable and use Vulkan or the CPU.
 
-Status: the PTX assembles for sm_75/80/86/89/90/120; **the kernels have not yet run on NVIDIA hardware** (the dev machine has none). `test_cuda` checks them against a CPU reference and reports achieved GB/s vs the GPU's peak — run `notebooks/colab_ramyainference.ipynb` on a Colab T4 to do that. This stage covers prefill offload only (Q8_0 and F32 matmuls, like the Vulkan backend); whole-model GPU decode and a VRAM expert cache come next.
+Status: on a Colab T4 every kernel matches the CPU reference; the decode GEMV streams Q8_0 weights at 232 GB/s (73% of the T4's ~320 GB/s). With `--gpu cuda` (opt-in until validated), dense Qwen3 models that fit in free VRAM also decode entirely on the GPU (weights + KV cache in VRAM, one CUDA graph per token). That path **has not yet run on hardware**: `test_cuda` checks it against the CPU engine and reports tok/s. Run `notebooks/colab_ramyainference.ipynb` on a Colab T4 to do that. Next: GPU decode for the hybrid Qwen3.5/Bonsai models with VRAM -> RAM -> SSD layer placement, then a VRAM expert cache for MoE.
 
 ### Looped-depth adapter (Looped Qwen3.8-27B) on Bonsai 27B and Qwen3.8-27B
 

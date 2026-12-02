@@ -367,3 +367,26 @@ Bonsai decode profile (PTQ1_0 repacked to 2-bit PQ2 panels, 6.9 GB read per toke
 
 Research decision D3 asked whether decoding PTQ1_0 natively (1.75 bpw, 5.70 GB/token, 21% fewer bytes) beats the lossless 2-bit repack. Micro-benchmark on the Bonsai FFN shape (17408 x 5120, M = 1, AVX-VNNI intrinsics, 2 rows per 256-bit op, trit = (v > 85) + (v > 170) with v = q * 3^n mod 256): correct (rel err 1.8e-7) but 1.06-1.48 ms (13-18 GB/s) vs 0.46-0.69 ms (35-52 GB/s) for the current PQ2 panels — 1.8-2.3x slower; one thread decodes only 4.3 GB/s of base-3 data, so decode would become compute-bound on 4P+4E AVX2 cores. Rejected for the CPU. Base-3 decoding is cheap on GPUs, where the 21% smaller layout also saves VRAM (5.7 vs 6.9 GB for Bonsai), so the native layout is a candidate for the CUDA path.
 
+### 2026-12-02 — CUDA on a Colab T4: GEMV results, llama.cpp baseline, whole-model GPU decode (unvalidated)
+
+T4 measurements (`test_cuda`, kernel time from CUDA events, 14336 x 4096 Q8_0 = 60 MiB, ~320 GB/s peak):
+
+| Kernel | Before | Now |
+|---|---|---|
+| GEMV, 1 activation row (v1 warp per row / v2 warp per panel / v3) | 37 GB/s / 185 GB/s | **232 GB/s (73%)** |
+| GEMV path, 4 activation rows | 16 GB/s (was routed to the GEMM) | **222 GB/s (69%)** |
+| GEMM, 64 rows (fp32 FMA) | 2.58 TFLOP/s | 2.48 TFLOP/s |
+
+GEMV v3: each lane covers one 8-column segment of a K-block for all 8 rows of its panel, so activations are read once per 8 rows; GEMV is used for up to 8 activation rows. CPU-emulated before the run; all CUDA correctness checks passed on the T4.
+
+llama.cpp (build e5cd6e3, CUDA, same T4, Qwen3-0.6B Q8_0): pp256 6576 t/s and tg64 201 t/s with `-ngl 99`; pp256 1136 t/s and tg64 10.9 t/s with `-ngl 0`. Our engine offloaded only prefill matmuls, so decode ran on Colab's 2 vCPUs.
+
+Whole-model GPU decode for dense Qwen3 (`src/gpu_cuda/cuda_decoder.*`, `kernels/decode.cu`):
+- All weights (Q|K|V and gate|up concatenated so each is one GEMV), the BF16 KV cache (CPU layout) and activations live in VRAM. Per token: embedding row up, logits down.
+- Kernels: RMSNorm, fused residual-add + RMSNorm, Q/K norm + NeoX RoPE + KV append, single-query GQA attention (16 warps, online softmax, merged in shared memory; head_dim 64/128/256), SwiGLU, plus the Q8_0 GEMV.
+- The token position is read from device memory, so the ~280 launches per token are captured once into a CUDA graph and replayed (`RI_CUDA_GRAPH=0` disables graphs, `RI_CUDA_DECODE=0` disables GPU decode).
+- KV hand-off: prefill and speculative-verify batches stay on the CPU path; the model copies the missing KV positions to or from VRAM when the other side needs them.
+- Prefill matmuls reuse the decoder's VRAM copies of the weights instead of caching a second set.
+- Used with `--gpu cuda` when the whole model fits in free VRAM (else CPU decode, reason shown in the gpu status line). Opt-in until validated on hardware; `auto` will use it afterwards.
+- Checks so far: attention kernel CPU-emulated against a plain softmax reference (head_dim 64/128/256, contexts 1-300 including warp-boundary tails); PTX assembles for sm_75-sm_120 with no spills. `test_cuda` [4] compares GPU decode against the CPU engine on Qwen3-0.6B (greedy agreement, logit error, KV hand-off both ways) and reports GPU tok/s; it has not yet run on NVIDIA hardware.
+

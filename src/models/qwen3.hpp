@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+namespace winfer::cuda {
+class CudaDenseDecoder;
+}
+
 namespace winfer {
 
 struct Qwen3GenStats {
@@ -78,7 +82,7 @@ struct Qwen3Timing {
 
 class Qwen3Model {
 public:
-    Qwen3Model() = default;
+    Qwen3Model();
     ~Qwen3Model();
     Qwen3Model(const Qwen3Model&) = delete;
     Qwen3Model& operator=(const Qwen3Model&) = delete;
@@ -148,6 +152,12 @@ private:
     Tokenizer      tokenizer_{};
     std::unique_ptr<vk::GpuVkBackend> gpu_;
     bool           gpu_init_attempted_ = false;
+    // Whole-model CUDA decode (weights + KV in VRAM). KV validity: positions [0, host_kv_valid_) are current in the
+    // CPU cache and [0, dev_kv_valid_) in VRAM; ranges are copied across lazily when the other side needs them.
+    std::unique_ptr<cuda::CudaDenseDecoder> cuda_dec_;
+    bool           cuda_dec_tried_ = false;
+    uint32_t       host_kv_valid_ = 0;
+    uint32_t       dev_kv_valid_ = 0;
 
     Arena          weights_arena_{};
     Arena          kv_arena_{};
@@ -188,6 +198,7 @@ private:
     Result<void> eval_tokens_impl(const int32_t* tokens, size_t n_tokens, uint32_t pos0,
                                   bool compute_logits, bool all_token_logits);
     void ensure_scratch(size_t n_tokens);
+    bool cuda_decode_ready();
     void embed_token(int32_t token_id, float* dst) const;
     void apply_rope_cached(float* qk, size_t n_heads, uint32_t pos) const;
 };
