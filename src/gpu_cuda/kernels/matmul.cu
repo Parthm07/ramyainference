@@ -219,6 +219,181 @@ q8p8_gemv(const float* __restrict__ X, const u8* __restrict__ W, float* __restri
     }
 }
 
+// Cooperative 4-warps-per-panel GEMV: 128 threads (4 warps) share one 8-row panel by splitting K-blocks across
+// warps, raising block/warp occupancy 4x on narrow projections (e.g. N=1024 -> 128 blocks / 25.6 warps per SM).
+extern "C" __global__ void __launch_bounds__(128)
+q8p8_gemv_coop1(const float* __restrict__ X, const u8* __restrict__ W, float* __restrict__ Y, u32 N, u32 K) {
+    __shared__ float sh[4][8];
+    const u32 panel = blockIdx.x;
+    const u32 wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const u32 n_kb = K >> 5;
+    const u32 full = N >> 3;
+    const u32 kb_off = lane >> 2, seg = lane & 3u;
+    float acc[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    const u32 lanes = (panel < full) ? 8u : (N & 7u);
+    const u64 base_off = (u64)panel * n_kb * 272ull;
+    const u32 blk_bytes = lanes * 34u;
+    for (u32 kb0 = wid * 8u; kb0 < n_kb; kb0 += 32u) {
+        const u32 kb = kb0 + kb_off;
+        if (kb >= n_kb) continue;
+        const u8* blk = W + base_off + (u64)kb * blk_bytes;
+        const float* x = X + kb * 32u + seg * 8u;
+        const float4 x0 = __ldg(reinterpret_cast<const float4*>(x));
+        const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + 4));
+        if (lanes == 8u) {
+            const uint4 dv = *reinterpret_cast<const uint4*>(blk);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const u32 dpair = (r < 2) ? dv.x : (r < 4) ? dv.y : (r < 6) ? dv.z : dv.w;
+                const float d = h2f((u16)(dpair >> ((r & 1) * 16)));
+                const uint2 v = *reinterpret_cast<const uint2*>(blk + 16u + r * 32u + seg * 8u);
+                float sdot = (float)((int)(v.x & 0xFFu) - 128) * x0.x;
+                sdot = fmaf((float)((int)((v.x >> 8) & 0xFFu) - 128), x0.y, sdot);
+                sdot = fmaf((float)((int)((v.x >> 16) & 0xFFu) - 128), x0.z, sdot);
+                sdot = fmaf((float)((int)(v.x >> 24) - 128), x0.w, sdot);
+                sdot = fmaf((float)((int)(v.y & 0xFFu) - 128), x1.x, sdot);
+                sdot = fmaf((float)((int)((v.y >> 8) & 0xFFu) - 128), x1.y, sdot);
+                sdot = fmaf((float)((int)((v.y >> 16) & 0xFFu) - 128), x1.z, sdot);
+                sdot = fmaf((float)((int)(v.y >> 24) - 128), x1.w, sdot);
+                acc[r] = fmaf(d, sdot, acc[r]);
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if ((u32)r >= lanes) break;
+                const float d = h2f((u16)blk[r * 2u] | ((u16)blk[r * 2u + 1u] << 8));
+                const u8* qb = blk + lanes * 2u + r * 32u + seg * 8u;
+                float sdot = (float)((int)qb[0] - 128) * x0.x;
+                sdot = fmaf((float)((int)qb[1] - 128), x0.y, sdot);
+                sdot = fmaf((float)((int)qb[2] - 128), x0.z, sdot);
+                sdot = fmaf((float)((int)qb[3] - 128), x0.w, sdot);
+                sdot = fmaf((float)((int)qb[4] - 128), x1.x, sdot);
+                sdot = fmaf((float)((int)qb[5] - 128), x1.y, sdot);
+                sdot = fmaf((float)((int)qb[6] - 128), x1.z, sdot);
+                sdot = fmaf((float)((int)qb[7] - 128), x1.w, sdot);
+                acc[r] = fmaf(d, sdot, acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        acc[r] = v;
+    }
+    if (lane < 8u && lane < lanes) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if ((u32)r == lane) sh[wid][lane] = acc[r];
+        }
+    }
+    __syncthreads();
+    if (wid == 0u && lane < 8u && lane < lanes) {
+        Y[panel * 8u + lane] = (sh[0][lane] + sh[1][lane]) + (sh[2][lane] + sh[3][lane]);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+q8p8_gemv_coop4(const float* __restrict__ X, const u8* __restrict__ W, float* __restrict__ Y, u32 M, u32 N, u32 K) {
+    __shared__ float sh[4][4][8];
+    const u32 panel = blockIdx.x;
+    const u32 wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const u32 n_kb = K >> 5;
+    const u32 full = N >> 3;
+    const u32 kb_off = lane >> 2, seg = lane & 3u;
+    float acc[8][4];
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+#pragma unroll
+        for (int m = 0; m < 4; ++m) acc[r][m] = 0.0f;
+    const u32 lanes = (panel < full) ? 8u : (N & 7u);
+    const u64 base_off = (u64)panel * n_kb * 272ull;
+    const u32 blk_bytes = lanes * 34u;
+    for (u32 kb0 = wid * 8u; kb0 < n_kb; kb0 += 32u) {
+        const u32 kb = kb0 + kb_off;
+        if (kb >= n_kb) continue;
+        const u8* blk = W + base_off + (u64)kb * blk_bytes;
+        float xv[4][8];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if ((u32)m < M) {
+                const float* x = X + (u64)m * K + kb * 32u + seg * 8u;
+                const float4 x0 = __ldg(reinterpret_cast<const float4*>(x));
+                const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + 4));
+                xv[m][0] = x0.x; xv[m][1] = x0.y; xv[m][2] = x0.z; xv[m][3] = x0.w;
+                xv[m][4] = x1.x; xv[m][5] = x1.y; xv[m][6] = x1.z; xv[m][7] = x1.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) xv[m][i] = 0.0f;
+            }
+        }
+        if (lanes == 8u) {
+            const uint4 dv = *reinterpret_cast<const uint4*>(blk);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const u32 dpair = (r < 2) ? dv.x : (r < 4) ? dv.y : (r < 6) ? dv.z : dv.w;
+                const float d = h2f((u16)(dpair >> ((r & 1) * 16)));
+                const uint2 v = *reinterpret_cast<const uint2*>(blk + 16u + r * 32u + seg * 8u);
+                float q[8];
+                q[0] = (float)((int)(v.x & 0xFFu) - 128); q[1] = (float)((int)((v.x >> 8) & 0xFFu) - 128);
+                q[2] = (float)((int)((v.x >> 16) & 0xFFu) - 128); q[3] = (float)((int)(v.x >> 24) - 128);
+                q[4] = (float)((int)(v.y & 0xFFu) - 128); q[5] = (float)((int)((v.y >> 8) & 0xFFu) - 128);
+                q[6] = (float)((int)((v.y >> 16) & 0xFFu) - 128); q[7] = (float)((int)(v.y >> 24) - 128);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    float sdot = q[0] * xv[m][0];
+#pragma unroll
+                    for (int i = 1; i < 8; ++i) sdot = fmaf(q[i], xv[m][i], sdot);
+                    acc[r][m] = fmaf(d, sdot, acc[r][m]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if ((u32)r >= lanes) break;
+                const float d = h2f((u16)blk[r * 2u] | ((u16)blk[r * 2u + 1u] << 8));
+                const u8* qb = blk + lanes * 2u + r * 32u + seg * 8u;
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    float sdot = 0.0f;
+                    for (int i = 0; i < 8; ++i) sdot = fmaf((float)((int)qb[i] - 128), xv[m][i], sdot);
+                    acc[r][m] = fmaf(d, sdot, acc[r][m]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            float v = acc[r][m];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            acc[r][m] = v;
+        }
+    }
+    if (lane < 8u && lane < lanes) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if ((u32)r == lane) {
+#pragma unroll
+                for (int m = 0; m < 4; ++m) sh[wid][m][lane] = acc[r][m];
+            }
+        }
+    }
+    __syncthreads();
+    if (wid == 0u && lane < 8u && lane < lanes) {
+        const u32 n = panel * 8u + lane;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if ((u32)m < M) Y[(u64)m * N + n] = (sh[0][m][lane] + sh[1][m][lane]) + (sh[2][m][lane] + sh[3][m][lane]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // F32 GEMM (Y = X * W^T, W row-major [N, K]); same tiling as q8p8_gemm, K need not be a multiple of 32.
 // ---------------------------------------------------------------------------------------------------------------

@@ -38,7 +38,8 @@ uint64_t CudaDenseDecoder::vram_bytes(const DenseDecoderDesc& d) {
                          q8p8_bytes(2 * d.n_ff, d.n_embd) + q8p8_bytes(d.n_embd, d.n_ff) +
                          (2ull * d.n_embd + 2ull * d.head_dim) * 4;
     per_layer += 2ull * kv_dim * d.max_ctx * 2; // BF16 K + V
-    const uint64_t acts = ((3ull * d.n_embd + q_dim + 2 * kv_dim + q_dim + 3ull * d.n_ff + d.vocab) * kMaxBatch + d.head_dim) * 4 + 4096;
+    const uint64_t split_floats = uint64_t(kAttnSplits) * d.n_head * (d.head_dim + 2ull);
+    const uint64_t acts = ((3ull * d.n_embd + q_dim + 2 * kv_dim + q_dim + split_floats + 3ull * d.n_ff + d.vocab + kArgmaxBlocks * 2ull + 1ull) * kMaxBatch + d.head_dim) * 4 + 4096;
     return per_layer * d.n_layer + q8p8_bytes(d.vocab, d.n_embd) + d.n_embd * 4ull + acts;
 }
 
@@ -78,20 +79,35 @@ Result<void> CudaDenseDecoder::init(CudaBackend& be, const DenseDecoderDesc& d) 
     }
 
     auto ok = [&]() -> Result<void> {
-        for (const char* nm : {"q8p8_gemv", "rmsnorm_f32", "add_rmsnorm_f32", "qk_norm_rope_kv", "swiglu_f32"}) {
+        for (const char* nm : {"q8p8_gemv", "q8p8_gemv_coop1", "q8p8_gemv_coop4", "rmsnorm_f32", "add_rmsnorm_f32", "qk_norm_rope_kv", "attn_combine", "swiglu_f32", "argmax_stage1", "argmax_stage2"}) {
             auto f = be.function(nm);
             if (!f) return f.error();
             CUfunction fn = *f;
             if (!std::strcmp(nm, "q8p8_gemv")) f_gemv_ = fn;
+            else if (!std::strcmp(nm, "q8p8_gemv_coop1")) f_gemv_coop1_ = fn;
+            else if (!std::strcmp(nm, "q8p8_gemv_coop4")) f_gemv_coop4_ = fn;
             else if (!std::strcmp(nm, "rmsnorm_f32")) f_rms_ = fn;
             else if (!std::strcmp(nm, "add_rmsnorm_f32")) f_add_rms_ = fn;
             else if (!std::strcmp(nm, "qk_norm_rope_kv")) f_qk_ = fn;
-            else f_swiglu_ = fn;
+            else if (!std::strcmp(nm, "attn_combine")) f_attn_comb_ = fn;
+            else if (!std::strcmp(nm, "swiglu_f32")) f_swiglu_ = fn;
+            else if (!std::strcmp(nm, "argmax_stage1")) f_argmax1_ = fn;
+            else f_argmax2_ = fn;
         }
         const char* attn_name = d.head_dim == 64 ? "attn_decode_hd64" : d.head_dim == 128 ? "attn_decode_hd128" : "attn_decode_hd256";
         auto fa = be.function(attn_name);
         if (!fa) return fa.error();
         f_attn_ = *fa;
+        const uint32_t gqa = d.n_head / d.n_kv;
+        has_gqa_split_ = (gqa == 2u || gqa == 4u);
+        if (has_gqa_split_) {
+            const char* sname = (gqa == 2u)
+                ? (d.head_dim == 64 ? "attn_gqa2_split_hd64" : d.head_dim == 128 ? "attn_gqa2_split_hd128" : "attn_gqa2_split_hd256")
+                : (d.head_dim == 64 ? "attn_gqa4_split_hd64" : d.head_dim == 128 ? "attn_gqa4_split_hd128" : "attn_gqa4_split_hd256");
+            auto fs = be.function(sname);
+            if (!fs) return fs.error();
+            f_attn_split_ = *fs;
+        }
 
         const uint32_t E = d.n_embd, F = d.n_ff, hd = d.head_dim;
         const uint32_t q_dim = d.n_head * hd, kv_dim = d.n_kv * hd;
@@ -131,13 +147,17 @@ Result<void> CudaDenseDecoder::init(CudaBackend& be, const DenseDecoderDesc& d) 
         if (auto r = check(api_->cuMemsetD8Async(v_cache_, 0, kv_bytes, be.stream()), "memset v"); !r) return r;
 
         const std::pair<CUdeviceptr*, size_t> bufs[] = {
-            {&hidden_, size_t(kMaxBatch) * E}, {&xn_, size_t(kMaxBatch) * E}, {&qkv_, size_t(kMaxBatch) * (size_t(q_dim) + 2 * kv_dim)}, {&attn_, size_t(kMaxBatch) * q_dim}, {&proj_, size_t(kMaxBatch) * E},
-            {&gu_, size_t(kMaxBatch) * 2 * size_t(F)}, {&mid_, size_t(kMaxBatch) * F}, {&logits_, size_t(kMaxBatch) * d.vocab}, {&pos_, 4}};
+            {&hidden_, size_t(kMaxBatch) * E}, {&xn_, size_t(kMaxBatch) * E}, {&qkv_, size_t(kMaxBatch) * (size_t(q_dim) + 2 * kv_dim)},
+            {&attn_, size_t(kMaxBatch) * q_dim}, {&attn_split_, size_t(kMaxBatch) * kAttnSplits * d.n_head * (hd + 2)}, {&proj_, size_t(kMaxBatch) * E},
+            {&gu_, size_t(kMaxBatch) * 2 * size_t(F)}, {&mid_, size_t(kMaxBatch) * F}, {&logits_, size_t(kMaxBatch) * d.vocab},
+            {&argmax_val_, size_t(kMaxBatch) * kArgmaxBlocks}, {&argmax_idx_, size_t(kMaxBatch) * kArgmaxBlocks},
+            {&argmax_out_, size_t(kMaxBatch)}, {&pos_, 4}};
         for (const auto& [dst, n] : bufs) {
             a = alloc(n * 4); if (!a) return a.error(); *dst = *a;
         }
         if (auto r = check(api_->cuMemAllocHost(&host_, 64 + size_t(kMaxBatch) * (size_t(E) + d.vocab) * 4), "cuMemAllocHost"); !r) return r;
         host_pos_ = static_cast<uint32_t*>(host_);
+        host_argmax_ = host_pos_ + 1;
         host_x_ = reinterpret_cast<float*>(static_cast<char*>(host_) + 64);
         host_logits_ = host_x_ + size_t(kMaxBatch) * E;
         if (auto r = check(api_->cuStreamSynchronize(be.stream()), "sync"); !r) return r;
@@ -176,7 +196,6 @@ Result<void> CudaDenseDecoder::init(CudaBackend& be, const DenseDecoderDesc& d) 
             }
         }
     }
-    ready_ = true;
     ready_ = true;
     return {};
 }
@@ -224,17 +243,33 @@ void CudaDenseDecoder::shutdown() {
     if (host_) api_->cuMemFreeHost(host_);
     host_ = nullptr;
     host_pos_ = nullptr;
+    host_argmax_ = nullptr;
     host_x_ = host_logits_ = nullptr;
     layers_.clear();
     ready_ = false;
 }
 
-Result<void> CudaDenseDecoder::launch(CUfunction f, unsigned grid_x, unsigned grid_y, unsigned block, void** args) {
-    return check(api_->cuLaunchKernel(f, grid_x, grid_y, 1, block, 1, 1, 0, be_->stream(), args, nullptr), "launch");
+Result<void> CudaDenseDecoder::launch(CUfunction f, unsigned grid_x, unsigned grid_y, unsigned block, void** args,
+                                      unsigned grid_z) {
+    return check(api_->cuLaunchKernel(f, grid_x, grid_y, grid_z, block, 1, 1, 0, be_->stream(), args, nullptr), "launch");
 }
 
 Result<void> CudaDenseDecoder::gemv(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, uint32_t m, uint32_t n, uint32_t k) {
     const unsigned panels = (n + 7) / 8;
+    if (panels <= 2048u && k >= 128u && f_gemv_coop1_ && f_gemv_coop4_) {
+        if (m == 1u) {
+            void* args[] = {&x, &w, &y, &n, &k};
+            return launch(f_gemv_coop1_, panels, 1, 128, args);
+        }
+        for (uint32_t m0 = 0; m0 < m; m0 += 4) {
+            uint32_t mc = (m - m0 < 4u) ? (m - m0) : 4u;
+            CUdeviceptr xm = x + size_t(m0) * k * 4;
+            CUdeviceptr ym = y + size_t(m0) * n * 4;
+            void* args[] = {&xm, &w, &ym, &mc, &n, &k};
+            if (auto r = launch(f_gemv_coop4_, panels, 1, 128, args); !r) return r;
+        }
+        return {};
+    }
     const unsigned blocks = (panels + 3) / 4;
     for (uint32_t m0 = 0; m0 < m; m0 += 4) {
         uint32_t mc = (m - m0 < 4u) ? (m - m0) : 4u;
@@ -246,21 +281,20 @@ Result<void> CudaDenseDecoder::gemv(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
     return {};
 }
 
-Result<void> CudaDenseDecoder::enqueue_step(uint32_t m, bool with_logits, bool all_token_logits) {
+Result<void> CudaDenseDecoder::enqueue_step(uint32_t m, uint32_t logits_mode, bool long_ctx) {
     CUstream st = be_->stream();
     uint32_t E = d_.n_embd, F = d_.n_ff, hd = d_.head_dim, n_head = d_.n_head, n_kv = d_.n_kv, max_ctx = d_.max_ctx;
     const uint32_t q_dim = n_head * hd, kv_dim = n_kv * hd;
     float eps = d_.rms_eps;
     float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-    const uint32_t mode = !with_logits ? 0u : ((all_token_logits && m > 1u) ? 2u : 1u);
-    const uint32_t gi = (m - 1u) * 3u + mode;
+    const uint32_t gi = ((long_ctx ? kMaxBatch : 0u) + (m - 1u)) * 5u + logits_mode;
     size_t ei = 0;
     auto rec = [&]() { if (prof_enabled_ && m == 1u && !exec_[gi] && ei < prof_evs_.size()) api_->cuEventRecord(prof_evs_[ei++], st); };
     rec();
     if (auto r = check(api_->cuMemcpyHtoDAsync(pos_, host_pos_, 4, st), "upload pos"); !r) return r;
     if (auto r = check(api_->cuMemcpyHtoDAsync(hidden_, host_x_, size_t(m) * E * 4, st), "upload x"); !r) return r;
     rec();
-    const unsigned norm_threads = E >= 1024 ? 1024 : ((E + 31) / 32) * 32;
+    const unsigned norm_threads = ((E & 3u) == 0u) ? ((E >= 1024u) ? 256u : (((E >> 2) + 31u) / 32u) * 32u) : (E >= 1024u ? 1024u : ((E + 31u) / 32u) * 32u);
     {
         CUdeviceptr w = layers_[0].attn_norm;
         void* args[] = {&hidden_, &w, &xn_, &E, &eps};
@@ -277,8 +311,16 @@ Result<void> CudaDenseDecoder::enqueue_step(uint32_t m, bool with_logits, bool a
             void* args[] = {&qkv_, &qn, &kn, &inv_freq_, &pos_, &kc, &vc, &n_head, &n_kv, &hd, &max_ctx, &eps};
             if (auto r = launch(f_qk_, n_head + 2 * n_kv, m, hd / 2, args); !r) return r;
             rec();
-            void* aargs[] = {&qkv_, &kc, &vc, &attn_, &pos_, &n_head, &n_kv, &max_ctx, &scale};
-            if (auto r = launch(f_attn_, n_head, m, 512, aargs); !r) return r;
+            if (long_ctx) {
+                uint32_t ns = kAttnSplits;
+                void* aargs[] = {&qkv_, &kc, &vc, &attn_, &attn_split_, &pos_, &n_head, &n_kv, &max_ctx, &scale, &ns};
+                if (auto r = launch(f_attn_split_, n_kv, m, 256, aargs, ns); !r) return r;
+                void* cargs[] = {&attn_split_, &attn_, &pos_, &n_head, &hd, &ns};
+                if (auto r = launch(f_attn_comb_, n_head, m, hd, cargs); !r) return r;
+            } else {
+                void* aargs[] = {&qkv_, &kc, &vc, &attn_, &pos_, &n_head, &n_kv, &max_ctx, &scale};
+                if (auto r = launch(f_attn_, n_head, m, 512, aargs); !r) return r;
+            }
             rec();
         }
         if (auto r = gemv(attn_, L.o, proj_, m, E, q_dim); !r) return r;
@@ -305,24 +347,36 @@ Result<void> CudaDenseDecoder::enqueue_step(uint32_t m, bool with_logits, bool a
             rec();
         }
     }
-    if (with_logits) {
-        const bool want_all = all_token_logits && m > 1u;
+    if (logits_mode != 0u) {
+        const bool want_all = (logits_mode == 2u || logits_mode == 4u) && m > 1u;
+        const bool argmax_only = (logits_mode == 3u || logits_mode == 4u);
         const uint32_t lm_m = want_all ? m : 1u;
         const CUdeviceptr lm_x = want_all ? xn_ : (xn_ + size_t(m - 1u) * E * 4);
         if (auto r = gemv(lm_x, lm_head_, logits_, lm_m, d_.vocab, E); !r) return r;
-        rec();
-        if (auto r = check(api_->cuMemcpyDtoHAsync(host_logits_, logits_, size_t(lm_m) * d_.vocab * 4, st), "download logits"); !r) return r;
-        rec();
+        if (argmax_only) {
+            uint32_t v = d_.vocab, nb = kArgmaxBlocks;
+            void* a1[] = {&logits_, &argmax_val_, &argmax_idx_, &v, &nb};
+            if (auto r = launch(f_argmax1_, nb, lm_m, 256, a1); !r) return r;
+            void* a2[] = {&argmax_val_, &argmax_idx_, &argmax_out_, &nb};
+            if (auto r = launch(f_argmax2_, 1, lm_m, 256, a2); !r) return r;
+            rec();
+            if (auto r = check(api_->cuMemcpyDtoHAsync(host_argmax_, argmax_out_, size_t(lm_m) * 4, st), "download argmax"); !r) return r;
+            rec();
+        } else {
+            rec();
+            if (auto r = check(api_->cuMemcpyDtoHAsync(host_logits_, logits_, size_t(lm_m) * d_.vocab * 4, st), "download logits"); !r) return r;
+            rec();
+        }
     }
     return {};
 }
 
 Result<void> CudaDenseDecoder::step(const float* x, uint32_t pos, float* logits) {
-    return step_batch(x, 1, pos, logits, false);
+    return step_batch(x, 1, pos, logits, false, nullptr);
 }
 
 Result<void> CudaDenseDecoder::step_batch(const float* x, uint32_t n_tokens, uint32_t pos0, float* logits,
-                                          bool all_token_logits) {
+                                          bool all_token_logits, uint32_t* out_argmax) {
     if (n_tokens == 0) return {};
     if (!ready_) return fail("cuda decode: not initialized");
     if (n_tokens > kMaxBatch) return fail("cuda decode: batch size exceeds kMaxBatch");
@@ -330,8 +384,10 @@ Result<void> CudaDenseDecoder::step_batch(const float* x, uint32_t n_tokens, uin
     if (auto r = be_->make_current(); !r) return r;
     std::memcpy(host_x_, x, size_t(n_tokens) * d_.n_embd * 4);
     *host_pos_ = pos0;
-    const uint32_t mode = !logits ? 0u : ((all_token_logits && n_tokens > 1u) ? 2u : 1u);
-    const uint32_t gi = (n_tokens - 1u) * 3u + mode;
+    const bool want_all = all_token_logits && n_tokens > 1u;
+    const uint32_t mode = logits ? (want_all ? 2u : 1u) : (out_argmax ? (want_all ? 4u : 3u) : 0u);
+    const bool long_ctx = has_gqa_split_ && (pos0 + n_tokens >= kLongCtxThresh);
+    const uint32_t gi = ((long_ctx ? kMaxBatch : 0u) + (n_tokens - 1u)) * 5u + mode;
     CUstream st = be_->stream();
 
     const char* env = std::getenv("RI_CUDA_GRAPH");
@@ -341,7 +397,7 @@ Result<void> CudaDenseDecoder::step_batch(const float* x, uint32_t n_tokens, uin
         graph_tried_[gi] = true;
         // Capture once; replays read the new position and embedding from the same pinned buffers.
         if (api_->cuStreamBeginCapture(st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS) {
-            auto er = enqueue_step(n_tokens, logits != nullptr, all_token_logits);
+            auto er = enqueue_step(n_tokens, mode, long_ctx);
             CUgraph g = nullptr;
             const CUresult ec = api_->cuStreamEndCapture(st, &g);
             if (er && ec == CUDA_SUCCESS && g) {
@@ -362,7 +418,7 @@ Result<void> CudaDenseDecoder::step_batch(const float* x, uint32_t n_tokens, uin
     if (exec_[gi]) {
         if (auto r = check(api_->cuGraphLaunch(exec_[gi], st), "cuGraphLaunch"); !r) return r;
     } else {
-        if (auto r = enqueue_step(n_tokens, logits != nullptr, all_token_logits); !r) return r;
+        if (auto r = enqueue_step(n_tokens, mode, long_ctx); !r) return r;
     }
     if (auto r = check(api_->cuStreamSynchronize(st), "sync step"); !r) return r;
     if (prof_enabled_ && n_tokens == 1u && !exec_[gi]) {
@@ -387,16 +443,30 @@ Result<void> CudaDenseDecoder::step_batch(const float* x, uint32_t n_tokens, uin
             prof_.down_ms += dt(ei, ei + 1); ei += 1;
             prof_.rms_ms += dt(ei, ei + 1); ei += 1;
         }
-        if (logits) {
+        if (mode != 0u) {
             prof_.lm_ms += dt(ei, ei + 1); ei += 1;
             prof_.d2h_ms += dt(ei, ei + 1); ei += 1;
         }
         ++prof_steps_;
     }
     if (logits) {
-        const size_t out_rows = (all_token_logits && n_tokens > 1u) ? n_tokens : 1u;
+        const size_t out_rows = want_all ? n_tokens : 1u;
         std::memcpy(logits, host_logits_, out_rows * d_.vocab * 4);
+    } else if (out_argmax) {
+        const size_t out_rows = want_all ? n_tokens : 1u;
+        std::memcpy(out_argmax, host_argmax_, out_rows * sizeof(uint32_t));
     }
+    return {};
+}
+
+Result<void> CudaDenseDecoder::download_logits(float* dst, uint32_t row) const {
+    if (!ready_) return fail("cuda decode: not initialized");
+    if (auto r = be_->make_current(); !r) return r;
+    CUstream st = be_->stream();
+    const size_t bytes = size_t(d_.vocab) * 4;
+    if (auto r = check(api_->cuMemcpyDtoHAsync(host_logits_, logits_ + size_t(row) * bytes, bytes, st), "lazy download logits"); !r) return r;
+    if (auto r = check(api_->cuStreamSynchronize(st), "sync lazy logits"); !r) return r;
+    std::memcpy(dst, host_logits_, bytes);
     return {};
 }
 

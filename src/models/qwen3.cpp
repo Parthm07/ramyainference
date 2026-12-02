@@ -91,6 +91,8 @@ void Qwen3Model::shutdown() {
     cuda_dec_.reset(); // before gpu_: the decoder's VRAM belongs to the backend's context
     cuda_dec_tried_ = false;
     host_kv_valid_ = dev_kv_valid_ = 0;
+    cuda_logits_stale_ = false;
+    cuda_argmax_valid_ = false;
     gpu_.reset();
     gpu_init_attempted_ = false;
     if (!loaded_) return;
@@ -425,6 +427,8 @@ void Qwen3Model::reset_kv() {
     // O(1) logical KV reset: attention strictly reads [0..seq_len-1] written before attendance.
     host_kv_valid_ = 0;
     dev_kv_valid_ = 0;
+    cuda_logits_stale_ = false;
+    cuda_argmax_valid_ = false;
 }
 
 void Qwen3Model::embed_token(int32_t token_id, float* dst) const {
@@ -477,6 +481,38 @@ Result<void> Qwen3Model::eval_verify_tokens(const int32_t* tokens, size_t n_toke
                                             std::vector<int32_t>& out_argmax) {
     if (n_tokens == 0) { out_argmax.clear(); return {}; }
     if (n_tokens > 8) return fail("eval_verify_tokens requires n_tokens <= 8 for strict invariance");
+    if (cuda_decode_ready()) {
+        for (size_t t = 0; t < n_tokens; ++t) {
+            if (tokens[t] < 0 || static_cast<uint32_t>(tokens[t]) >= cfg_.vocab_size) {
+                return fail("Token ID out of vocabulary range");
+            }
+        }
+        if (pos0 + n_tokens > run_cfg_.max_context) {
+            return fail("Sequence position exceeds allocated max_context");
+        }
+        ensure_scratch(n_tokens);
+        cuda_argmax_valid_ = false;
+        cuda_logits_stale_ = false;
+        const double tc0 = run_cfg_.enable_timing ? qpc_now_ms(qpc_freq()) : 0.0;
+        if (dev_kv_valid_ < pos0) {
+            if (auto r = cuda_dec_->upload_kv(k_cache_, v_cache_, dev_kv_valid_, pos0); !r) return r;
+        }
+        for (size_t t = 0; t < n_tokens; ++t) embed_token(tokens[t], hidden_buf_.data() + t * cfg_.n_embd);
+        uint32_t u32_argmax[8]{};
+        if (auto r = cuda_dec_->step_batch(hidden_buf_.data(), static_cast<uint32_t>(n_tokens), pos0, nullptr,
+                                           n_tokens > 1, u32_argmax); !r) {
+            return r;
+        }
+        dev_kv_valid_ = pos0 + static_cast<uint32_t>(n_tokens);
+        host_kv_valid_ = (std::min)(host_kv_valid_, pos0);
+        if (run_cfg_.enable_timing) {
+            timing_.ffn_ms += qpc_now_ms(qpc_freq()) - tc0;
+            timing_.total_tokens += n_tokens;
+        }
+        out_argmax.resize(n_tokens);
+        for (size_t t = 0; t < n_tokens; ++t) out_argmax[t] = static_cast<int32_t>(u32_argmax[t]);
+        return {};
+    }
     auto r = eval_tokens_impl(tokens, n_tokens, pos0, true, true);
     if (!r) return r.error();
     out_argmax.resize(n_tokens);
@@ -625,6 +661,8 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
     }
 
     ensure_scratch(n_tokens);
+    cuda_argmax_valid_ = false;
+    cuda_logits_stale_ = false;
 
     // Whole-model GPU decode & verify/short-batch (< 32 tokens, chunked into <= kMaxBatch = 8).
     if (n_tokens < 32 && cuda_decode_ready()) {
@@ -644,12 +682,18 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
             }
             const bool need_logits = compute_logits && (want_all || off + chunk == n_tokens);
             float* out_logits = nullptr;
+            uint32_t* out_argmax = nullptr;
             if (need_logits) {
-                out_logits = want_all ? (verify_logits_buf_.data() + off * cfg_.vocab_size) : logits_buf_.data();
+                if (want_all) out_logits = verify_logits_buf_.data() + off * cfg_.vocab_size;
+                else out_argmax = &cuda_argmax_;
             }
             if (auto r = cuda_dec_->step_batch(hidden_buf_.data(), static_cast<uint32_t>(chunk),
-                                               pos0 + static_cast<uint32_t>(off), out_logits, want_all); !r) {
+                                               pos0 + static_cast<uint32_t>(off), out_logits, want_all, out_argmax); !r) {
                 return r;
+            }
+            if (out_argmax) {
+                cuda_argmax_valid_ = true;
+                cuda_logits_stale_ = true;
             }
             off += chunk;
         }
@@ -900,7 +944,16 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
     return {};
 }
 
+const float* Qwen3Model::logits() const {
+    if (cuda_logits_stale_ && cuda_dec_) {
+        (void)cuda_dec_->download_logits(const_cast<float*>(logits_buf_.data()), 0);
+        cuda_logits_stale_ = false;
+    }
+    return logits_buf_.data();
+}
+
 uint32_t Qwen3Model::sample_greedy() const {
+    if (cuda_argmax_valid_) return cuda_argmax_;
     return sample_argmax_f32(logits_buf_.data(), cfg_.vocab_size);
 }
 

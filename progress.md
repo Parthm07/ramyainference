@@ -493,3 +493,35 @@ Alternating 3-run benchmarks on `Qwen3-0.6B-Q8_0` (`-p 512 -n 128 -r 3`, `llama-
 `RI_CUDA_PROFILE=1` non-graphed decode breakdown (`d=0` `8.019 ms/tok`, `d=4096` `9.130 ms/tok`):
 - `d=0`: `qkv=1.113 | qk_rope=0.232 | attn=0.513 | o=1.099 | gu=1.740 | swiglu=0.160 | down=0.707 | rms=1.212 | lm=0.895 | xfer=0.232 ms`.
 - `d=4096`: `attn=3.308 ms` (16 threadblocks on 20 SMs, scalar BF16 loads) dominates the `+3.69 ms` graph delta vs `d=0`.
+
+### 2026-12-03 — Item 2: Q8_0 CUDA decode tuning (GPU argmax, cooperative GEMV, GQA Split-K Flash-Decoding, vectorized RMSNorm)
+
+Kept changes (`src/gpu_cuda/{kernels/matmul.cu,kernels/decode.cu,kernels_ptx.inc,cuda_decoder.hpp,cuda_decoder.cpp}`, `src/models/qwen3.{hpp,cpp}`, `tests/test_cuda.cpp`):
+- **2B GPU 2-stage argmax + lazy logits download (`argmax_stage1`, `argmax_stage2`, `Qwen3Model::logits()`):** computes exact smallest-index greedy argmax on GPU and transfers 4 B instead of `vocab * 4` B (608 KB) over PCIe per token. `d=0` `217.01 -> 225.92 ± 3.59 t/s`.
+- **2D Cooperative 4-warps-per-panel GEMV (`q8p8_gemv_coop1` 40 regs / `128 B` smem, `q8p8_gemv_coop4` 96 regs / `512 B` smem):** splits K-blocks across 4 warps when `panels <= 2048 && k >= 128`, raising narrow-projection occupancy 4x on `qkv`, `o`, `gate_up`, `down`. `d=0` `225.92 -> 234.65 ± 2.19 t/s`.
+- **2F Dual-regime attention (`load_bf_vec<D>` + `attn_gqa{2,4}_split_hd{64,128,256}` + `attn_combine`, `kAttnSplits = 5`, `kLongCtxThresh = 1024`):** short contexts (`<1024`) avoid combine overhead; long contexts load K/V once per GQA group (`40` blocks = `2.0 blocks/SM` on 20 SMs) using 64/128-bit coalesced BF16 loads. `d=0` `239.92 ± 1.88 t/s`, `d=4096` `120.42 -> 127.91 t/s`.
+- **2I Vectorized `float4` register-cached RMSNorm / AddRMSNorm + 2-barrier `block_sum` + `rsqrtf`:** launches `256` threads (`8` warps) when `E % 4 == 0`, eliminating the second global read of `x`/`hidden` and 1 barrier per norm (`57` calls/tok). `RI_CUDA_PROFILE=1` `rms`: `0.768 ms -> 0.530 ms` (`-31%`).
+- **2J Split-K attention deferred V load (`attn_gqa_split_impl`):** computes all `G` query dot products before loading `vv0/vv1`, overlapping `__expf` SFU latency with V fetch and reducing `attn_gqa2_split_hd128` from 54 to 49 regs (`attn_gqa2_split_hd256`: `88 -> 73` regs, `0` stack/spill across all targets). `attn` in `RI_CUDA_PROFILE=1` `d=4096`: `2.990 -> 2.819 ms` (`471.6 MB -> 167.3 GB/s`, `92%` of achievable DRAM read ceiling); warm 3-run alternating `d=4096` hit `131.39 ± 1.51 t/s` (`[132.81, 131.56, 129.80]`).
+
+Negative / reverted experiments (not kept):
+- **2A** `M=1` `q8p8_gemv1` (2 warps/block, 40 regs) across all layers (before 2D): `218.82 ± 2.00 t/s` vs `217.01` baseline — within noise; reverted.
+- **2C** Naive per-Q-head Split-K (`attn_split_hd*`): `attn=3.401 ms` vs `3.308 ms` at `d=4096` (loaded GQA=2 KV twice + combine cost); reverted.
+- **2E** Fused Q8 activation quantization + `__dp4a`: `184.7 t/s` vs `229.7 t/s` (`test_cuda [4]`): slower on `sm_89` because FP32 executes on both 64-core partitions whereas INT32/DP4A uses half, plus per-block scale loads/muls, and `attn_decode_q8` exceeded `1e-2f` tolerance on one test vector; reverted.
+- **2G** Fused SwiGLU inside `q8p8_gemv_coop{1,4}_swiglu`: `d=0` dropped `239.92 -> 234.78 ± 2.08 t/s` (recomputed `expf`+div `N/8 = 128x` on SFU instead of 12 KB `mid_` in L2); reverted.
+- **2H** Dedicated 40-reg `M=1` `q8p8_gemv1` only for `panels > 2048` (`lm_head`): `d=0` `228.18 ± 8.61 t/s` (alternating `234.31 t/s`) vs `239.92 t/s` (already hitting `95-99%` of achievable read BW on `lm_head` with `q8p8_gemv`); reverted.
+- `kAttnSplits = 10` (`80 blocks`) vs `5`: `127.03 t/s` vs `128.93 t/s` at `d=4096`; kept `5`.
+- **2K** `SPLIT_WARPS = 16` (`512` threads/block, `64` regs): `129.67 ± 2.38 t/s` vs `131.39 t/s` at `d=4096`; reverted to `8`.
+- **2L** `__sincosf` in `qk_norm_rope_kv`: `128.61 t/s` (`d=4096`) / `231.28 t/s` (`d=0`) vs `131.39` / `237.93`; reverted to `sincosf`.
+
+Final Item 2 verification (`0` failures across all 8 test suites: `test_slice1`, `test_slice2_kernels`, `test_slice2` [3] `230.1 -> 330.5 t/s` 1.44x, `test_slice3_kernels`, `test_slice3`, `test_inkling2`, `test_slice4`, `test_cuda` `[0b]..[0f]` CPU emulations + GPU checks + `[4]` `100.0%` greedy parity):
+- Achievable VRAM BW (`test_cuda [3]`, 128 MiB): read `181.3 GB/s` (94% of 192 GB/s), copy `166.8 GB/s`; `14336x4096` `M=1` kernel `0.366 ms` (`171 GB/s`, 89% of 192 / 94% of achievable).
+- Alternating 3-run `Qwen3-0.6B-Q8_0` (`-p 512 -n 128 -r 1 x3`, `llama-bench` b12926 `a14280f11`, GPU `49->55 C`, `2730/8201 MHz`):
+
+| Condition / Engine | pp512 (t/s) | tg128 (t/s) |
+|---|---:|---:|
+| `d=0`, `ramyainfer --gpu auto` | `515.14 ± 30.69` | `231.26 ± 5.90` (`[236.87, 225.10, 231.82]`, `4.32 ms/tok`) |
+| `d=0`, `llama-bench -ngl 99` | `18435.08 ± 680.02` | `213.77 ± 2.55` (`[212.70, 211.94, 216.68]`) |
+| `d=4096`, `ramyainfer --gpu auto --ctx 8192` | `189.78 ± 16.23` | `127.87 ± 4.24` (`[129.18, 123.12, 131.31]`, `7.82 ms/tok`) |
+| `d=4096`, `llama-bench -ngl 99 -d 4096` | `11837.64 ± 73.85` | `135.70 ± 1.07` (`[135.44, 136.88, 134.79]`) |
+
+Summary: `d=0` beats `llama-bench` by `+8.2%` (warm peak runs `237.93 ± 6.17 t/s`, up to `244.66 t/s`, reaching ~88–91% of achievable DRAM BW including KV). `d=4096` closed 82% of the gap (`120.42 -> 127.87..131.39 t/s` vs `llama-bench` `135.70 t/s`); remaining gap at `d=4096` is 128-panel (`o`/`down`) 7th-wave tail across 20 SMs plus prior 2.8s CPU `pp512` heating the shared TDP package (moving `pp512` onto GPU in Item 6 will eliminate that thermal headwind).

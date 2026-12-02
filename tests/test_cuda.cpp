@@ -8,6 +8,7 @@
 #include "models/qwen3.hpp"
 #include "models/qwen35.hpp"
 #include "kernels/kquant.hpp"
+#include "kernels/ref_kernels.hpp"
 #include "gpu_cuda/kernels/kquant_index.hpp"
 #include "test_paths.hpp"
 
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -293,6 +295,105 @@ void test_decode_batch_index_emulation() {
         }
     }
     std::printf("[0b] decode.cu blockIdx.y batch index emulation: PASS\n");
+    // [0c] CPU emulation of 2-stage GPU argmax tie-breaking & indexing against sample_argmax_f32.
+    std::mt19937 arng(99);
+    std::uniform_real_distribution<float> adist(-20.0f, 20.0f);
+    for (uint32_t n : {7u, 256u, 1023u, 151936u}) {
+        std::vector<float> v(n);
+        for (float& x : v) x = adist(arng);
+        v[n / 2] = 25.0f;
+        if (n > 3) v[n - 2] = 25.0f; // tie: smallest index (n / 2) must win
+        const uint32_t nb = 128u;
+        std::vector<float> pv(nb, -std::numeric_limits<float>::infinity());
+        std::vector<uint32_t> pi(nb, 0xffffffffu);
+        for (uint32_t bx = 0; bx < nb; ++bx) {
+            for (uint32_t tid = 0; tid < 256u; ++tid) {
+                float bv = -std::numeric_limits<float>::infinity();
+                uint32_t bi = 0xffffffffu;
+                for (uint32_t i = bx * 256u + tid; i < n; i += nb * 256u) {
+                    if (v[i] > bv || (v[i] == bv && i < bi)) { bv = v[i]; bi = i; }
+                }
+                if (bv > pv[bx] || (bv == pv[bx] && bi < pi[bx])) { pv[bx] = bv; pi[bx] = bi; }
+            }
+        }
+        float bv = -std::numeric_limits<float>::infinity();
+        uint32_t bi = 0xffffffffu;
+        for (uint32_t b = 0; b < nb; ++b) {
+            if (pv[b] > bv || (pv[b] == bv && pi[b] < bi)) { bv = pv[b]; bi = pi[b]; }
+        }
+        CHECK(bi == sample_argmax_f32(v.data(), n), "GPU argmax CPU emulation mismatch");
+    }
+    std::printf("[0c] GPU 2-stage argmax CPU emulation: PASS\n");
+    // [0d] CPU emulation of 4-warp cooperative panel indexing (q8p8_gemv_coop1/coop4) across K-blocks.
+    for (uint32_t N : {8u, 13u, 77u, 1024u}) {
+        for (uint32_t K : {32u, 128u, 1024u}) {
+            const uint32_t n_panels = (N + 7u) >> 3, full = N >> 3, n_kb = K >> 5;
+            std::vector<uint8_t> vis(size_t(N) * K, 0);
+            for (uint32_t p = 0; p < n_panels; ++p) {
+                const uint32_t lanes = (p < full) ? 8u : (N & 7u);
+                for (uint32_t wid = 0; wid < 4u; ++wid) {
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        const uint32_t kb_off = lane >> 2, seg = lane & 3u;
+                        for (uint32_t kb0 = wid * 8u; kb0 < n_kb; kb0 += 32u) {
+                            const uint32_t kb = kb0 + kb_off;
+                            if (kb >= n_kb) continue;
+                            for (uint32_t r = 0; r < lanes; ++r) {
+                                for (uint32_t i = 0; i < 8u; ++i) {
+                                    const size_t idx = size_t(p * 8u + r) * K + kb * 32u + seg * 8u + i;
+                                    CHECK(vis[idx] == 0, "q8p8_gemv_coop duplicate element");
+                                    vis[idx] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (uint8_t v : vis) CHECK(v == 1, "q8p8_gemv_coop missed element");
+        }
+    }
+    std::printf("[0d] q8p8_gemv_coop CPU index emulation: PASS\n");
+    // [0e] CPU emulation of GQA-grouped Split-K attention head/split indexing & coverage.
+    for (uint32_t gqa : {2u, 4u}) {
+        const uint32_t n_kv = 4u, n_head = n_kv * gqa, ns = 5u;
+        for (uint32_t n_ctx : {1u, 127u, 128u, 513u, 4200u}) {
+            std::vector<uint32_t> cov(size_t(n_head) * n_ctx, 0);
+            for (uint32_t kh = 0; kh < n_kv; ++kh) {
+                for (uint32_t s = 0; s < ns; ++s) {
+                    if (n_ctx < 128u && s > 0u) continue;
+                    const uint32_t ps = (n_ctx < 128u) ? 0u : static_cast<uint32_t>((uint64_t(n_ctx) * s) / ns);
+                    const uint32_t pe = (n_ctx < 128u) ? n_ctx : static_cast<uint32_t>((uint64_t(n_ctx) * (s + 1u)) / ns);
+                    CHECK(pe > ps, "empty GQA split");
+                    for (uint32_t g = 0; g < gqa; ++g) {
+                        const uint32_t h = kh * gqa + g;
+                        for (uint32_t p = ps; p < pe; ++p) cov[size_t(h) * n_ctx + p] += 1u;
+                    }
+                }
+            }
+            for (uint32_t c : cov) CHECK(c == 1u, "GQA split coverage error");
+        }
+    }
+    std::printf("[0e] GQA Split-K CPU emulation: PASS\n");
+    // [0f] CPU emulation of float4 RMSNorm/AddRMSNorm element coverage across E=333, 384, 1024, 4096.
+    for (uint32_t te : {333u, 384u, 1024u, 4096u}) {
+        const uint32_t bd = ((te & 3u) == 0u) ? ((te >= 1024u) ? 256u : (((te >> 2) + 31u) / 32u) * 32u) : (te >= 1024u ? 1024u : ((te + 31u) / 32u) * 32u);
+        std::vector<uint8_t> cov(te, 0);
+        if ((te & 3u) == 0u) {
+            const uint32_t n4 = te >> 2;
+            for (uint32_t tid = 0; tid < bd; ++tid) {
+                for (uint32_t j = tid; j < n4; j += bd) {
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        CHECK(cov[j * 4u + k] == 0, "rmsnorm float4 overlap");
+                        cov[j * 4u + k] = 1;
+                    }
+                }
+            }
+        } else {
+            for (uint32_t tid = 0; tid < bd; ++tid)
+                for (uint32_t i = tid; i < te; i += bd) { CHECK(cov[i] == 0, "rmsnorm scalar overlap"); cov[i] = 1; }
+        }
+        for (uint8_t v : cov) CHECK(v == 1u, "rmsnorm missed element");
+    }
+    std::printf("[0f] RMSNorm float4 coverage CPU emulation: PASS\n");
 }
 
 void test_decode_kernels(cuda::CudaBackend& cb) {
@@ -365,6 +466,27 @@ void test_decode_kernels(cuda::CudaBackend& cb) {
     }
     dn(y_seq.data(), dy, M * E * 4);
     CHECK(std::memcmp(y_bat.data(), y_seq.data(), M * E * 4) == 0, "add_rmsnorm M=5 vs M=1 bit mismatch");
+    for (uint32_t te : {333u, 384u, 1024u, 4096u}) {
+        std::vector<float> tx(te), tr(te), tw(te), ty(te), th(te), ref_y(te);
+        for (float& v : tx) v = dist(rng);
+        for (float& v : tr) v = dist(rng);
+        for (float& v : tw) v = dist(rng);
+        double ss = 0.0;
+        for (uint32_t i = 0; i < te; ++i) { float h = tx[i] + tr[i]; th[i] = h; ss += double(h) * h; }
+        double inv = 1.0 / std::sqrt(ss / double(te) + double(eps));
+        for (uint32_t i = 0; i < te; ++i) ref_y[i] = float(double(th[i]) * inv * double(tw[i]));
+        cuda::CUdeviceptr dtx = alloc(te * 4), dtr = alloc(te * 4), dtw = alloc(te * 4), dty = alloc(te * 4);
+        up(dtx, tx.data(), te * 4); up(dtr, tr.data(), te * 4); up(dtw, tw.data(), te * 4);
+        uint32_t nt = ((te & 3u) == 0u) ? ((te >= 1024u) ? 256u : (((te >> 2) + 31u) / 32u) * 32u) : (te >= 1024u ? 1024u : ((te + 31u) / 32u) * 32u);
+        uint32_t un = te;
+        void* aa[] = {&dtx, &dtr, &dtw, &dty, &un, &eps};
+        CHECK(api->cuLaunchKernel(f_add, 1, 1, 1, nt, 1, 1, 0, st, aa, nullptr) == cuda::CUDA_SUCCESS, "add_rms ref");
+        dn(ty.data(), dty, te * 4);
+        float max_e = 0.0f;
+        for (uint32_t i = 0; i < te; ++i) max_e = std::max(max_e, std::fabs(ty[i] - ref_y[i]));
+        CHECK(max_e < 1e-4f, "add_rmsnorm_f32 float4 vs CPU ref");
+        api->cuMemFree(dtx); api->cuMemFree(dtr); api->cuMemFree(dtw); api->cuMemFree(dty);
+    }
 
     // 3. swiglu_f32 M=5 vs 5x M=1
     cuda::CUdeviceptr dgu = alloc(M * 2 * F * 4), dmid = alloc(M * F * 4);
@@ -441,6 +563,109 @@ void test_decode_kernels(cuda::CudaBackend& cb) {
     }
     dn(gy_s.data(), dgy, 4 * 256 * 4);
     CHECK(std::memcmp(gy_b.data(), gy_s.data(), 4 * 256 * 4) == 0, "q8p8_gemv M=4 vs M=1 bit mismatch");
+
+    // 6. argmax_stage1 + argmax_stage2 GPU check across odd sizes, negatives, exact ties, and M=5 batch
+    cuda::CUfunction f_am1 = fn("argmax_stage1"), f_am2 = fn("argmax_stage2");
+    for (uint32_t n : {7u, 13u, 1023u, 151936u}) {
+        const uint32_t am = 5u, nb = 128u;
+        std::vector<float> av(am * n);
+        std::vector<uint32_t> aout(am, 0);
+        for (float& x : av) x = dist(rng) - 5.0f;
+        av[0 * n + 0] = -1.0f;
+        if (n >= 5) { av[1 * n + 2] = 9.5f; av[1 * n + n - 1] = 9.5f; } // tie test
+        cuda::CUdeviceptr dav = alloc(am * n * 4), dpv = alloc(am * nb * 4), dpi = alloc(am * nb * 4), dao2 = alloc(am * 4);
+        up(dav, av.data(), am * n * 4);
+        uint32_t un = n, unb = nb;
+        void* am1a[] = {&dav, &dpv, &dpi, &un, &unb};
+        CHECK(api->cuLaunchKernel(f_am1, nb, am, 1, 256, 1, 1, 0, st, am1a, nullptr) == cuda::CUDA_SUCCESS, "am1");
+        void* am2a[] = {&dpv, &dpi, &dao2, &unb};
+        CHECK(api->cuLaunchKernel(f_am2, 1, am, 1, 256, 1, 1, 0, st, am2a, nullptr) == cuda::CUDA_SUCCESS, "am2");
+        dn(aout.data(), dao2, am * 4);
+        for (uint32_t t = 0; t < am; ++t) {
+            CHECK(aout[t] == sample_argmax_f32(av.data() + t * n, n), "GPU argmax mismatch vs CPU ref");
+        }
+        api->cuMemFree(dav); api->cuMemFree(dpv); api->cuMemFree(dpi); api->cuMemFree(dao2);
+    }
+
+    // 7. Cooperative 4-warp q8p8_gemv_coop1/coop4 vs CPU ref + M=4 == M=1 bit-exactness on awkward shapes
+    cuda::CUfunction f_c1 = fn("q8p8_gemv_coop1"), f_c4 = fn("q8p8_gemv_coop4");
+    for (auto [tn, tk] : {std::pair{8u, 32u}, {13u, 64u}, {77u, 128u}, {1024u, 2048u}, {4099u, 1024u}}) {
+        Q8Mat wt = make_q8(rng, tn, tk);
+        const uint32_t cm = 4u, np = (tn + 7u) >> 3;
+        std::vector<float> tx(cm * tk), ty4(cm * tn), ty1(cm * tn), tref(cm * tn);
+        for (float& v : tx) v = dist(rng);
+        ref_matmul(tx.data(), wt.deq.data(), tref.data(), cm, tn, tk);
+        cuda::CUdeviceptr dwt = alloc(wt.packed.size()), dtx = alloc(cm * tk * 4), dty = alloc(cm * tn * 4);
+        up(dwt, wt.packed.data(), wt.packed.size()); up(dtx, tx.data(), cm * tk * 4);
+        uint32_t m4 = cm, un = tn, uk = tk;
+        void* a4[] = {&dtx, &dwt, &dty, &m4, &un, &uk};
+        CHECK(api->cuLaunchKernel(f_c4, np, 1, 1, 128, 1, 1, 0, st, a4, nullptr) == cuda::CUDA_SUCCESS, "coop4");
+        dn(ty4.data(), dty, cm * tn * 4);
+        CHECK(rel_err(ty4, tref) < 2e-5f, "q8p8_gemv_coop4 vs CPU ref mismatch");
+        for (uint32_t r = 0; r < cm; ++r) {
+            cuda::CUdeviceptr rx = dtx + r * tk * 4, ry = dty + r * tn * 4;
+            void* a1[] = {&rx, &dwt, &ry, &un, &uk};
+            CHECK(api->cuLaunchKernel(f_c1, np, 1, 1, 128, 1, 1, 0, st, a1, nullptr) == cuda::CUDA_SUCCESS, "coop1");
+        }
+        dn(ty1.data(), dty, cm * tn * 4);
+        CHECK(std::memcmp(ty4.data(), ty1.data(), cm * tn * 4) == 0, "q8p8_gemv_coop4 vs coop1 bit mismatch");
+        api->cuMemFree(dwt); api->cuMemFree(dtx); api->cuMemFree(dty);
+    }
+
+    // 8. GQA-grouped Split-K attention across hd=64/128/256, G=2/4, n_ctx={1, 127, 128, 513, 4200}, and M=5 == M=1
+    cuda::CUfunction f_comb = fn("attn_combine");
+    for (uint32_t gqa : {2u, 4u}) {
+        for (uint32_t thd : {64u, 128u, 256u}) {
+            const char* sname = (gqa == 2)
+                ? (thd == 64 ? "attn_gqa2_split_hd64" : thd == 128 ? "attn_gqa2_split_hd128" : "attn_gqa2_split_hd256")
+                : (thd == 64 ? "attn_gqa4_split_hd64" : thd == 128 ? "attn_gqa4_split_hd128" : "attn_gqa4_split_hd256");
+            const char* rname = (thd == 64) ? "attn_decode_hd64" : (thd == 128) ? "attn_decode_hd128" : "attn_decode_hd256";
+            cuda::CUfunction f_sp = fn(sname), f_rf = fn(rname);
+            uint32_t am = 5u, ankv = 4u, anh = ankv * gqa, amctx = 4256u, ns = 8u;
+            const uint32_t aqdim = anh * thd, aqkvdim = aqdim + 2u * ankv * thd;
+            const size_t akvb = size_t(ankv) * amctx * thd * 2;
+            std::vector<float> hqkv(am * aqkvdim), out_sp(am * aqdim), out_rf(am * aqdim), out_seq(am * aqdim);
+            std::vector<uint16_t> hkc(akvb / 2), hvc(akvb / 2);
+            for (float& x : hqkv) x = dist(rng);
+            for (size_t i = 0; i < hkc.size(); ++i) { hkc[i] = fp32_to_bf16(dist(rng)); hvc[i] = fp32_to_bf16(dist(rng)); }
+            cuda::CUdeviceptr dq2 = alloc(am * aqkvdim * 4), dk2 = alloc(akvb), dv2 = alloc(akvb), do2 = alloc(am * aqdim * 4);
+            cuda::CUdeviceptr dpart = alloc(size_t(am) * anh * ns * (thd + 2) * 4), dpos2 = alloc(4);
+            up(dq2, hqkv.data(), am * aqkvdim * 4); up(dk2, hkc.data(), akvb); up(dv2, hvc.data(), akvb);
+            float asc = 1.0f / std::sqrt(float(thd));
+            std::vector<uint32_t> pts_vec(am);
+            for (uint32_t p0t : {0u, 123u, 128u, 509u, 4195u}) {
+                up(dpos2, &p0t, 4);
+                void* sa[] = {&dq2, &dk2, &dv2, &do2, &dpart, &dpos2, &anh, &ankv, &amctx, &asc, &ns};
+                CHECK(api->cuLaunchKernel(f_sp, ankv, am, ns, 256, 1, 1, 0, st, sa, nullptr) == cuda::CUDA_SUCCESS, "gqa split");
+                void* ca[] = {&dpart, &do2, &dpos2, &anh, &thd, &ns};
+                CHECK(api->cuLaunchKernel(f_comb, anh, am, 1, thd, 1, 1, 0, st, ca, nullptr) == cuda::CUDA_SUCCESS, "gqa comb");
+                dn(out_sp.data(), do2, am * aqdim * 4);
+
+                for (uint32_t t = 0; t < am; ++t) {
+                    pts_vec[t] = p0t + t;
+                    up(dpos2, &pts_vec[t], 4);
+                    cuda::CUdeviceptr tq = dq2 + t * aqkvdim * 4, to = do2 + t * aqdim * 4;
+                    void* ra[] = {&tq, &dk2, &dv2, &to, &dpos2, &anh, &ankv, &amctx, &asc};
+                    CHECK(api->cuLaunchKernel(f_rf, anh, 1, 1, 512, 1, 1, 0, st, ra, nullptr) == cuda::CUDA_SUCCESS, "gqa ref");
+                }
+                dn(out_rf.data(), do2, am * aqdim * 4);
+                CHECK(rel_err(out_sp, out_rf) < 1e-5f, "GQA Split-K attention vs ref mismatch");
+
+                for (uint32_t t = 0; t < am; ++t) {
+                    pts_vec[t] = p0t + t;
+                    up(dpos2, &pts_vec[t], 4);
+                    cuda::CUdeviceptr tq = dq2 + t * aqkvdim * 4, to = do2 + t * aqdim * 4;
+                    void* sa1[] = {&tq, &dk2, &dv2, &to, &dpart, &dpos2, &anh, &ankv, &amctx, &asc, &ns};
+                    CHECK(api->cuLaunchKernel(f_sp, ankv, 1, ns, 256, 1, 1, 0, st, sa1, nullptr) == cuda::CUDA_SUCCESS, "gqa sp1");
+                    void* ca1[] = {&dpart, &to, &dpos2, &anh, &thd, &ns};
+                    CHECK(api->cuLaunchKernel(f_comb, anh, 1, 1, thd, 1, 1, 0, st, ca1, nullptr) == cuda::CUDA_SUCCESS, "gqa cb1");
+                }
+                dn(out_seq.data(), do2, am * aqdim * 4);
+                CHECK(std::memcmp(out_sp.data(), out_seq.data(), am * aqdim * 4) == 0, "GQA Split-K M=5 vs M=1 bit mismatch");
+            }
+            api->cuMemFree(dq2); api->cuMemFree(dk2); api->cuMemFree(dv2); api->cuMemFree(do2); api->cuMemFree(dpart); api->cuMemFree(dpos2);
+        }
+    }
 
     for (auto p : {dx, dr, dw, dy, dh_bat, dh_seq, dgu, dmid, dqn, dkn, dinv, dpos, dqkv_b, dqkv_s, dk_b, dv_b, dk_s, dv_s, dao, dwq, dgx, dgy})
         api->cuMemFree(p);

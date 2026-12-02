@@ -41,6 +41,9 @@ struct DenseDecoderDesc {
 class CudaDenseDecoder {
 public:
     static constexpr uint32_t kMaxBatch = 8;
+    static constexpr uint32_t kArgmaxBlocks = 128;
+    static constexpr uint32_t kAttnSplits = 5;
+    static constexpr uint32_t kLongCtxThresh = 1024;
     CudaDenseDecoder() = default;
     ~CudaDenseDecoder();
     CudaDenseDecoder(const CudaDenseDecoder&) = delete;
@@ -60,9 +63,12 @@ public:
     // [0, pos]). When logits != nullptr, writes [vocab] logits there.
     Result<void> step(const float* x, uint32_t pos, float* logits);
     // Multi-token decode/verify step (1 <= n_tokens <= kMaxBatch).
-    // If all_token_logits is false and logits != nullptr, downloads only the last token's [vocab] logits.
+    // If logits != nullptr, downloads [vocab] (last token) or [n_tokens * vocab] (all_token_logits).
+    // If logits == nullptr && out_argmax != nullptr, computes greedy argmax on GPU and downloads only 1..M ints,
+    // leaving last/all logits in VRAM for optional lazy download_logits().
     Result<void> step_batch(const float* x, uint32_t n_tokens, uint32_t pos0, float* logits,
-                            bool all_token_logits = false);
+                            bool all_token_logits = false, uint32_t* out_argmax = nullptr);
+    Result<void> download_logits(float* dst, uint32_t row = 0) const;
 
     // Copy KV cache positions [p0, p1) between host (same layout, max_ctx rows per head) and device.
     Result<void> upload_kv(const uint16_t* k_host, const uint16_t* v_host, uint32_t p0, uint32_t p1);
@@ -79,9 +85,10 @@ private:
 
     Result<CUdeviceptr> alloc(size_t bytes);
     Result<CUdeviceptr> upload(const void* host, size_t bytes);
-    Result<void> launch(CUfunction f, unsigned grid_x, unsigned grid_y, unsigned block, void** args);
+    Result<void> launch(CUfunction f, unsigned grid_x, unsigned grid_y, unsigned block, void** args,
+                        unsigned grid_z = 1);
     Result<void> gemv(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, uint32_t m, uint32_t n, uint32_t k);
-    Result<void> enqueue_step(uint32_t m, bool with_logits, bool all_token_logits);
+    Result<void> enqueue_step(uint32_t m, uint32_t logits_mode, bool long_ctx);
     Result<void> check(CUresult r, const char* what) const;
     void destroy_graphs();
 
@@ -95,20 +102,24 @@ private:
     std::vector<DevLayer> layers_;
     CUdeviceptr out_norm_ = 0, lm_head_ = 0, inv_freq_ = 0;
     CUdeviceptr k_cache_ = 0, v_cache_ = 0;
-    CUdeviceptr hidden_ = 0, xn_ = 0, qkv_ = 0, attn_ = 0, proj_ = 0, gu_ = 0, mid_ = 0, logits_ = 0, pos_ = 0;
+    CUdeviceptr hidden_ = 0, xn_ = 0, qkv_ = 0, attn_ = 0, attn_split_ = 0, proj_ = 0, gu_ = 0, mid_ = 0, logits_ = 0, pos_ = 0;
+    CUdeviceptr argmax_val_ = 0, argmax_idx_ = 0, argmax_out_ = 0;
     size_t kv_layer_elems_ = 0;
 
     // Pinned host staging: [pos u32 | pad | x (n_embd f32) | logits (vocab f32)]
     void* host_ = nullptr;
     uint32_t* host_pos_ = nullptr;
+    uint32_t* host_argmax_ = nullptr;
     float* host_x_ = nullptr;
     float* host_logits_ = nullptr;
 
-    CUfunction f_gemv_ = nullptr, f_rms_ = nullptr, f_add_rms_ = nullptr, f_qk_ = nullptr, f_attn_ = nullptr,
-               f_swiglu_ = nullptr;
+    CUfunction f_gemv_ = nullptr, f_gemv_coop1_ = nullptr, f_gemv_coop4_ = nullptr, f_rms_ = nullptr, f_add_rms_ = nullptr, f_qk_ = nullptr, f_attn_ = nullptr,
+               f_attn_split_ = nullptr, f_attn_comb_ = nullptr,
+               f_swiglu_ = nullptr, f_argmax1_ = nullptr, f_argmax2_ = nullptr;
 
+    bool has_gqa_split_ = false;
     bool graph_ok_ = false;
-    static constexpr uint32_t kGraphSlots = kMaxBatch * 3;
+    static constexpr uint32_t kGraphSlots = kMaxBatch * 10;
     bool graph_tried_[kGraphSlots]{};
     CUgraph graph_[kGraphSlots]{};
     CUgraphExec exec_[kGraphSlots]{};
