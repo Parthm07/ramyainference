@@ -626,7 +626,7 @@ bool test_nvfp4_kernels() {
             dequantize_row_nvfp4_ref(raw.data() + r * row_bytes, wf.data() + r * sh.cols, sh.cols);
         }
 
-        for (size_t M : {1, 2, 3, 5, 6, 7, 13}) {
+        for (size_t M : {1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13}) {
             auto x = make_random_f32(M * sh.cols, static_cast<uint32_t>(M * 41 + sh.cols));
             Q8ActBatch act;
             prepare_q8_activations(x.data(), M, sh.cols, act, nullptr);
@@ -673,7 +673,7 @@ bool test_nvfp4_kernels() {
                                 max_diff = (std::max)(max_diff, diff);
                             }
                         }
-                        if (max_diff > 0.0f) continue;
+                        CHECK(max_diff == 0.0f, "NVFP4 matmul mismatch vs reference");
                         if (jk.tier == IsaTier::AVX_VNNI && nth == 1) vnni_ref = y;
                         if (jk.tier == IsaTier::AVX_VNNI && !vnni_ref.empty()) {
                             CHECK(std::memcmp(y.data(), vnni_ref.data(), y.size() * sizeof(float)) == 0,
@@ -774,7 +774,10 @@ bool test_inkling2_tokenizer() {
     return true;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--nvfp4-only") == 0) {
+        return test_nvfp4_kernels() ? 0 : 1;
+    }
     std::printf("=== Slice 3A Kernel Verification Suite (PQ2_0 + Q4_0 + Hadamard FWHT-1024) ===\n");
     if (!test_packing_roundtrip_and_real_gguf()) return 1;
     if (!run_matmul_parity_suite<true>("PQ2_0", IsaTier::AVX_VNNI)) return 1;

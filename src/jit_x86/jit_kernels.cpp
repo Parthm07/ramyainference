@@ -1963,6 +1963,8 @@ struct GenPq2RlTile : Xbyak::CodeGenerator {
 // Zero stack bounce: nibbles are unpacked in YMM registers into u=w+12 and reused across NT tokens.
 struct GenNvfp4RlTile : Xbyak::CodeGenerator {
     GenNvfp4RlTile(bool use_vnni, int NT) : Xbyak::CodeGenerator(32768) {
+        // YMM13..15 hold constants; six tokens would alias them with temporaries.
+        if (NT < 1 || NT > 5) throw Xbyak::Error(Xbyak::ERR_BAD_PARAMETER);
         using namespace Xbyak;
         setDefaultEncoding(VexEncoding);
         auto acc = [&](int t) { return Ymm(t); };
@@ -2307,7 +2309,7 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
         for (uint32_t nt = 1; nt <= pq2_rl_nt_max; ++nt) {
             if (auto r = emit_jit_fn(arena, GenPq2RlTile(use_vnni, static_cast<int>(nt)), pq2_rl_tile[nt]); !r) return r.error();
         }
-        nvfp4_rl_nt_max = 6u;
+        nvfp4_rl_nt_max = 5u;
         for (uint32_t nt = 1; nt <= nvfp4_rl_nt_max; ++nt) {
             if (auto r = emit_jit_fn(arena, GenNvfp4RlTile(use_vnni, static_cast<int>(nt)), nvfp4_rl_tile[nt]); !r) return r.error();
         }

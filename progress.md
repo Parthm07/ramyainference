@@ -390,3 +390,16 @@ Whole-model GPU decode for dense Qwen3 (`src/gpu_cuda/cuda_decoder.*`, `kernels/
 - Used with `--gpu cuda` when the whole model fits in free VRAM (else CPU decode, reason shown in the gpu status line). Opt-in until validated on hardware; `auto` will use it afterwards.
 - Checks so far: attention kernel CPU-emulated against a plain softmax reference (head_dim 64/128/256, contexts 1-300 including warp-boundary tails); PTX assembles for sm_75-sm_120 with no spills. `test_cuda` [4] compares GPU decode against the CPU engine on Qwen3-0.6B (greedy agreement, logit error, KV hand-off both ways) and reports GPU tok/s; it has not yet run on NVIDIA hardware.
 
+
+
+### 2026-12-02 — RTX 4050 Laptop continuation: make NVFP4 parity failures actionable
+
+Hardware: Core i5-13450HX (6P+4E, 16 threads), 16 GB RAM, RTX 4050 Laptop (sm_89, 6141 MiB), NVIDIA driver 610.74. Native MSVC 19.44 / Windows SDK 10.0.26100, Release build with two compiler jobs. Driver and system settings unchanged.
+
+- Reproduced the upstream NVFP4 bug: direct row-lane batches M=6/7/13 printed large mismatches but returned exit 0 because the test continued after a mismatch. Example: cols=64, rows=8, M=6, VNNI, one thread produced -478.892365 instead of 80.0734711.
+- Strengthened the existing comparison to fail, without changing its tolerance. Added batch cases 4/8/10/11 and `test_slice3_kernels --nvfp4-only` for a focused reproduction. Confirmed that the strengthened test exits 1 before the implementation fix.
+- Root cause: NT=6 places temporary registers in YMM13/14/15, overlapping the constant LUT/mask/ones. Cap row-lane NVFP4 tiles at five tokens and reject invalid generator tile sizes. Larger batches use successive valid tiles.
+- The expanded legacy-layout test also exposed batch-tail GEMV accumulation-order drift (M=10, cols=1152, rows=24: 4.86749268 vs 4.86756611). Evaluate those legacy tails in the scalar reference FMA order. This is a correctness fallback, not a claimed performance optimization; its legacy-tail performance impact has not been separately benchmarked.
+- Validation: all eight executed suites exited 0 in the isolated test workspace: test_slice1, test_slice2_kernels, test_slice2, test_slice3_kernels, test_slice3, test_inkling2, test_slice4, test_cuda. The full NVFP4 sweep passed without mismatch messages across VNNI/AVX2/scalar and one/four threads. test_slice1's 1,000 synthetic pack-abort recovery trials passed. test_cuda [1]-[4] passed; the 42-step Qwen3-0.6B GPU check had 100% greedy agreement, mean/worst relative logit error 0.0145/0.0307.
+- Explicit coverage limits: the K-quant real-model and Inkling tokenizer checks were skipped because their model files are absent; test_slice3 skipped its Qwen3.5-0.8B real-model check; `test_slice3 --real` was not run. These are not reported as completed coverage. CUDA source/PTX were unchanged.
+- Next selected target: Qwen3-8B Q4_K_M from unsloth/Qwen3-8B-GGUF, revision a6adef130ffb23ddaf1a62fec9dced968c9bc482, 5,027,784,512 bytes, SHA-256 120307ba529eb2439d6c430d94104dabd578497bc7bfe7e322b5d9933b449bd4. Download/verification is pending. Source inspection shows Q4_K/Q5_K/Q6_K still use CPU `matmul_kq_packed`; `--gpu cuda` does not imply full GPU decode for this quantization. No larger-model speed or quality claim has been made.
