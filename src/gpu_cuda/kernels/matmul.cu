@@ -329,3 +329,26 @@ extern "C" __global__ void __launch_bounds__(128)
 q6k_gemv(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
     kq_body<6>(X, D, W, Y, M, N, K);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Achievable VRAM bandwidth probes (used by test_cuda to establish the physical hardware ceiling).
+// ---------------------------------------------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256)
+bw_read_u4(const uint4* __restrict__ src, u32* __restrict__ sink, u32 n_u4) {
+    u32 acc = 0u;
+    const u32 stride = gridDim.x * blockDim.x;
+    for (u32 i = blockIdx.x * blockDim.x + threadIdx.x; i < n_u4; i += stride) {
+        const uint4 v = __ldg(src + i);
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc ^= __shfl_xor_sync(0xffffffffu, acc, o);
+    if ((threadIdx.x & 31u) == 0 && (threadIdx.x >> 5) == 0) sink[blockIdx.x] = acc;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+bw_copy_u4(const uint4* __restrict__ src, uint4* __restrict__ dst, u32 n_u4) {
+    const u32 stride = gridDim.x * blockDim.x;
+    for (u32 i = blockIdx.x * blockDim.x + threadIdx.x; i < n_u4; i += stride) {
+        dst[i] = __ldg(src + i);
+    }
+}

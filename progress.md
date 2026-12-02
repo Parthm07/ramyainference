@@ -460,3 +460,36 @@ Additional final comparison at the conservative default 3072 MiB cache (same thr
 | llama_28gpu | 390.38 +/- 17.63 | 16.17 +/- 0.76 |
 
 Default-cache trial telemetry: minimum available RAM 2.285 GiB, minimum free VRAM 470 MiB, maximum GPU temperature 54 C. No guard fired.
+
+
+### 2026-12-02 — Item 1: Validated & enabled whole-model CUDA decode in `--gpu auto`, batched verify `M=1..8`, achievable VRAM BW & profiling
+
+Machine: Windows 11 Build 26300 (AC power, Balanced plan), Intel Core i5-13450HX (6P+4E, AVX-VNNI), 15.71 GiB DDR5 (~33.0 GB/s GEMV read), NVIDIA GeForce RTX 4050 Laptop GPU (`sm_89`, 20 SMs, 6140 MiB VRAM, ~192 GB/s theoretical at 8001 MHz 96-bit DDR; boosts to 8201 MHz / 2730 MHz under load, 105 W cap, driver 610.74 / CUDA 13.3). PTX compiled with project-local `_venv` NVRTC/ptxas 12.9.86 (`0` stack/spill across `sm_75..sm_120`).
+
+Changes:
+- Added `bw_read_u4` / `bw_copy_u4` DRAM bandwidth ceiling kernels (`src/gpu_cuda/kernels/matmul.cu`) and `128 MiB` roofline probe in `tests/test_cuda.cpp` [3].
+- Added `RI_CUDA_PROFILE=1` per-kernel-class CUDA event breakdown in `CudaDenseDecoder` (`src/gpu_cuda/cuda_decoder.{hpp,cpp}`).
+- Added `blockIdx.y` batch support (`M = 1..8`) across all `decode.cu` kernels (`rmsnorm_f32`, `add_rmsnorm_f32`, `qk_norm_rope_kv`, `attn_decode_impl` using stride `(n_head + 2 * n_kv) * hd` in `qkv_`, and `swiglu_f32`) plus `CudaDenseDecoder::step_batch` (up to `kMaxBatch = 8`, 24 graph slots, two-launch `gemv` for `M = 5..8`).
+- Enabled whole-model CUDA decode in `--gpu auto` (`Qwen3Model::cuda_decode_ready()`), eagerly initialized in `Qwen3Model::load()` so prefill reuses resident external weights, routing decode, speculative verify, and short batches `< 32` tokens through `step_batch` cleanly without KV roundtrips; reset KV validity counters in `reset_kv()`.
+
+Verification:
+- `test_cuda` [0b] CPU index emulation for batched `decode.cu`: PASS.
+- `test_cuda` [2b] `decode.cu` (`M=5`) & `q8p8_gemv` (`M=4`) vs `M=1`: bit-identical (`memcmp == 0`) PASS.
+- `test_cuda` [3] Achievable VRAM BW (128 MiB): read `181.6 GB/s` (95% of 192 GB/s), copy `167.9 GB/s` (87%); cached `q8p8_gemv` `14336x4096`: M=1 `0.380 ms -> 164 GB/s` (90% of achievable read), M=4 `0.391 ms -> 160 GB/s`.
+- `test_cuda` [4] `Qwen3-0.6B-Q8_0` 43-step GPU vs CPU parity: `100.0%` greedy agreement, logit rel err mean `0.0174` / worst `0.0365`; `M=4`/`M=5` verify logits bit-identical (`memcmp == 0`) to `M=1`; GPU `SuffixDecoding` `speculate=ON === OFF` bit-identical.
+- All 8 test suites (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3` incl. Test 1c, `test_inkling2`, `test_slice4`, `test_cuda`) exited 0 in `--gpu auto` (`test_slice2` [1] 60/60 exact match vs `llama-completion`, [2] `Prefill(9/16) max_diff = 0.000e+00`, [3] SuffixDecoding `204.8 -> 299.6 t/s`, 1.46x).
+
+Alternating 3-run benchmarks on `Qwen3-0.6B-Q8_0` (`-p 512 -n 128 -r 3`, `llama-bench` b12926 `a14280f11`):
+
+| Condition / Engine | pp512 (t/s) | tg128 (t/s) |
+|---|---:|---:|
+| `d=0`, `ramyainfer --gpu auto` | `545.38 ± 6.22` | `217.01 ± 4.50` (`4.61 ms/tok`) |
+| `d=0`, `llama-bench -ngl 99` | `16182.72 ± 1479.60` | `215.39 ± 1.26` |
+| `d=0`, `ramyainfer --gpu off` (pure CPU) | `548.37 ± 5.83` | `26.80 ± 0.66` |
+| `d=0`, `llama-bench -ngl 0 -dev none` (pure CPU) | `323.12 ± 3.96` | `43.53 ± 0.64` |
+| `d=4096`, `ramyainfer --gpu auto --ctx 8192` | `195.02 ± 9.24` | `120.42 ± 1.27` (`8.30 ms/tok`) |
+| `d=4096`, `llama-bench -ngl 99 -d 4096` | `11787.95 ± 446.84` | `134.72 ± 1.89` |
+
+`RI_CUDA_PROFILE=1` non-graphed decode breakdown (`d=0` `8.019 ms/tok`, `d=4096` `9.130 ms/tok`):
+- `d=0`: `qkv=1.113 | qk_rope=0.232 | attn=0.513 | o=1.099 | gu=1.740 | swiglu=0.160 | down=0.707 | rms=1.212 | lm=0.895 | xfer=0.232 ms`.
+- `d=4096`: `attn=3.308 ms` (16 threadblocks on 20 SMs, scalar BF16 loads) dominates the `+3.69 ms` graph delta vs `d=0`.

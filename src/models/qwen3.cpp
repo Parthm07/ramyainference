@@ -347,6 +347,7 @@ Result<void> Qwen3Model::load(const std::wstring& model_path, const Qwen3RunConf
         load_stats_.gpu_info = "auto (deferred until pp>=32)";
     }
     loaded_ = true;
+    if (cfg.gpu_mode == vk::GpuMode::Cuda || cfg.gpu_mode == vk::GpuMode::Auto) (void)cuda_decode_ready();
     load_stats_.load_ms = qpc_now_ms(qpf) - t_load0;
     return {};
 }
@@ -372,8 +373,8 @@ bool Qwen3Model::cuda_decode_ready() {
     if (cuda_dec_tried_) return false;
     cuda_dec_tried_ = true;
     const vk::GpuMode mode = run_cfg_.gpu_mode;
-    // Opt-in (--gpu cuda) until validated on NVIDIA hardware; then auto mode will use it too.
-    if (mode != vk::GpuMode::Cuda) return false;
+    // Use whole-model VRAM decode in both --gpu cuda and --gpu auto when weights fit.
+    if (mode != vk::GpuMode::Cuda && mode != vk::GpuMode::Auto) return false;
     if (const char* e = std::getenv("RI_CUDA_DECODE"); e && e[0] == '0') return false;
     if (!gpu_init_attempted_) {
         gpu_init_attempted_ = true;
@@ -422,6 +423,8 @@ bool Qwen3Model::cuda_decode_ready() {
 
 void Qwen3Model::reset_kv() {
     // O(1) logical KV reset: attention strictly reads [0..seq_len-1] written before attendance.
+    host_kv_valid_ = 0;
+    dev_kv_valid_ = 0;
 }
 
 void Qwen3Model::embed_token(int32_t token_id, float* dst) const {
@@ -623,21 +626,38 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
 
     ensure_scratch(n_tokens);
 
-    // Whole-model GPU decode: one CUDA graph per token, KV cache in VRAM.
-    if (n_tokens == 1 && cuda_decode_ready()) {
+    // Whole-model GPU decode & verify/short-batch (< 32 tokens, chunked into <= kMaxBatch = 8).
+    if (n_tokens < 32 && cuda_decode_ready()) {
         const double tc0 = run_cfg_.enable_timing ? qpc_now_ms(qpc_freq()) : 0.0;
         if (dev_kv_valid_ < pos0) {
             if (auto r = cuda_dec_->upload_kv(k_cache_, v_cache_, dev_kv_valid_, pos0); !r) return r;
         }
-        embed_token(tokens[0], hidden_buf_.data());
-        if (auto r = cuda_dec_->step(hidden_buf_.data(), pos0, compute_logits ? logits_buf_.data() : nullptr); !r) {
-            return r;
+        const bool want_all = all_token_logits && n_tokens > 1;
+        if (compute_logits && want_all) {
+            verify_logits_buf_.resize(n_tokens * cfg_.vocab_size);
         }
-        dev_kv_valid_ = pos0 + 1;
+        size_t off = 0;
+        while (off < n_tokens) {
+            const size_t chunk = (std::min<size_t>)(cuda::CudaDenseDecoder::kMaxBatch, n_tokens - off);
+            for (size_t t = 0; t < chunk; ++t) {
+                embed_token(tokens[off + t], hidden_buf_.data() + t * cfg_.n_embd);
+            }
+            const bool need_logits = compute_logits && (want_all || off + chunk == n_tokens);
+            float* out_logits = nullptr;
+            if (need_logits) {
+                out_logits = want_all ? (verify_logits_buf_.data() + off * cfg_.vocab_size) : logits_buf_.data();
+            }
+            if (auto r = cuda_dec_->step_batch(hidden_buf_.data(), static_cast<uint32_t>(chunk),
+                                               pos0 + static_cast<uint32_t>(off), out_logits, want_all); !r) {
+                return r;
+            }
+            off += chunk;
+        }
+        dev_kv_valid_ = pos0 + static_cast<uint32_t>(n_tokens);
         host_kv_valid_ = (std::min)(host_kv_valid_, pos0);
         if (run_cfg_.enable_timing) {
             timing_.ffn_ms += qpc_now_ms(qpc_freq()) - tc0; // whole step (GPU)
-            timing_.total_tokens += 1;
+            timing_.total_tokens += n_tokens;
         }
         return {};
     }

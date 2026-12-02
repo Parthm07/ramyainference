@@ -49,6 +49,7 @@ __device__ __forceinline__ float bf2f(u16 h) { return __uint_as_float(((u32)h) <
 // y = x / sqrt(mean(x^2) + eps) * w. One block.
 extern "C" __global__ void __launch_bounds__(1024)
 rmsnorm_f32(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, u32 n, float eps) {
+    const u32 tok = blockIdx.y; x += (u64)tok * n; y += (u64)tok * n;
     __shared__ float sh[33];
     float ss = 0.0f;
     for (u32 i = threadIdx.x; i < n; i += blockDim.x) ss = fmaf(x[i], x[i], ss);
@@ -60,6 +61,7 @@ rmsnorm_f32(const float* __restrict__ x, const float* __restrict__ w, float* __r
 extern "C" __global__ void __launch_bounds__(1024)
 add_rmsnorm_f32(float* __restrict__ hidden, const float* __restrict__ r, const float* __restrict__ w,
                 float* __restrict__ y, u32 n, float eps) {
+    const u32 tok = blockIdx.y; hidden += (u64)tok * n; r += (u64)tok * n; y += (u64)tok * n;
     __shared__ float sh[33];
     float ss = 0.0f;
     for (u32 i = threadIdx.x; i < n; i += blockDim.x) {
@@ -79,9 +81,10 @@ qk_norm_rope_kv(float* __restrict__ qkv, const float* __restrict__ q_norm, const
                 const float* __restrict__ inv_freq, const u32* __restrict__ pos_p, u16* __restrict__ k_cache,
                 u16* __restrict__ v_cache, u32 n_head, u32 n_kv, u32 hd, u32 max_ctx, float eps) {
     __shared__ float sh[33];
-    const u32 b = blockIdx.x, i = threadIdx.x, half = hd >> 1;
-    const u32 pos = *pos_p;
+    const u32 b = blockIdx.x, tok = blockIdx.y, i = threadIdx.x, half = hd >> 1;
+    const u32 pos = *pos_p + tok;
     const u32 q_dim = n_head * hd, kv_dim = n_kv * hd;
+    qkv += (u64)tok * (q_dim + 2u * kv_dim);
     if (b >= n_head + n_kv) { // V head: convert + append
         const u32 kh = b - n_head - n_kv;
         const float* v = qkv + q_dim + kv_dim + kh * hd;
@@ -123,9 +126,11 @@ __device__ __forceinline__ void attn_decode_impl(const float* __restrict__ q, co
     constexpr u32 hd = 32u * D;
     __shared__ float sm_m[ATTN_WARPS], sm_l[ATTN_WARPS];
     __shared__ float sm_acc[ATTN_WARPS][hd];
-    const u32 h = blockIdx.x, lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const u32 h = blockIdx.x, tok = blockIdx.y, lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const u32 kh = h / (n_head / n_kv);
-    const u32 n_ctx = *pos_p + 1u;
+    const u32 n_ctx = *pos_p + tok + 1u;
+    q += (u64)tok * (n_head + 2u * n_kv) * hd;
+    out += (u64)tok * n_head * hd;
     float qr[D], acc[D];
 #pragma unroll
     for (int d = 0; d < D; ++d) {
@@ -214,7 +219,9 @@ attn_decode_hd256(const float* q, const u16* k, const u16* v, float* o, const u3
 // out[i] = silu(gu[i]) * gu[ff + i]  (gu = [gate | up] from one concatenated GEMV).
 extern "C" __global__ void __launch_bounds__(256)
 swiglu_f32(const float* __restrict__ gu, float* __restrict__ out, u32 ff) {
-    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x, tok = blockIdx.y;
+    gu += (u64)tok * (2u * ff);
+    out += (u64)tok * ff;
     if (i >= ff) return;
     const float g = gu[i];
     out[i] = g / (1.0f + expf(-g)) * gu[ff + i];

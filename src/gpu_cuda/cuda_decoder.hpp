@@ -40,6 +40,7 @@ struct DenseDecoderDesc {
 
 class CudaDenseDecoder {
 public:
+    static constexpr uint32_t kMaxBatch = 8;
     CudaDenseDecoder() = default;
     ~CudaDenseDecoder();
     CudaDenseDecoder(const CudaDenseDecoder&) = delete;
@@ -58,6 +59,10 @@ public:
     // One decode step: x = embedding row [n_embd] of the token at position pos (writes K/V at pos, attends over
     // [0, pos]). When logits != nullptr, writes [vocab] logits there.
     Result<void> step(const float* x, uint32_t pos, float* logits);
+    // Multi-token decode/verify step (1 <= n_tokens <= kMaxBatch).
+    // If all_token_logits is false and logits != nullptr, downloads only the last token's [vocab] logits.
+    Result<void> step_batch(const float* x, uint32_t n_tokens, uint32_t pos0, float* logits,
+                            bool all_token_logits = false);
 
     // Copy KV cache positions [p0, p1) between host (same layout, max_ctx rows per head) and device.
     Result<void> upload_kv(const uint16_t* k_host, const uint16_t* v_host, uint32_t p0, uint32_t p1);
@@ -74,9 +79,9 @@ private:
 
     Result<CUdeviceptr> alloc(size_t bytes);
     Result<CUdeviceptr> upload(const void* host, size_t bytes);
-    Result<void> launch(CUfunction f, unsigned grid, unsigned block, void** args);
-    Result<void> gemv(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, uint32_t n, uint32_t k);
-    Result<void> enqueue_step(bool with_logits);
+    Result<void> launch(CUfunction f, unsigned grid_x, unsigned grid_y, unsigned block, void** args);
+    Result<void> gemv(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, uint32_t m, uint32_t n, uint32_t k);
+    Result<void> enqueue_step(uint32_t m, bool with_logits, bool all_token_logits);
     Result<void> check(CUresult r, const char* what) const;
     void destroy_graphs();
 
@@ -103,9 +108,20 @@ private:
                f_swiglu_ = nullptr;
 
     bool graph_ok_ = false;
-    bool graph_tried_[2] = {false, false};
-    CUgraph graph_[2] = {nullptr, nullptr};
-    CUgraphExec exec_[2] = {nullptr, nullptr};
+    static constexpr uint32_t kGraphSlots = kMaxBatch * 3;
+    bool graph_tried_[kGraphSlots]{};
+    CUgraph graph_[kGraphSlots]{};
+    CUgraphExec exec_[kGraphSlots]{};
+
+    // Optional per-kernel-class profiling behind RI_CUDA_PROFILE=1
+    bool prof_enabled_ = false;
+    uint32_t prof_steps_ = 0;
+    struct ProfAccum {
+        double h2d_ms = 0, rms_ms = 0, qkv_ms = 0, qk_rope_ms = 0, attn_ms = 0;
+        double o_ms = 0, gu_ms = 0, swiglu_ms = 0, down_ms = 0, lm_ms = 0, d2h_ms = 0, wall_ms = 0;
+    } prof_{};
+    std::vector<CUevent> prof_evs_;
+    void print_profile() const;
 };
 
 } // namespace winfer::cuda
