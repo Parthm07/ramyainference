@@ -425,3 +425,38 @@ Three alternating pairs, same original model / verified sidecar, pp64/tg32, dept
 Raw tg32: ramyainfer [0.93, 0.97, 0.99]; llama.cpp [16.240372, 16.214521, 17.135274]. Minimum sampled available RAM: 1.732 GiB (ramyainfer), 2.764 GiB (llama.cpp). Minimum sampled free VRAM for llama.cpp: 800 MiB. Maximum sampled GPU temperature: 49 C. Sampling cannot exclude transients between observations. No selected benchmark hit a resource guard.
 
 llama.cpp wins this practical baseline. This is not a pure CPU comparison, exhaustive tuning of its best settings, or evidence of reaching a physical ceiling. Q4_K/Q5_K/Q6_K operations still use CPU kernels in ramyainference, so GPU K-quant kernels and layer placement remain future work. Do not claim all models are optimized or enable automatic whole-model Q4_K_M GPU decode.
+
+
+### 2026-12-02 — Opt-in CUDA Q4_K / Q5_K / Q6_K matrix offload
+
+Implemented packed RowPanel8 K-quant x Q8_K activations on CUDA, using integer dp4a and the CPU reference's superblock FMA order. Q4_K, Q5_K and Q6_K compile as separate kernels. No weight re-encoding. Dense Qwen3 with explicit `--gpu cuda --mem-mode hybrid` admits immutable matrices into a bounded resident cache; matrices that do not fit remain on the CPU. Streaming and RAM-only modes, automatic GPU mode, MoE and hybrid architectures retain their existing K-quant dispatch. The LM head is admitted first. F16 value projections, attention and KV operations still run on the CPU. This is partial matrix offload, not whole-model device decode.
+
+Default resident limit is 3072 MiB; process-local RI_CUDA_KQ_CACHE_MB accepts 128..4096 MiB, further clamped by the backend free-memory reserve. Selected repeated benchmarks used 3584 MiB (3581 MiB actual resident weights). An initial unconstrained trial admitted about 4442 MiB and sampled only 226 MiB available RAM, motivating the cap. Read-only mapped host pages are released from this process's working set after synchronized uploads on Windows, using VirtualUnlock; mappings/file contents remain intact for CPU fallback. No global working-set or OS changes. Runtime allocation/dispatch errors fall back to CPU. Memory limits cannot reserve resources against other applications.
+
+Build tooling: NVRTC/NVCC Python wheels 12.9.86 were installed only in the existing project-local _venv. gen_cuda_ptx.py preloads the wheel's builtins DLL and includes the shared indexing header; it now prints both ptxas output streams. Regenerated embedded PTX accompanies the CUDA/header sources. The three new kernels assemble for sm_75/80/86/89/90/120 with zero stack frame and zero spills. Hardware execution was on sm_89 only. Linux was not rebuilt; Compute Sanitizer was unavailable. Driver remains 610.74; no power, clock, voltage, registry, firmware or OS changes.
+
+Correctness: CPU indexing/reduction emulation ran before GPU execution, using an independent existing K-quant packer/reference. Twenty-four fixtures span all three formats, M=1/2/3/7/8/9/17/65, N=8/24/40/72 and K=256/512/768/1280, including zero activations and inactive warp tails. All 48 cached/uncached GPU comparisons were bit-exact. Partial eight-row panels and empty batches are rejected. The optional real-model regression (RI_QWEN3_KQUANT_MODEL, --kquant-model-only) compares five full logit vectors after a 24-token prompt plus four teacher-forced decode steps. The existing Ollama Qwen3-8B Q4_K_M matched bit-exactly, with 875 CUDA dispatches. This is bounded regression coverage, not a general quality evaluation.
+
+Three alternating pairs on the same 8B original GGUF / verified packed sidecar, six threads, pp64/tg32, r=1 per command, depth 0, ramy ctx512. llama.cpp b12926 uses 28 GPU layers, load-mode none, b64/ub64. Mean +/- sample SD across three runs:
+
+| Engine | pp64 tokens/s | tg32 tokens/s |
+|---|---:|---:|
+| ramy_cuda | 27.73 +/- 1.48 | 6.73 +/- 0.47 |
+| llama_28gpu | 397.13 +/- 18.83 | 16.10 +/- 1.18 |
+
+Raw ramy generation rates: 6.71, 6.28, 7.21 tokens/s. Previous CPU streaming baseline: 0.963 +/- 0.031 tokens/s; the placement differs, so this is a practical end-to-end improvement rather than a controlled kernel-only speedup. The first generic-format CUDA attempt averaged 4.80 +/- 1.74 tokens/s; separate-format kernels were retained after the repeated improvement. Across selected benchmark pairs, minimum available RAM was 2.832 GiB (ramy alone: 3.348 GiB), minimum free VRAM 710 MiB (ramy alone: 844 MiB), maximum GPU temperature 53 C. No guard fired. CPU temperature telemetry is unavailable and sampling cannot exclude transients. The real-model CPU/GPU parity check loads both engines successively and uses more RAM than these speed trials.
+
+llama.cpp remains substantially faster. These results neither establish a hardware ceiling nor validate long contexts or all models. Remaining work includes faster K-quant kernels and reducing CPU/GPU transfers and CPU fallback work.
+
+
+Final validation: all eight standard suites exited 0 after the final build. Optional Qwen3.5 / Inkling / F16 / K-quant model checks reported absent fixtures or unset environment variables explicitly; test_slice3 --real was not run. The actual 8B K-quant parity check ran separately with the default 3072 MiB cache and passed with zero logit error. An attempted final repetition with the experimental 3584 MiB cache stopped at the external monitor's free-VRAM guard (189 MiB free; higher background VRAM use than the earlier successful trials). This was a stopped run, not a correctness pass. The conservative default was retained. See optional model environment variables in the tests to reproduce.
+
+
+Additional final comparison at the conservative default 3072 MiB cache (same three alternating pairs and benchmark arguments):
+
+| Engine | pp64 tokens/s | tg32 tokens/s |
+|---|---:|---:|
+| ramy_cuda | 26.62 +/- 7.49 | 4.05 +/- 0.94 |
+| llama_28gpu | 390.38 +/- 17.63 | 16.17 +/- 0.76 |
+
+Default-cache trial telemetry: minimum available RAM 2.285 GiB, minimum free VRAM 470 MiB, maximum GPU temperature 54 C. No guard fired.

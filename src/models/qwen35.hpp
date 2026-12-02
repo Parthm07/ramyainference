@@ -271,6 +271,8 @@ public:
 
     const Qwen35Config&    config() const { return cfg_; }
     const Qwen35RunConfig& run_config() const { return run_cfg_; }
+    uint64_t cuda_dispatch_count() const;
+    uint64_t cuda_cached_weight_bytes() const;
     const Qwen35LoadStats& load_stats() const { return load_stats_; }
     const Qwen35Timing&    timing() const { return timing_; }
     const Tokenizer&       tokenizer() const { return tokenizer_; }

@@ -6,6 +6,9 @@
 #include "core/types.hpp"
 #include "gpu_cuda/cuda_backend.hpp"
 #include "models/qwen3.hpp"
+#include "models/qwen35.hpp"
+#include "kernels/kquant.hpp"
+#include "gpu_cuda/kernels/kquant_index.hpp"
 #include "test_paths.hpp"
 
 #include <algorithm>
@@ -76,6 +79,151 @@ float rel_err(const std::vector<float>& a, const std::vector<float>& b) {
 
 double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Emulate blocks, warps, four-lane rows, packed indexing and integer reductions on CPU first.
+void test_kquant(cuda::CudaBackend* gpu = nullptr) {
+    std::mt19937 random(725);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    struct Shape { uint32_t M, N, K; };
+    const Shape shapes[] = {{1, 8, 256}, {2, 24, 512}, {3, 40, 768}, {7, 8, 1280},
+                            {8, 72, 256}, {9, 24, 512}, {17, 40, 256}, {65, 8, 256}};
+    for (GGMLType type : {GGMLType::Q4_K, GGMLType::Q5_K, GGMLType::Q6_K}) {
+        const uint32_t qt = type == GGMLType::Q4_K ? 4 : type == GGMLType::Q5_K ? 5 : 6;
+        for (const Shape sh : shapes) {
+            const size_t nsb = sh.K / 256, rb = nsb * ggml_type_traits(type).block_bytes;
+            std::vector<uint8_t> raw(sh.N * rb), packed(rowpanel8_packed_bytes(type, sh.K, sh.N));
+            for (auto& byte : raw) byte = static_cast<uint8_t>(random());
+            for (size_t r = 0; r < sh.N; ++r) for (size_t sb = 0; sb < nsb; ++sb) {
+                const size_t off = r * rb + sb * ggml_type_traits(type).block_bytes;
+                const uint16_t scale = fp32_to_fp16(0.002f + 0.001f * (random() % 20));
+                std::memcpy(raw.data() + off + (qt == 6 ? 208 : 0), &scale, 2);
+                if (qt != 6) std::memcpy(raw.data() + off + 2, &scale, 2);
+            }
+            pack_rowpanel8(raw.data(), packed.data(), sh.K, sh.N, type);
+            std::vector<float> x(size_t(sh.M) * sh.K), reference(size_t(sh.M) * sh.N), emulated(reference.size());
+            for (auto& value : x) value = dist(random);
+            if (sh.M > 1) std::fill(x.begin(), x.begin() + sh.K, 0.0f);
+            Q8ActBatch act;
+            act.resize(sh.M, sh.K);
+            prepare_q8k_activations(x.data(), sh.M, sh.K, act, nullptr);
+            for (uint32_t t = 0; t < sh.M; ++t) gemv_kq_rowpanel8_ref(packed.data(), act, t, reference.data() + size_t(t) * sh.N, sh.K, sh.N, type);
+            for (uint32_t block = 0; block < ((sh.N / 8) + 3) / 4; ++block) {
+                for (uint32_t warp = 0; warp < 4; ++warp) {
+                    const uint32_t panel = block * 4 + warp;
+                    if (panel >= sh.N / 8) continue;
+                    for (uint32_t t = 0; t < sh.M; ++t) for (uint32_t row = 0; row < 8; ++row) {
+                        float sum = 0;
+                        for (uint32_t sb = 0; sb < nsb; ++sb) {
+                            const auto* b = packed.data() + (size_t(panel) * nsb + sb) * ri_kq::panel_bytes(qt);
+                            int si[4]{}, mi[4]{};
+                            for (uint32_t part = 0; part < 4; ++part) for (uint32_t group = part; group < 64; group += 4) {
+                                const unsigned q = ri_kq::code4(b, row, group, qt);
+                                int dot = 0, ax = 0; // CPU emulation of dp4a.u32.s32
+                                for (unsigned byte = 0; byte < 4; ++byte) {
+                                    const int a = act.kqs[size_t(t) * sh.K + sb * 256 + group * 4 + byte];
+                                    dot += int((q >> (byte * 8)) & 255) * a;
+                                    ax += a;
+                                }
+                                si[part] += ri_kq::scale(b, row, group * 4, qt) * (dot - (qt == 6 ? 32 * ax : 0));
+                                if (qt != 6) mi[part] += int(b[96 + (group / 8) * 8 + row]) * ax;
+                            }
+                            const int S = (si[0] + si[2]) + (si[1] + si[3]);
+                            const int T = (mi[0] + mi[2]) + (mi[1] + mi[3]);
+                            uint16_t dh;
+                            std::memcpy(&dh, b + 2 * row, 2);
+                            const float dx = act.kd[size_t(t) * nsb + sb];
+                            sum = std::fmaf(fp16_to_fp32(dh) * dx, float(S), sum);
+                            if (qt != 6) {
+                                std::memcpy(&dh, b + 16 + 2 * row, 2);
+                                sum = std::fmaf(-(fp16_to_fp32(dh) * dx), float(T), sum);
+                            }
+                        }
+                        emulated[size_t(t) * sh.N + panel * 8 + row] = sum;
+                    }
+                }
+            }
+            CHECK(std::memcmp(emulated.data(), reference.data(), reference.size() * sizeof(float)) == 0, "CPU CUDA-index emulation differs from independent K-quant reference");
+            if (!gpu) continue;
+            gpu->clear_weight_cache();
+            std::vector<float> actual(reference.size(), -999.0f);
+            for (bool cached : {false, true}) {
+                auto result = gpu->matmul_kquant(act.kqs.data(), act.kd.data(), packed.data(), actual.data(), sh.M, sh.N, sh.K, type, cached);
+                CHECK(static_cast<bool>(result), result ? "" : result.error().message.c_str());
+                const float error = rel_err(actual, reference);
+                std::printf("  KQ type=%u M=%u N=%u K=%u cached=%d relative_error=%.3g\n", qt, sh.M, sh.N, sh.K, cached, error);
+                CHECK(std::memcmp(actual.data(), reference.data(), reference.size() * sizeof(float)) == 0, "CUDA K-quant differs from CPU reference (same integer arithmetic and FMA order)");
+            }
+            CHECK(!gpu->matmul_kquant(act.kqs.data(), act.kd.data(), packed.data(), actual.data(), sh.M, 13, sh.K, type, false), "Partial KQ panels must be rejected before GPU execution");
+            CHECK(!gpu->matmul_kquant(act.kqs.data(), act.kd.data(), packed.data(), actual.data(), 0, sh.N, sh.K, type, false), "Empty KQ batch must be rejected");
+            gpu->clear_weight_cache();
+        }
+    }
+    std::printf(gpu ? "[KQ] GPU Q4_K/Q5_K/Q6_K: checked\n" : "[KQ] CPU emulation of CUDA indexing/reductions: checked\n");
+}
+
+void test_real_kquant_model() {
+    const char* path = std::getenv("RI_QWEN3_KQUANT_MODEL");
+    if (!path || !*path) {
+        std::printf("[KQ model] SKIP (RI_QWEN3_KQUANT_MODEL not set)\n");
+        return;
+    }
+    std::vector<int32_t> prompt(24), forced;
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(100 + 37 * i);
+    std::vector<std::vector<float>> reference;
+    Qwen35RunConfig cfg;
+    cfg.max_context = 128;
+    cfg.threads = 6;
+    cfg.prefill_chunk = 32;
+    cfg.gpu_mode = vk::GpuMode::Off;
+    cfg.mem_mode = Qwen35MemMode::StreamIoRing;
+    {
+        Qwen35Model cpu;
+        auto loaded = cpu.load(std::filesystem::path(path).wstring(), cfg);
+        CHECK(bool(loaded), loaded ? "" : loaded.error().message.c_str());
+        if (!loaded) return;
+        auto result = cpu.eval_tokens(prompt.data(), prompt.size(), 0, true);
+        CHECK(bool(result), "CPU KQ prefill");
+        if (!result) return;
+        for (int step = 0; step < 5; ++step) {
+            reference.emplace_back(cpu.logits(), cpu.logits() + cpu.config().vocab_size);
+            const int32_t token = int32_t(cpu.sample_greedy());
+            forced.push_back(token);
+            if (step < 4) {
+                result = cpu.eval_tokens(&token, 1, uint32_t(prompt.size() + step), true);
+                CHECK(bool(result), "CPU KQ decode");
+                if (!result) return;
+            }
+        }
+        cpu.shutdown();
+    }
+    std::printf("[KQ model] CPU reference complete; loading CUDA placement\n");
+    cfg.gpu_mode = vk::GpuMode::Cuda;
+    cfg.mem_mode = Qwen35MemMode::HybridMap;
+    Qwen35Model gpu;
+    auto loaded = gpu.load(std::filesystem::path(path).wstring(), cfg);
+    CHECK(bool(loaded), loaded ? "" : loaded.error().message.c_str());
+    if (!loaded) return;
+    auto result = gpu.eval_tokens(prompt.data(), prompt.size(), 0, true);
+    CHECK(bool(result), "GPU KQ prefill");
+    if (!result) return;
+    double worst = 0;
+    for (size_t step = 0; step < reference.size(); ++step) {
+        const float* actual = gpu.logits();
+        for (size_t i = 0; i < reference[step].size(); ++i) worst = std::max(worst, double(std::fabs(actual[i] - reference[step][i])));
+        CHECK(std::memcmp(actual, reference[step].data(), reference[step].size() * sizeof(float)) == 0, "KQ model logits differ between CPU and partial CUDA placement");
+        CHECK(int32_t(gpu.sample_greedy()) == forced[step], "KQ greedy disagreement");
+        if (step + 1 < reference.size()) {
+            const int32_t token = forced[step];
+            result = gpu.eval_tokens(&token, 1, uint32_t(prompt.size() + step), true);
+            CHECK(bool(result), "GPU KQ decode");
+            if (!result) return;
+        }
+    }
+    CHECK(gpu.cuda_dispatch_count() > 0, "Real KQ test must actually dispatch CUDA kernels");
+    std::printf("[KQ model] 5 teacher-forced comparisons, max_abs_error=%.9g, CUDA dispatches=%llu, resident_weights=%llu MiB\n",
+                worst, (unsigned long long)gpu.cuda_dispatch_count(), (unsigned long long)(gpu.cuda_cached_weight_bytes() >> 20));
+    gpu.shutdown();
 }
 
 // [4] Whole-model GPU decode (weights + KV in VRAM) vs the CPU engine on real Qwen3-0.6B, teacher-forced on the
@@ -165,7 +313,15 @@ void test_qwen3_decode() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    test_kquant();
+    if (g_fail) return 1;
+    if (argc == 2 && std::strcmp(argv[1], "--kquant-model-only") == 0) {
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        test_real_kquant_model();
+        return g_fail ? 1 : 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--kquant-emulate-only") == 0) return 0;
     std::setvbuf(stdout, nullptr, _IONBF, 0); // live progress in notebooks / pipes
     std::printf("CUDA test: initializing driver + JIT-compiling kernels...\n");
     cuda::CudaBackend cb;
@@ -174,6 +330,8 @@ int main() {
         return 0;
     }
     std::printf("Device: %s\n", cb.describe().c_str());
+    test_kquant(&cb);
+    if (g_fail) return 1;
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
 
@@ -247,6 +405,8 @@ int main() {
     }
 
     test_qwen3_decode();
+    cb.shutdown(); // Free standalone fixtures before the optional large-model check.
+    test_real_kquant_model();
 
     std::printf(g_fail ? "CUDA TESTS FAILED (%d)\n" : "ALL CUDA TESTS PASSED.\n", g_fail);
     return g_fail ? 1 : 0;

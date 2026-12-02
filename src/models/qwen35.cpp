@@ -1,5 +1,6 @@
 #include "models/qwen35.hpp"
 #include "core/safetensors.hpp"
+#include "gpu_cuda/cuda_backend.hpp"
 #include "core/sampling.hpp"
 #include "kernels/ref_kernels.hpp"
 #include "kernels/kquant.hpp"
@@ -432,7 +433,17 @@ void matmul_qweight(const JitKernels& jk, ComputePool& pool,
             break;
         case GGMLType::Q4_K:
         case GGMLType::Q5_K:
-        case GGMLType::Q6_K:  matmul_kq_packed(pool, jk, w.ptr, act, out, w.cols, w.rows, w.type); break;
+        case GGMLType::Q6_K:
+            if (gpu && gpu->mode() == vk::GpuMode::Cuda && gpu->using_cuda() && gpu->cuda()->model_kquant_enabled() && static_w &&
+                w.pack_type == P_ROWPANEL8_KQ && gpu->cuda()->can_cache_weight(w.ptr, w.bytes)) {
+                auto r = gpu->cuda()->matmul_kquant(act.kqs.data(), act.kd.data(), w.ptr, out,
+                                                    static_cast<uint32_t>(act.k_tokens), static_cast<uint32_t>(w.rows),
+                                                    static_cast<uint32_t>(w.cols), w.type, true);
+                if (r) return;
+                std::fprintf(stderr, "CUDA K-quant fallback: %s\n", r.error().message.c_str());
+            }
+            matmul_kq_packed(pool, jk, w.ptr, act, out, w.cols, w.rows, w.type);
+            break;
         default: break;
     }
 }
@@ -834,14 +845,19 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     const bool prefer_stream = (cfg.mem_mode == Qwen35MemMode::StreamIoRing) ||
                                (cfg.mem_mode == Qwen35MemMode::Auto && snap.total_phys < 12ull * 1024 * 1024 * 1024);
     const uint64_t stream_slabs_est = prefer_stream ? (2ull * max_layer_bytes) : 0ull;
-    const bool pin_g0 = (cfg.mem_mode == Qwen35MemMode::RamOnly) ||
-                        ((std::min)(snap.budget_ram, commit_avail) >= fixed_rw + g0_pin_bytes + stream_slabs_est + (64ull << 20));
+    // Explicit dense CUDA K-quant placement uses mapped CPU fallbacks, not duplicate
+    // pinned host copies of the weights that will be retained in VRAM.
+    const bool cuda_kq_placement = cfg.gpu_mode == vk::GpuMode::Cuda && cfg_.arch == "qwen3" &&
+                                   is_kquant(output_w_.type) && cfg.mem_mode != Qwen35MemMode::StreamIoRing &&
+                                   cfg.mem_mode != Qwen35MemMode::RamOnly;
+    const bool pin_g0 = !cuda_kq_placement && ((cfg.mem_mode == Qwen35MemMode::RamOnly) ||
+                        ((std::min)(snap.budget_ram, commit_avail) >= fixed_rw + g0_pin_bytes + stream_slabs_est + (64ull << 20)));
     const uint64_t pinned_g0_bytes = pin_g0 ? g0_pin_bytes : 0;
     const uint64_t fixed_hot = fixed_rw + pinned_g0_bytes;
     const uint64_t pin_cap = (std::min)(snap.budget_ram, commit_avail);
 
     const uint64_t reserve = (384ull * 1024 * 1024) + stream_slabs_est;
-    const uint64_t layer_pin_budget = (pin_cap > fixed_hot + reserve)
+    const uint64_t layer_pin_budget = !cuda_kq_placement && (pin_cap > fixed_hot + reserve)
         ? (pin_cap - fixed_hot - reserve)
         : 0;
 
@@ -1243,6 +1259,20 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     if (cfg.gpu_mode == vk::GpuMode::Vk || cfg.gpu_mode == vk::GpuMode::Cuda) {
         gpu_init_attempted_ = true;
         (void)vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
+        if (gpu_ && gpu_->using_cuda()) gpu_->cuda()->enable_model_kquant(cuda_kq_placement);
+        if (cuda_kq_placement && gpu_ && gpu_->using_cuda()) {
+            // Conservative laptop default; never exceed the backend's free-memory reserve.
+            uint64_t cache_mb = 3072;
+            if (const char* value = std::getenv("RI_CUDA_KQ_CACHE_MB")) {
+                char* end = nullptr;
+                const unsigned long requested = std::strtoul(value, &end, 10);
+                if (*value && end && !*end && requested >= 128 && requested <= 4096) cache_mb = requested;
+            }
+            gpu_->cuda()->limit_weight_cache(cache_mb << 20);
+            auto cached = gpu_->cuda()->cache_resident_weight(output_w_.ptr, output_w_.bytes);
+            if (!cached) return cached.error();
+            load_stats_.gpu_info += " | K-quant resident admission; CPU fallback";
+        }
     } else if (cfg.gpu_mode == vk::GpuMode::Off) {
         gpu_init_attempted_ = true;
         load_stats_.gpu_info = "off";
@@ -2130,11 +2160,18 @@ Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
     return {};
 }
 
+uint64_t Qwen35Model::cuda_dispatch_count() const {
+    return gpu_ && gpu_->using_cuda() ? gpu_->dispatch_count() : 0;
+}
+uint64_t Qwen35Model::cuda_cached_weight_bytes() const {
+    return gpu_ && gpu_->using_cuda() ? gpu_->cuda()->cached_weight_bytes() : 0;
+}
+
 void Qwen35Model::run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits) {
     const size_t E = cfg_.n_embd;
     prepare_act_kq(act_mode_, pool_, hidden_vec, q8_act_, 1, E, head_w.hadamard,
                                cfg_.hdmd_block_size, signs_for(E));
-    matmul_qweight(jit_, pool_, head_w, q8_act_, out_logits);
+    matmul_qweight(jit_, pool_, head_w, q8_act_, out_logits, gpu_.get());
 }
 
 void Qwen35Model::maybe_shrink_moe_cache() {

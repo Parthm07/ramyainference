@@ -36,7 +36,14 @@ def load_nvrtc():
     lib = find_nvidia_file('cuda_nvrtc/lib', 'libnvrtc.so*') or find_nvidia_file('cuda_nvrtc/bin', 'nvrtc64_*.dll')
     if not lib:
         sys.exit('NVRTC not found: pip install nvidia-cuda-nvrtc-cu12')
-    return ctypes.CDLL(lib)
+    nvrtc = ctypes.CDLL(lib)
+    if os.name == 'nt':
+        # NVRTC loads its builtins by basename later; preloading the wheel's DLL
+        # by absolute path avoids changing the user's global DLL search path.
+        builtins = find_nvidia_file('cuda_nvrtc/bin', 'nvrtc-builtins64_*.dll')
+        if builtins:
+            nvrtc._builtins = ctypes.CDLL(builtins)
+    return nvrtc
 
 
 def compile_ptx(nvrtc, src, name):
@@ -44,7 +51,7 @@ def compile_ptx(nvrtc, src, name):
     rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src.encode(), name.encode(), 0, None, None)
     if rc != 0:
         sys.exit(f'nvrtcCreateProgram failed: {rc}')
-    opts = [f'--gpu-architecture={PTX_ARCH}', '--std=c++17', '-default-device', '--fmad=true']
+    opts = [f'--include-path={SRC_DIR}', f'--gpu-architecture={PTX_ARCH}', '--std=c++17', '-default-device', '--fmad=true']
     arr = (ctypes.c_char_p * len(opts))(*[o.encode() for o in opts])
     rc = nvrtc.nvrtcCompileProgram(prog, len(opts), arr)
     log_size = ctypes.c_size_t()
@@ -76,7 +83,9 @@ def check_ptxas(ptx, name):
                                capture_output=True, text=True)
             if r.returncode != 0:
                 sys.exit(f'ptxas {arch} failed for {name}:\n{r.stderr}')
-            regs = [l.split('Used ')[1].strip() for l in r.stderr.splitlines() if 'Used ' in l]
+            diagnostics = r.stdout + r.stderr
+            print(diagnostics.strip())
+            regs = [l.split('Used ')[1].strip() for l in diagnostics.splitlines() if 'Used ' in l]
             print(f'  ptxas {arch}: OK  ({"; ".join(regs)})')
 
 

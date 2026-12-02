@@ -270,3 +270,62 @@ f32_gemm(const float* __restrict__ X, const float* __restrict__ W, float* __rest
         }
     }
 }
+
+
+// Q8_K x P_ROWPANEL8_KQ: one warp per panel/token, four lanes per output row.
+// Integer partials reduce within each four-lane row before the reference-order FP32 FMAs.
+#include "kquant_index.hpp"
+template <u32 type>
+__device__ __forceinline__ void kq_body(const signed char* __restrict__ X, const float* __restrict__ D,
+                                       const u8* __restrict__ W, float* __restrict__ Y, u32 M, u32 N, u32 K) {
+    const u32 panel = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const u32 token = blockIdx.y;
+    if (panel >= N / 8u || token >= M) return; // KQ packing contains full eight-row panels only.
+    const u32 lane = threadIdx.x & 31u, row = lane >> 2, part = lane & 3u;
+    const u32 nsb = K / 256u, bytes = ri_kq::panel_bytes(type);
+    float sum = 0.0f;
+    for (u32 sb = 0; sb < nsb; ++sb) {
+        const u8* b = W + ((u64)panel * nsb + sb) * bytes;
+        const signed char* x = X + (u64)token * K + sb * 256u;
+        int si = 0, mi = 0;
+#pragma unroll 1
+        for (u32 group = part; group < 64u; group += 4u) {
+            const u32 q = ri_kq::code4(b, row, group, type);
+            const u32 a = *reinterpret_cast<const u32*>(x + group * 4u);
+            int dot, ax;
+            asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(dot) : "r"(q), "r"(a));
+            asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(ax) : "r"(0x01010101u), "r"(a));
+            si += ri_kq::scale(b, row, group * 4u, type) * (dot - (type == 6 ? 32 * ax : 0));
+            if (type != 6) mi += int(b[96 + (group / 8) * 8 + row]) * ax;
+        }
+        si += __shfl_xor_sync(0xffffffffu, si, 2, 4);
+        si += __shfl_xor_sync(0xffffffffu, si, 1, 4);
+        mi += __shfl_xor_sync(0xffffffffu, mi, 2, 4);
+        mi += __shfl_xor_sync(0xffffffffu, mi, 1, 4);
+        if (part == 0) {
+            const float dx = D[(u64)token * nsb + sb];
+            const float dd = h2f((u16)b[2 * row] | ((u16)b[2 * row + 1] << 8)) * dx;
+            sum = fmaf(dd, (float)si, sum);
+            if (type != 6) {
+                const float dm = h2f((u16)b[16 + 2 * row] | ((u16)b[17 + 2 * row] << 8)) * dx;
+                sum = fmaf(-dm, (float)mi, sum);
+            }
+        }
+    }
+    if (part == 0) Y[(u64)token * N + panel * 8u + row] = sum;
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+q4k_gemv(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
+    kq_body<4>(X, D, W, Y, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+q5k_gemv(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
+    kq_body<5>(X, D, W, Y, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+q6k_gemv(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
+    kq_body<6>(X, D, W, Y, M, N, K);
+}
