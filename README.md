@@ -121,6 +121,8 @@ cmake --build build
 RI_MODELS_DIR=$PWD/models ./build/test_slice2      # tests look for models in $RI_MODELS_DIR (default ./models)
 ```
 
+On Colab, `notebooks/colab_ramyainference.ipynb` does everything in one **Run all**: it builds this engine and llama.cpp (CUDA), downloads and packs every supported model (Qwen3 0.6B/8B, Qwen3.5 0.8B/4B, Ternary Bonsai 27B, the Looped-Qwen3.8 adapter, Qwen3-30B-A3B, Inkling 2 Mini, Qwen3.6-35B-A3B), runs all test suites, and benchmarks both engines on CPU and GPU. Large models are deleted after use to fit Colab's disk. It ends by printing one summary to share.
+
 Status: all 7 test suites pass on Linux (Ubuntu 26.04, GCC 15, under WSL2), including byte-identical greedy output vs llama.cpp for Qwen3-0.6B and the Ternary-Bonsai 27B models, and Inkling-2-Mini synthetic parity. Expert reads use `pread` workers (O_DIRECT where the filesystem allows it); `io_uring` is not used yet. The Vulkan backend loads `libvulkan.so.1` and passes its tests.
 
 ### NVIDIA GPUs (CUDA backend, Windows + Linux) — first stage, awaiting hardware validation
