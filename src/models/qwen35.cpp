@@ -695,6 +695,10 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             return fail(std::string("K-quant tensor '") + name + "' is not RowPanel8-packed (rows must be a multiple of 8; "
                         "use sidecar `pack`, not --inplace)");
         }
+        if (static_cast<GGMLType>(wt->src_type) == GGMLType::F16 &&
+            (!std::string_view(name).ends_with(".attn_v.weight") || wt->pack_type != P_ROWPANEL8)) {
+            return fail(std::string("F16 currently supported only for RowPanel8 attention value projections: ") + name);
+        }
         Qwen35TensorRef r;
         r.type = static_cast<GGMLType>(wt->src_type);
         r.pack_type = wt->pack_type;
@@ -1570,6 +1574,12 @@ void Qwen35Model::run_full_attn_layer(uint32_t il, size_t M, uint32_t pos0, bool
         const Qwen35TensorRef ws[3]{L.attn_q, L.attn_k, L.attn_v};
         float* outs[3]{q_full_buf_.data(), k_buf_.data(), v_buf_.data()};
         matmul_qweight_multi(jit_, pool_, ws, outs, 3, q8_act_, gpu_.get(), st_w);
+    }
+    // Some mixed Q4_K_M GGUFs preserve attention V in F16. This projection consumes
+    // the original normalized activations, not their Q8 approximation.
+    if (L.attn_v.type == GGMLType::F16) {
+        matmul_f16_rowpanel8(pool_, reinterpret_cast<const uint16_t*>(L.attn_v.ptr),
+                             norm_buf_.data(), v_buf_.data(), M, E, kv_dim);
     }
     if (cur_lada_) {
         if (!kv_only) loop_lora(LoopLoraTarget::Q, norm_buf_.data(), E, q_full_buf_.data(), L.attn_q.rows, M);

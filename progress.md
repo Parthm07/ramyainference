@@ -392,7 +392,7 @@ Whole-model GPU decode for dense Qwen3 (`src/gpu_cuda/cuda_decoder.*`, `kernels/
 
 
 
-### 2026-12-02 � RTX 4050 Laptop continuation: make NVFP4 parity failures actionable
+### 2026-12-02 — RTX 4050 Laptop continuation: make NVFP4 parity failures actionable
 
 Hardware: Core i5-13450HX (6P+4E, 16 threads), 16 GB RAM, RTX 4050 Laptop (sm_89, 6141 MiB), NVIDIA driver 610.74. Native MSVC 19.44 / Windows SDK 10.0.26100, Release build with two compiler jobs. Driver and system settings unchanged.
 
@@ -403,3 +403,25 @@ Hardware: Core i5-13450HX (6P+4E, 16 threads), 16 GB RAM, RTX 4050 Laptop (sm_89
 - Validation: all eight executed suites exited 0 in the isolated test workspace: test_slice1, test_slice2_kernels, test_slice2, test_slice3_kernels, test_slice3, test_inkling2, test_slice4, test_cuda. The full NVFP4 sweep passed without mismatch messages across VNNI/AVX2/scalar and one/four threads. test_slice1's 1,000 synthetic pack-abort recovery trials passed. test_cuda [1]-[4] passed; the 42-step Qwen3-0.6B GPU check had 100% greedy agreement, mean/worst relative logit error 0.0145/0.0307.
 - Explicit coverage limits: the K-quant real-model and Inkling tokenizer checks were skipped because their model files are absent; test_slice3 skipped its Qwen3.5-0.8B real-model check; `test_slice3 --real` was not run. These are not reported as completed coverage. CUDA source/PTX were unchanged.
 - Next selected target: Qwen3-8B Q4_K_M from unsloth/Qwen3-8B-GGUF, revision a6adef130ffb23ddaf1a62fec9dced968c9bc482, 5,027,784,512 bytes, SHA-256 120307ba529eb2439d6c430d94104dabd578497bc7bfe7e322b5d9933b449bd4. Download/verification is pending. Source inspection shows Q4_K/Q5_K/Q6_K still use CPU `matmul_kq_packed`; `--gpu cuda` does not imply full GPU decode for this quantization. No larger-model speed or quality claim has been made.
+
+
+### 2026-12-02 — Existing Ollama Qwen3-8B Q4_K_M: F16 value projections and bounded baseline
+
+Used the user's existing Ollama `qwen3:8b` GGUF read-only, not the pending Unsloth download. File: 5,225,374,496 bytes, SHA-256 a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f. Metadata: qwen3, 36 layers, E=4096, FF=12288, 32 query / 8 KV heads, head_dim=128, general.file_type=15 (Q4_K_M). Tensor types: 199 Q4_K, 19 Q6_K, 36 F16 attention V projections, 145 F32. Created a separate 5,317,578,752-byte sidecar on D:, source hash verified; original Ollama files untouched.
+
+Correctness blocker fixed: generic quantized dispatch had no F16 case and silently left V projections uncomputed. The unchanged decoder emitted repetitive gibberish for an arithmetic prompt. Added F16 RowPanel8 x unquantized F32 activations and integrated it into attention V, including KV-only execution. The same prompt now answers `2 + 2 equals 4.`, matching llama.cpp. Other unsupported F16 locations return a load error. No weight re-encoding, CUDA edits, or driver changes.
+
+Validation: 120 primitive cases (K=1/13/64/257, rows=1/7/8/13/24, M=1/3/8, threads=1/4) are bit-exact against an independent sequential-FMA reference. Added optional `RI_QWEN3_F16_MODEL=<sidecar> test_slice3 --f16-model-only`; the actual 8B regression passed in bounded STREAM_IORING mode. All eight standard suites were rerun and exited 0. Missing Qwen3.5/Inkling checks remain explicit skips, and `test_slice3 --real` remains unrun. The optional 8B check ran separately; it is a regression smoke, not a general quality evaluation. Linux was not rebuilt.
+
+Memory finding: an initial HYBRID_MAP CPU smoke briefly sampled only 0.088 GiB available RAM. It exited without a reported crash but is not the selected practical configuration. Later runs used STREAM_IORING for ramyainfer and `--load-mode none` for llama.cpp. Default mmap loading of llama.cpp also caused a brief low-RAM sample; disabling it avoided that in selected trials. Guards stop sustained low RAM, GPU temperature >=85 C, GPU free memory <256 MiB, or per-command timeout. These are experiment limits, not hardware safety certification. CPU temperature telemetry remains unavailable.
+
+Three alternating pairs, same original model / verified sidecar, pp64/tg32, depth 0, six CPU threads. Each command used r=1; mean and sample standard deviation are over three independent runs. These bounded trials replace pp512/tg128 for this stage and do not establish long-context or all-model results.
+
+| Engine / placement | pp64 tokens/s, mean +/- sample SD | tg32 tokens/s, mean +/- sample SD |
+|---|---:|---:|
+| ramyainfer --gpu off --mem-mode stream --ctx 512 | 20.94 +/- 0.74 | 0.963 +/- 0.031 |
+| llama-bench b12926, -ngl 28 --load-mode none -b 64 -ub 64 | 405.09 +/- 3.32 | 16.53 +/- 0.52 |
+
+Raw tg32: ramyainfer [0.93, 0.97, 0.99]; llama.cpp [16.240372, 16.214521, 17.135274]. Minimum sampled available RAM: 1.732 GiB (ramyainfer), 2.764 GiB (llama.cpp). Minimum sampled free VRAM for llama.cpp: 800 MiB. Maximum sampled GPU temperature: 49 C. Sampling cannot exclude transients between observations. No selected benchmark hit a resource guard.
+
+llama.cpp wins this practical baseline. This is not a pure CPU comparison, exhaustive tuning of its best settings, or evidence of reaching a physical ceiling. Q4_K/Q5_K/Q6_K operations still use CPU kernels in ramyainference, so GPU K-quant kernels and layer placement remain future work. Do not claim all models are optimized or enable automatic whole-model Q4_K_M GPU decode.

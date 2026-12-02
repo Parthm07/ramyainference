@@ -824,6 +824,36 @@ bool test_real_bonsai_ptq1() {
 
 // Dense qwen3 through the general Qwen35Model must reproduce the Q8_0-specialised Qwen3Model exactly
 // (Qwen3Model itself is gated against llama.cpp in test_slice2).
+// Optional real mixed-Q4_K_M regression (set RI_QWEN3_F16_MODEL to its sidecar).
+bool test_dense_qwen3_f16_values() {
+    const char* path = std::getenv("RI_QWEN3_F16_MODEL");
+    if (!path || !*path) {
+        std::printf("Test F16 model [SKIP]: RI_QWEN3_F16_MODEL not set\n");
+        return true;
+    }
+    std::printf("Test F16 model: Qwen3-8B mixed F16 value projections, bounded streaming smoke...\n");
+    Qwen35RunConfig cfg;
+    cfg.max_context = 256;
+    cfg.threads = 6;
+    cfg.mem_mode = Qwen35MemMode::StreamIoRing;
+    cfg.gpu_mode = vk::GpuMode::Off;
+    Qwen35Model model;
+    auto loaded = model.load(std::filesystem::path(path).wstring(), cfg);
+    CHECK(static_cast<bool>(loaded), loaded ? "" : loaded.error().message.c_str());
+    const std::string prompt = "<|im_start|>user\nWhat is 2+2? Answer in one short sentence. /no_think<|im_end|>\n"
+                               "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const auto ids = model.tokenizer().encode(prompt, true);
+    std::string text;
+    auto generated = model.generate_greedy(ids, 16, false, [&](int32_t token) {
+        text += model.tokenizer().decode_token(token);
+    });
+    CHECK(static_cast<bool>(generated), "Mixed-F16 generation failed");
+    CHECK(text.find("2 + 2 equals 4.") != std::string::npos, "Mixed-F16 answer differs from llama.cpp reference smoke");
+    std::printf("  PASS (same short arithmetic answer as llama.cpp; not a general quality evaluation)\n");
+    model.shutdown();
+    return true;
+}
+
 bool test_dense_qwen3_generic() {
     const wchar_t* path = model_file(L"Qwen3-0.6B-Q8_0.gguf");
     if (!std::filesystem::exists(path)) {
@@ -1288,6 +1318,9 @@ bool test_real_bonsai_27b() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--f16-model-only") {
+        return test_dense_qwen3_f16_values() ? 0 : 1;
+    }
     bool run_real = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--real") run_real = true;
@@ -1296,6 +1329,7 @@ int main(int argc, char** argv) {
     if (!test_synthetic_looped_adapter()) return 1;
     if (!test_qwen35_small_golden()) return 1;
     if (!test_dense_qwen3_generic()) return 1;
+    if (!test_dense_qwen3_f16_values()) return 1;
     if (!test_synthetic_moe(GGMLType::Q8_0)) return 1;
     if (!test_synthetic_moe(GGMLType::Q4_K)) return 1;
     if (!test_synthetic_qwen35moe()) return 1;

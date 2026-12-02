@@ -125,11 +125,13 @@ On Colab, `notebooks/colab_ramyainference.ipynb` does everything in one **Run al
 
 Status: all 7 test suites pass on Linux (Ubuntu 26.04, GCC 15, under WSL2), including byte-identical greedy output vs llama.cpp for Qwen3-0.6B and the Ternary-Bonsai 27B models, and Inkling-2-Mini synthetic parity. Expert reads use `pread` workers (O_DIRECT where the filesystem allows it); `io_uring` is not used yet. The Vulkan backend loads `libvulkan.so.1` and passes its tests.
 
-### NVIDIA GPUs (CUDA backend, Windows + Linux) — first stage, awaiting hardware validation
+### NVIDIA GPUs (CUDA backend, Windows + Linux) — first stage, limited hardware validation
 
 `--gpu cuda` (and `--gpu auto` when an NVIDIA driver is present) routes prefill matmuls to a CUDA backend. No CUDA toolkit is needed to build or run it: the kernels (`src/gpu_cuda/kernels/*.cu`) are compiled to PTX by `scripts/gen_cuda_ptx.py` (NVRTC from pip), embedded in the binary, and JIT-compiled by the installed driver for the GPU it finds — Turing (T4) through Blackwell (RTX 50) from one binary. Machines without an NVIDIA driver report it as unavailable and use Vulkan or the CPU.
 
-Status: on a Colab T4 every kernel matches the CPU reference; the decode GEMV streams Q8_0 weights at 232 GB/s (73% of the T4's ~320 GB/s). With `--gpu cuda` (opt-in until validated), dense Qwen3 models that fit in free VRAM also decode entirely on the GPU (weights + KV cache in VRAM, one CUDA graph per token). That path **has not yet run on hardware**: `test_cuda` checks it against the CPU engine and reports tok/s. Run `notebooks/colab_ramyainference.ipynb` on a Colab T4 to do that. Next: GPU decode for the hybrid Qwen3.5/Bonsai models with VRAM -> RAM -> SSD layer placement, then a VRAM expert cache for MoE.
+Status: on a Colab T4 every kernel matches the CPU reference; the decode GEMV streams Q8_0 weights at 232 GB/s (73% of the T4's ~320 GB/s). With `--gpu cuda` (opt-in until validated), dense Qwen3 models that fit in free VRAM also decode entirely on the GPU (weights + KV cache in VRAM, one CUDA graph per token). That opt-in path has passed `test_cuda` [1]-[4] on an RTX 4050 Laptop with Qwen3-0.6B Q8_0 (42-step greedy agreement 100%, mean/worst relative logit error 0.0145/0.0307). This limited validation does not cover Q4_K_M whole-model GPU decode or every supported model; it remains opt-in pending broader coverage. Next: GPU decode for the hybrid Qwen3.5/Bonsai models with VRAM -> RAM -> SSD layer placement, then a VRAM expert cache for MoE.
+
+Mixed Qwen3 Q4_K_M files that retain `attn_v.weight` in F16 are supported by the generic CPU path. An existing Ollama Qwen3-8B file passed a bounded generation regression on an RTX 4050 Laptop / 16 GB Windows machine after adding its F16 value projection. This is not whole-model CUDA validation for Q4_K_M: K-quant operations still use CPU kernels. On a tight RAM budget, `--mem-mode stream` avoids mapping the entire model but can be much slower; see the dated baseline and coverage limits in `progress.md`.
 
 ### Looped-depth adapter (Looped Qwen3.8-27B) on Bonsai 27B and Qwen3.8-27B
 

@@ -2331,6 +2331,38 @@ Result<void> JitKernels::init(JitCodeArena& arena, const CpuFeatures& cpu, IsaTi
     return {};
 }
 
+void matmul_f16_rowpanel8(ComputePool& pool, const uint16_t* weights, const float* x,
+                         float* out, size_t n_tokens, size_t cols, size_t rows) {
+    const size_t panels = (rows + 7) / 8;
+    auto work = [&](uint64_t begin, uint64_t end, uint32_t) {
+        for (uint64_t p = begin; p < end; ++p) {
+            const size_t lanes = (std::min)(size_t(8), rows - size_t(p) * 8);
+            const uint16_t* wp = weights + p * cols * 8;
+            for (size_t t = 0; t < n_tokens; ++t) {
+                const float* xt = x + t * cols;
+                float* yt = out + t * rows + p * 8;
+                if (lanes == 8) {
+                    __m256 sum = _mm256_setzero_ps();
+                    for (size_t k = 0; k < cols; ++k) {
+                        const __m256 w = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wp + k * 8)));
+                        sum = _mm256_fmadd_ps(w, _mm256_set1_ps(xt[k]), sum);
+                    }
+                    _mm256_storeu_ps(yt, sum);
+                } else {
+                    for (size_t lane = 0; lane < lanes; ++lane) {
+                        float sum = 0.0f;
+                        for (size_t k = 0; k < cols; ++k) {
+                            sum = std::fmaf(fp16_to_fp32(wp[k * lanes + lane]), xt[k], sum);
+                        }
+                        yt[lane] = sum;
+                    }
+                }
+            }
+        }
+    };
+    pool.parallel_for_range(panels, 1, work);
+}
+
 void prepare_q8_activations(const float* x, size_t n_tokens, size_t k, Q8ActBatch& out, ComputePool* pool) {
     out.resize(n_tokens, k);
     if (n_tokens == 0) return;
