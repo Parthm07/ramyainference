@@ -110,8 +110,22 @@ Result<void> CudaBackend::init() {
     if (auto r = check(api_->cuEventCreate(&ev1_, 0), "cuEventCreate"); !r) return r;
 
     const char* kq_names[] = {"q4k_gemv", "q5k_gemv", "q6k_gemv"};
+    const char* kq_gemm_names[] = {"q4k_gemm", "q5k_gemm", "q6k_gemm"};
     for (int i = 0; i < 3; ++i) {
         if (auto r = check(api_->cuModuleGetFunction(&fn_kq_[i], mod_, kq_names[i]), kq_names[i]); !r) return r;
+        if (auto r = check(api_->cuModuleGetFunction(&fn_kq_gemm_[i], mod_, kq_gemm_names[i]), kq_gemm_names[i]); !r) return r;
+    }
+    if (info_.cc_major >= 8) {
+        const CUresult lr3 = api_->cuModuleLoadDataEx(&mod_sm80_, kPtx_matmul_sm80, 2, opts, vals);
+        if (lr3 != CUDA_SUCCESS) {
+            const std::string msg = "cuda: PTX JIT (sm80) failed: " + error_string(*api_, lr3) + " " + err_log.data();
+            shutdown();
+            return fail(msg);
+        }
+        const char* kq_tc_names[] = {"q4k_gemm_tc", "q5k_gemm_tc", "q6k_gemm_tc"};
+        for (int i = 0; i < 3; ++i) {
+            if (auto r = check(api_->cuModuleGetFunction(&fn_kq_gemm_tc_[i], mod_sm80_, kq_tc_names[i]), kq_tc_names[i]); !r) return r;
+        }
     }
     recompute_cache_budget();
     ready_ = true;
@@ -129,7 +143,7 @@ void CudaBackend::recompute_cache_budget() {
 
 Result<CUfunction> CudaBackend::function(const char* name) const {
     CUfunction f = nullptr;
-    for (CUmodule m : {mod_, mod_decode_}) {
+    for (CUmodule m : {mod_, mod_decode_, mod_sm80_}) {
         if (m && api_->cuModuleGetFunction(&f, m, name) == CUDA_SUCCESS && f) return f;
     }
     return fail(std::string("cuda: kernel not found: ") + name);
@@ -164,6 +178,9 @@ void CudaBackend::shutdown() {
     mod_ = nullptr;
     if (mod_decode_) api_->cuModuleUnload(mod_decode_);
     mod_decode_ = nullptr;
+    if (mod_sm80_) api_->cuModuleUnload(mod_sm80_);
+    mod_sm80_ = nullptr;
+    for (int i = 0; i < 3; ++i) fn_kq_gemm_tc_[i] = nullptr;
     external_.clear();
     if (ctx_) api_->cuDevicePrimaryCtxRelease(dev_);
     ctx_ = nullptr;
@@ -350,7 +367,15 @@ Result<void> CudaBackend::matmul_kquant(const int8_t* X, const float* scales, co
     uint32_t qt = type == GGMLType::Q4_K ? 4 : type == GGMLType::Q5_K ? 5 : 6;
     void* args[] = {&xp, &dp, &wp, &yp, &M, &N, &K};
     api_->cuEventRecord(ev0_, stream_);
-    if (auto r = check(api_->cuLaunchKernel(fn_kq_[qt - 4], ((N / 8) + 3) / 4, M, 1, 128, 1, 1, 0, stream_, args, nullptr), "launch kq"); !r) return r;
+    if (M >= 2u && fn_kq_gemm_tc_[qt - 4]) {
+        const unsigned grid_m = (M + 63u) / 64u;
+        if (auto r = check(api_->cuLaunchKernel(fn_kq_gemm_tc_[qt - 4], ((N / 8) + 7) / 8, grid_m, 1, 256, 1, 1, 0, stream_, args, nullptr), "launch kq gemm tc"); !r) return r;
+    } else if (M >= 2u && fn_kq_gemm_[qt - 4]) {
+        const unsigned grid_m = (M + 7u) / 8u;
+        if (auto r = check(api_->cuLaunchKernel(fn_kq_gemm_[qt - 4], ((N / 8) + 3) / 4, grid_m, 1, 128, 1, 1, 0, stream_, args, nullptr), "launch kq gemm"); !r) return r;
+    } else {
+        if (auto r = check(api_->cuLaunchKernel(fn_kq_[qt - 4], ((N / 8) + 3) / 4, M, 1, 128, 1, 1, 0, stream_, args, nullptr), "launch kq"); !r) return r;
+    }
     api_->cuEventRecord(ev1_, stream_);
     if (auto r = check(api_->cuMemcpyDtoHAsync(host_stage_, yp, yb, stream_), "download KQ output"); !r) return r;
     if (auto r = check(api_->cuStreamSynchronize(stream_), "sync KQ"); !r) return r;

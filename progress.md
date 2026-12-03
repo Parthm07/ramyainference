@@ -525,3 +525,37 @@ Final Item 2 verification (`0` failures across all 8 test suites: `test_slice1`,
 | `d=4096`, `llama-bench -ngl 99 -d 4096` | `11837.64 ± 73.85` | `135.70 ± 1.07` (`[135.44, 136.88, 134.79]`) |
 
 Summary: `d=0` beats `llama-bench` by `+8.2%` (warm peak runs `237.93 ± 6.17 t/s`, up to `244.66 t/s`, reaching ~88–91% of achievable DRAM BW including KV). `d=4096` closed 82% of the gap (`120.42 -> 127.87..131.39 t/s` vs `llama-bench` `135.70 t/s`); remaining gap at `d=4096` is 128-panel (`o`/`down`) 7th-wave tail across 20 SMs plus prior 2.8s CPU `pp512` heating the shared TDP package (moving `pp512` onto GPU in Item 6 will eliminate that thermal headwind).
+
+
+### 2026-12-03 — Item 3: Whole-model & prefix CUDA decode + Tensor-Core prefill for `Qwen3-8B-Q4_K_M`
+
+- **Whole-model & prefix K-quant parity fixed (`src/gpu_cuda/kernels/decode.cu`, `src/gpu_cuda/cuda_decoder.{hpp,cpp}`, `tests/test_cuda.cpp`):**
+  - Root cause of initial `[KQ dec]` (`1/5` greedy) mismatch: unfused `!L.qkv_fused` & `!L.gu_fused` layers wrote batched `K/V` and `Up` rows directly over token rows `1+` of `Q` and `Gate` during `M > 1` `step_prefix`. Fixed with `pack_qkv_rows`, `swiglu_split_f32`, and zero-extra-VRAM `qkv_tmp_ = gu_` alias when `2*F >= q_dim + 2*kv_dim`.
+  - `[KQ]` `48/48` shapes `relative_error=0` (`memcmp == 0`), `[KQ model]` `max_abs_error=0` (`820` dispatches), `[KQ dec]` `5/5` greedy (`logit rel err mean 0.0328 worst 0.0359`, `891` dispatches, `4575 MiB` VRAM).
+- **Kept decode optimizations (`Qwen3-8B-Q4_K_M` `tg128`: `35.19 ± 0.07` baseline -> `36.11 ± 0.47 t/s`, `[35.6, 36.2, 36.5]`):**
+  - **3B:** raised `kq_coop1` threshold `2048 -> 4096` panels (`gate_up` `3072` panels uses `coop1`, `tg128` `35.19 -> 35.66 t/s`).
+  - **3C:** fused `rmsnorm_q8k_f32`, `add_rmsnorm_q8k_f32`, and `swiglu_q8k_f32`, eliminating `109/145` per-token `quantize_q8k_f32` launches.
+  - **3M (`kq_coop8`):** 8-warp cooperative K-quant GEMV for `panels <= 512 && K >= 2048` (`L.o`, `L.down`), halving the `512`-panel tail wave on 20 SMs (`RI_CUDA_PROFILE=1` `o`: `2.367 -> 2.248 ms`, `down`: `7.422 -> 7.297 ms`).
+  - **3O (`kq_gemv_qkv_coop1` + hoisted `dd`/`dm` + `#pragma unroll 2`):** single fused dispatch for mixed-type unfused K-quant `Q/K/V` (`768` panels in 1 launch instead of 3 sequential launches with half-empty `128`-panel `K`/`V` waves, `dispatches: 927 -> 891`), hoisting `dd`/`dm` loads and unrolling superblocks by 2 (`Qwen3-0.6B [4]` `173 -> 180.5 tok/s`).
+- **Kept prefill optimizations (`pp512`: `120.45 ± 0.86` -> `1014.71 ± 4.04 t/s` [`8.4x`]; `--ctx 4096` `33/36`: `105.59` -> `410.69 ± 1.77 t/s` [`3.9x`]):**
+  - Added `src/gpu_cuda/kernels/matmul_sm80.cu` (`q4k_gemm_tc`, `q5k_gemm_tc`, `q6k_gemm_tc`, `compute_80` via `scripts/gen_cuda_ptx.py`, keeping `sm_75` `dp4a` fallback in `matmul.cu`) using `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`, XOR-swizzled `Xs_u32`, zero-shuffle `Ws_u32`, `BM=64, BN=64, TK=128`, deferred Q4_K/Q5_K min-sums (`0` spills / `79` regs on `sm_89` for `q4k`/`q5k`; `8B` stack frame / `80` regs for `q6k`; `[0i]` CPU emulation PASS, `[KQ]` `memcmp == 0`).
+  - Adaptive `max_prefill_batch` up to `256` (`src/models/qwen35.cpp`, falling back to `64` if `plan_prefix` would lose a GPU layer -> `4754 MiB`, `36/36` layers at `--ctx 1024`).
+  - Tiled causal GQA prefill attention `attn_prefill_hd{64,128,256}` (`512` threads, `16`-KV BF16 SMEM tile, `0` spills), gated to `m > kMaxBatch` (`m >= 9`) so `m = 1..8` stays bit-identical (`0.000e+00`) for `test_slice2`.
+- **Negative / reverted experiments:**
+  - **3A** bypassing `coop1` on `qkv`/`o`: `qkv` `3.395 -> 3.639 ms`, `o` `2.252 -> 2.298 ms`; reverted.
+  - `v5` SM80 register ping-pong `32x32`: `[3b] M=64` `0.785 -> 0.833 ms`, `pp512` `833.71 -> 706.95 t/s`; reverted.
+  - **3L** `__ldg` + aligned `u16` `dd`/`dm` in `kq_sb_accum`: `[3b] M=1` `0.212 -> 0.238 ms`, `tg128` `34.96` vs `35.64`; reverted.
+  - `kq_coop2` (`2` warps/panel, `2` panels/block) on `L.gu`: `35.73` vs `36.00 t/s`; reverted.
+  - **3N** `quantize_q8k_256` (`256` threads/sb) + `512t rmsnorm_q8k`: `35.48` vs `35.80 t/s`; reverted.
+  - `kq_coop16` (`512` threads/block) on `panels <= 512`: `35.71 ± 0.86` vs `36.00 t/s`; reverted.
+  - Raising `max_prefill_batch` `256 -> 512`: `+61 MiB` VRAM (`4815 MiB`) without speedup (`1008.80` vs `1014.71 t/s`); reverted to `256`.
+- **Final Item 3 verification (`0` failures across all 8 suites: `test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3`, `test_inkling2`, `test_slice4`, `test_cuda` w/ `Qwen3-8B-Q4_K_M.packed`; GPU `57 C`, `2715/8201 MHz`):**
+
+| Condition / Engine | pp512 (t/s) | tg128 (t/s) |
+|---|---:|---:|
+| `--ctx 1024 --gpu auto` (`36/36` GPU, `4754 MiB`) | `1014.71 ± 4.04` (`504.58 ms`) | `36.11 ± 0.47` (`[35.6, 36.2, 36.5]`, `27.69 ms/tok`) |
+| `llama-bench b12926 -ngl 99` | `2001.31 ± 89.00` | `36.65 ± 0.04` |
+| `--ctx 4096 --gpu auto` (`33/36` GPU + `3/36` CPU, `4781 MiB`) | `410.69 ± 1.77` (`1246.69 ms`) | `18.89 ± 0.61` |
+| `llama-bench b12926 -ngl 34` | `1653.72 ± 26.20` | `26.12 ± 0.20` |
+
+Note: `P_ROWPANEL8_KQ` stores `1184 B` vs GGML `1152 B` per 8-row Q4_K superblock (`+2.78%` = `~104 MB` / `~0.56 ms/tok` extra reads on `Qwen3-8B-Q4_K_M`, so `4.764 GB / 27.69 ms ≈ 172 GB/s` sustained end-to-end vs `~183–188.5 GB/s` achievable DRAM read BW).

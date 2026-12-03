@@ -46,12 +46,12 @@ def load_nvrtc():
     return nvrtc
 
 
-def compile_ptx(nvrtc, src, name):
+def compile_ptx(nvrtc, src, name, arch=PTX_ARCH):
     prog = ctypes.c_void_p()
     rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src.encode(), name.encode(), 0, None, None)
     if rc != 0:
         sys.exit(f'nvrtcCreateProgram failed: {rc}')
-    opts = [f'--include-path={SRC_DIR}', f'--gpu-architecture={PTX_ARCH}', '--std=c++17', '-default-device', '--fmad=true']
+    opts = [f'--include-path={SRC_DIR}', f'--gpu-architecture={arch}', '--std=c++17', '-default-device', '--fmad=true']
     arr = (ctypes.c_char_p * len(opts))(*[o.encode() for o in opts])
     rc = nvrtc.nvrtcCompileProgram(prog, len(opts), arr)
     log_size = ctypes.c_size_t()
@@ -70,7 +70,7 @@ def compile_ptx(nvrtc, src, name):
     return buf.value.decode()
 
 
-def check_ptxas(ptx, name):
+def check_ptxas(ptx, name, archs=None):
     ptxas = find_nvidia_file('cuda_nvcc/bin', 'ptxas*')
     if not ptxas:
         print('  (ptxas not found; skipping SASS checks: pip install nvidia-cuda-nvcc-cu12)')
@@ -78,7 +78,7 @@ def check_ptxas(ptx, name):
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, name + '.ptx')
         open(p, 'w').write(ptx)
-        for arch in CHECK_ARCHS:
+        for arch in (archs if archs is not None else CHECK_ARCHS):
             r = subprocess.run([ptxas, f'-arch={arch}', '-v', p, '-o', os.path.join(td, 'o.cubin')],
                                capture_output=True, text=True)
             if r.returncode != 0:
@@ -95,9 +95,12 @@ def main():
     parts = []
     for path in sorted(glob.glob(os.path.join(SRC_DIR, '*.cu'))):
         name = os.path.splitext(os.path.basename(path))[0]
-        print(f'{name}.cu -> PTX ({PTX_ARCH})')
-        ptx = compile_ptx(nvrtc, open(path).read(), name + '.cu')
-        check_ptxas(ptx, name)
+        is_sm80 = name.endswith('_sm80')
+        arch = 'compute_80' if is_sm80 else PTX_ARCH
+        checks = [a for a in CHECK_ARCHS if a != 'sm_75'] if is_sm80 else CHECK_ARCHS
+        print(f'{name}.cu -> PTX ({arch})')
+        ptx = compile_ptx(nvrtc, open(path).read(), name + '.cu', arch=arch)
+        check_ptxas(ptx, name, archs=checks)
         parts.append((name, ptx))
     if check_only:
         return

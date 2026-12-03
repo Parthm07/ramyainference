@@ -1,6 +1,7 @@
 #include "models/qwen35.hpp"
 #include "core/safetensors.hpp"
 #include "gpu_cuda/cuda_backend.hpp"
+#include "gpu_cuda/cuda_decoder.hpp"
 #include "core/sampling.hpp"
 #include "kernels/ref_kernels.hpp"
 #include "kernels/kquant.hpp"
@@ -509,7 +510,16 @@ Qwen35Model::~Qwen35Model() {
     shutdown();
 }
 
+Qwen35Model::Qwen35Model() = default;
+
 void Qwen35Model::shutdown() {
+    cuda_dec_.reset();
+    gpu_prefix_layers_ = 0;
+    dec_rope_inv_.clear();
+    gpu_logits_dirty_ = false;
+    gpu_logits_row_ = 0;
+    gpu_argmax_ = 0;
+    gpu_argmax_valid_ = false;
     gpu_.reset();
     gpu_init_attempted_ = false;
     moe_cache_.shutdown(gov_, io_, moe_cache_arena_);
@@ -845,15 +855,91 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     const bool prefer_stream = (cfg.mem_mode == Qwen35MemMode::StreamIoRing) ||
                                (cfg.mem_mode == Qwen35MemMode::Auto && snap.total_phys < 12ull * 1024 * 1024 * 1024);
     const uint64_t stream_slabs_est = prefer_stream ? (2ull * max_layer_bytes) : 0ull;
-    // Explicit dense CUDA K-quant placement uses mapped CPU fallbacks, not duplicate
-    // pinned host copies of the weights that will be retained in VRAM.
+    // Explicit dense CUDA K-quant matrix offload (`--gpu cuda --mem-mode hybrid`) keeps CPU fallbacks mapped.
     const bool cuda_kq_placement = cfg.gpu_mode == vk::GpuMode::Cuda && cfg_.arch == "qwen3" &&
-                                   is_kquant(output_w_.type) && cfg.mem_mode != Qwen35MemMode::StreamIoRing &&
-                                   cfg.mem_mode != Qwen35MemMode::RamOnly;
-    const bool pin_g0 = !cuda_kq_placement && ((cfg.mem_mode == Qwen35MemMode::RamOnly) ||
-                        ((std::min)(snap.budget_ram, commit_avail) >= fixed_rw + g0_pin_bytes + stream_slabs_est + (64ull << 20)));
+                                   is_kquant(output_w_.type) && cfg.mem_mode == Qwen35MemMode::HybridMap;
+    // Dense Qwen3 whole-model / prefix-VRAM CUDA decoder (active in --gpu auto and --gpu cuda, except --mem-mode hybrid/stream).
+    const bool cuda_dense_dec_try = (cfg.gpu_mode == vk::GpuMode::Auto || cfg.gpu_mode == vk::GpuMode::Cuda) &&
+                                    cfg_.arch == "qwen3" && !cfg_.moe && !cfg_.has_hadamard && !use_mtp &&
+                                    !loop_ && !cfg_.tied_embeddings && !cuda_kq_placement &&
+                                    cfg.mem_mode != Qwen35MemMode::HybridMap &&
+                                    cfg.mem_mode != Qwen35MemMode::StreamIoRing &&
+                                    cfg_.rotary_dim == cfg_.head_dim;
+    cuda::DenseDecoderDesc dec_plan{};
+    if (cuda_dense_dec_try) {
+        gpu_init_attempted_ = true;
+        if (vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info) && gpu_ && gpu_->using_cuda()) {
+            dec_plan.n_layer = cfg_.n_layer;
+            dec_plan.n_embd = cfg_.n_embd;
+            dec_plan.n_ff = cfg_.n_ff;
+            dec_plan.n_head = cfg_.n_head;
+            dec_plan.n_kv = cfg_.n_head_kv;
+            dec_plan.head_dim = cfg_.head_dim;
+            dec_plan.vocab = cfg_.vocab_size;
+            dec_plan.max_ctx = max_ctx;
+            dec_plan.rms_eps = cfg_.rms_eps;
+            const float* dummy_f = reinterpret_cast<const float*>(uintptr_t(1));
+            const uint8_t* dummy_b = reinterpret_cast<const uint8_t*>(uintptr_t(1));
+            dec_plan.rope_inv_freq = dummy_f;
+            dec_plan.output_norm = dummy_f;
+            dec_plan.lm_head = dummy_b;
+            dec_plan.lm_head_type = output_w_.type;
+            dec_plan.allow_prefix = true;
+            const uint32_t max_c = (std::min<uint32_t>)(max_ctx, 256u);
+            const uint32_t want_chunk = (std::max<uint32_t>)(8u, (std::min<uint32_t>)(cfg.prefill_chunk > 0 ? cfg.prefill_chunk : max_c, max_c));
+            dec_plan.max_prefill_batch = want_chunk;
+            if (snap.has_dxgi_gpu && snap.dxgi_budget > (128ull << 20)) {
+                dec_plan.vram_budget_cap = snap.dxgi_budget - (128ull << 20);
+            }
+            dec_plan.layers.resize(cfg_.n_layer);
+            bool meta_ok = true;
+            for (uint32_t l = 0; l < cfg_.n_layer && meta_ok; ++l) {
+                auto& dl = dec_plan.layers[l];
+                dl.attn_norm = dl.q_norm = dl.k_norm = dl.ffn_norm = dummy_f;
+                dl.q = dl.k = dl.v = dl.o = dl.gate = dl.up = dl.down = dummy_b;
+                const std::string pfx = "blk." + std::to_string(l) + ".";
+                auto tr = [&](const char* suf, GGMLType& ot) -> bool {
+                    const WpkTensor* wt = pf.find_tensor((pfx + suf).c_str());
+                    if (!wt) return false;
+                    ot = static_cast<GGMLType>(wt->src_type);
+                    return true;
+                };
+                meta_ok = tr("attn_q.weight", dl.q_type) && tr("attn_k.weight", dl.k_type) &&
+                          tr("attn_v.weight", dl.v_type) && tr("attn_output.weight", dl.o_type) &&
+                          tr("ffn_gate.weight", dl.gate_type) && tr("ffn_up.weight", dl.up_type) &&
+                          tr("ffn_down.weight", dl.down_type);
+            }
+            if (meta_ok && cuda::CudaDenseDecoder::supports(dec_plan)) {
+                gpu_prefix_layers_ = cuda::CudaDenseDecoder::plan_prefix(*gpu_->cuda(), dec_plan);
+                if (want_chunk > 256u) {
+                    dec_plan.max_prefill_batch = 256u;
+                    const uint32_t g256 = cuda::CudaDenseDecoder::plan_prefix(*gpu_->cuda(), dec_plan);
+                    if (g256 > gpu_prefix_layers_) gpu_prefix_layers_ = g256;
+                    else dec_plan.max_prefill_batch = want_chunk;
+                }
+                if (dec_plan.max_prefill_batch > 64u) {
+                    const uint32_t cur_chunk = dec_plan.max_prefill_batch;
+                    dec_plan.max_prefill_batch = 64u;
+                    const uint32_t g64 = cuda::CudaDenseDecoder::plan_prefix(*gpu_->cuda(), dec_plan);
+                    if (g64 > gpu_prefix_layers_) gpu_prefix_layers_ = g64;
+                    else dec_plan.max_prefill_batch = cur_chunk;
+                }
+                if (gpu_prefix_layers_ > 0) {
+                    for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+                        layer_kv_idx_[il] = (il < gpu_prefix_layers_) ? -1 : static_cast<int32_t>(il - gpu_prefix_layers_);
+                    }
+                    n_kv_layers_ = cfg_.n_layer - gpu_prefix_layers_;
+                }
+            }
+        }
+    }
+    const size_t cpu_kv_bytes = static_cast<size_t>(align_up_u64(2ull * n_kv_layers_ * kv_layer_elems_ * sizeof(uint16_t), 4096));
+    const uint64_t eff_fixed_rw = cpu_kv_bytes + state_bytes;
+    const bool use_gpu_prefix = (gpu_prefix_layers_ > 0);
+    const bool pin_g0 = !cuda_kq_placement && !use_gpu_prefix && ((cfg.mem_mode == Qwen35MemMode::RamOnly) ||
+                        ((std::min)(snap.budget_ram, commit_avail) >= eff_fixed_rw + g0_pin_bytes + stream_slabs_est + (64ull << 20)));
     const uint64_t pinned_g0_bytes = pin_g0 ? g0_pin_bytes : 0;
-    const uint64_t fixed_hot = fixed_rw + pinned_g0_bytes;
+    const uint64_t fixed_hot = eff_fixed_rw + pinned_g0_bytes;
     const uint64_t pin_cap = (std::min)(snap.budget_ram, commit_avail);
 
     const uint64_t reserve = (384ull * 1024 * 1024) + stream_slabs_est;
@@ -882,7 +968,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     for (uint32_t il = 0; il < cfg_.n_layer; ++il) all_layer_bytes += layer_groups_[il].aligned_bytes;
     const bool moe_map_all = cfg_.moe && cfg.mem_mode != Qwen35MemMode::RamOnly &&
                              (all_layer_bytes > layer_pin_budget || cfg.moe_cache_mb > 0 || cfg.moe_cache_slots > 0);
-    for (uint32_t il = 0; il < cfg_.n_layer && !moe_map_all; ++il) {
+    for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer && !moe_map_all; ++il) {
         const uint64_t need = layer_groups_[il].aligned_bytes;
         if (cfg.mem_mode == Qwen35MemMode::RamOnly || pinned_layer_bytes + need <= layer_pin_budget) {
             pinned_layer_ids.push_back(il);
@@ -895,7 +981,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
 
     // Re-check live commit headroom and adaptively trim tail trunk pins if background commit shifted (except RamOnly)
     auto snap2 = gov_.sample();
-    bool has_unpinned = (pinned_trunk < cfg_.n_layer) || (use_mtp && !mtp_pinned);
+    bool has_unpinned = (gpu_prefix_layers_ + pinned_trunk < cfg_.n_layer) || (use_mtp && !mtp_pinned);
     bool use_stream_ioring = has_unpinned && prefer_stream && !moe_map_all;
     size_t extra_stream_bytes = use_stream_ioring ? (2 * max_layer_bytes) : 0;
     if (cfg.mem_mode != Qwen35MemMode::RamOnly) {
@@ -906,22 +992,22 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             pinned_layer_bytes -= layer_groups_[drop_il].aligned_bytes;
             if (drop_il == cfg_.n_layer) mtp_pinned = false;
             else --pinned_trunk;
-            has_unpinned = (pinned_trunk < cfg_.n_layer) || (use_mtp && !mtp_pinned);
+            has_unpinned = (gpu_prefix_layers_ + pinned_trunk < cfg_.n_layer) || (use_mtp && !mtp_pinned);
             use_stream_ioring = has_unpinned && prefer_stream && !moe_map_all;
             extra_stream_bytes = use_stream_ioring ? (2 * max_layer_bytes) : 0;
         }
     }
     std::sort(pinned_layer_ids.begin(), pinned_layer_ids.end());
 
-    if (cfg.mem_mode == Qwen35MemMode::RamOnly && (has_unpinned || !pin_g0)) {
+    if (cfg.mem_mode == Qwen35MemMode::RamOnly && !use_gpu_prefix && (has_unpinned || !pin_g0)) {
         return fail("RamOnly mode requested, but model exceeds MemoryGovernor safe commit/RAM budget");
     }
 
     uint64_t unpinned_bytes = pin_g0 ? 0 : g0_pin_bytes;
-    for (uint32_t il = pinned_trunk; il < cfg_.n_layer; ++il) unpinned_bytes += layer_groups_[il].aligned_bytes;
+    for (uint32_t il = gpu_prefix_layers_ + pinned_trunk; il < cfg_.n_layer; ++il) unpinned_bytes += layer_groups_[il].aligned_bytes;
     if (use_mtp && !mtp_pinned) unpinned_bytes += layer_groups_[cfg_.n_layer].aligned_bytes;
 
-    const bool use_hybrid_map = (has_unpinned && !use_stream_ioring) || !pin_g0;
+    const bool use_hybrid_map = (has_unpinned && !use_stream_ioring) || !pin_g0 || use_gpu_prefix;
 
     if (!has_unpinned && pin_g0) load_stats_.active_mem_mode = "ALL_PINNED";
     else if (use_hybrid_map) load_stats_.active_mem_mode = "HYBRID_MAP";
@@ -929,7 +1015,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
 
     // Allocate Hot Arenas
     const size_t total_hot_weights = static_cast<size_t>(pinned_g0_bytes + pinned_layer_bytes);
-    if (!gov_.check_commit_safe(snap2, total_hot_weights + kv_bytes + state_bytes + extra_stream_bytes)) {
+    if (!gov_.check_commit_safe(snap2, total_hot_weights + cpu_kv_bytes + state_bytes + extra_stream_bytes)) {
         return fail("Commit check failed allocating Qwen3.5 hot arenas");
     }
 
@@ -939,11 +1025,15 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         hot_weights_arena_ = *wa_r;
     }
 
-    auto ka_r = gov_.alloc_hot_arena(kv_bytes, false);
-    if (!ka_r) return ka_r.error();
-    kv_arena_ = *ka_r;
-    k_cache_ = static_cast<uint16_t*>(kv_arena_.base);
-    v_cache_ = k_cache_ + static_cast<size_t>(n_kv_layers_) * kv_layer_elems_;
+    if (cpu_kv_bytes > 0) {
+        auto ka_r = gov_.alloc_hot_arena(cpu_kv_bytes, false);
+        if (!ka_r) return ka_r.error();
+        kv_arena_ = *ka_r;
+        k_cache_ = static_cast<uint16_t*>(kv_arena_.base);
+        v_cache_ = k_cache_ + static_cast<size_t>(n_kv_layers_) * kv_layer_elems_;
+    } else {
+        k_cache_ = v_cache_ = nullptr;
+    }
 
     if (state_bytes > 0) { // dense models (qwen3) have no DeltaNet state
         auto sa_r = gov_.alloc_hot_arena(state_bytes, false);
@@ -1005,7 +1095,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     }
     load_stats_.io_ms = qpc_now_ms(qpf) - t_io0;
     load_stats_.bytes_read = total_hot_weights;
-    load_stats_.hot_bytes = total_hot_weights + kv_bytes + state_bytes + extra_stream_bytes;
+    load_stats_.hot_bytes = total_hot_weights + cpu_kv_bytes + state_bytes + extra_stream_bytes;
     load_stats_.pinned_layers = pinned_trunk;
 
     // Open read handle (+ read-only MapViewOfFile when HybridMap)
@@ -1253,15 +1343,46 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     gdn_out_.resize(cfg_.ssm_d_inner);
 
     if (moe_map_all) {
-        if (auto mr = init_moe_runtime(cfg, total_hot_weights + kv_bytes + state_bytes); !mr) return mr.error();
+        if (auto mr = init_moe_runtime(cfg, total_hot_weights + cpu_kv_bytes + state_bytes); !mr) return mr.error();
     }
 
-    if (cfg.gpu_mode == vk::GpuMode::Vk || cfg.gpu_mode == vk::GpuMode::Cuda) {
+    if (use_gpu_prefix && gpu_ && gpu_->using_cuda()) {
+        const uint32_t hdim = cfg_.head_dim;
+        dec_rope_inv_.resize(hdim / 2);
+        for (uint32_t i = 0; i < hdim / 2; ++i) {
+            dec_rope_inv_[i] = std::pow(cfg_.rope_freq_base, -2.0f * float(i) / float(hdim));
+        }
+        dec_plan.rope_inv_freq = dec_rope_inv_.data();
+        dec_plan.output_norm = reinterpret_cast<const float*>(output_norm_.ptr);
+        dec_plan.lm_head = output_w_.ptr;
+        dec_plan.lm_head_type = output_w_.type;
+        for (uint32_t l = 0; l < cfg_.n_layer; ++l) {
+            const auto& L = layers_[l];
+            auto& dl = dec_plan.layers[l];
+            dl.attn_norm = reinterpret_cast<const float*>(L.attn_norm.ptr);
+            dl.q_norm = reinterpret_cast<const float*>(L.attn_q_norm.ptr);
+            dl.k_norm = reinterpret_cast<const float*>(L.attn_k_norm.ptr);
+            dl.ffn_norm = reinterpret_cast<const float*>(L.post_attention_norm.ptr);
+            dl.q = L.attn_q.ptr; dl.k = L.attn_k.ptr; dl.v = L.attn_v.ptr; dl.o = L.attn_output.ptr;
+            dl.gate = L.ffn_gate.ptr; dl.up = L.ffn_up.ptr; dl.down = L.ffn_down.ptr;
+        }
+        auto dec = std::make_unique<cuda::CudaDenseDecoder>();
+        if (auto dr = dec->init(*gpu_->cuda(), dec_plan); dr) {
+            cuda_dec_ = std::move(dec);
+            gpu_prefix_layers_ = cuda_dec_->gpu_layers();
+            load_stats_.gpu_info += " | cuda decode: " +
+                (gpu_prefix_layers_ == cfg_.n_layer
+                    ? std::string("whole model in VRAM")
+                    : ("prefix " + std::to_string(gpu_prefix_layers_) + "/" + std::to_string(cfg_.n_layer) + " layers + head in VRAM")) +
+                " (" + std::to_string(cuda_dec_->allocated_bytes() >> 20) + " MiB)";
+        } else {
+            return fail("cuda dense decoder init failed after planning: " + dr.error().message);
+        }
+    } else if (cfg.gpu_mode == vk::GpuMode::Vk || cfg.gpu_mode == vk::GpuMode::Cuda) {
         gpu_init_attempted_ = true;
-        (void)vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
+        if (!gpu_) (void)vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info);
         if (gpu_ && gpu_->using_cuda()) gpu_->cuda()->enable_model_kquant(cuda_kq_placement);
         if (cuda_kq_placement && gpu_ && gpu_->using_cuda()) {
-            // Conservative laptop default; never exceed the backend's free-memory reserve.
             uint64_t cache_mb = 3072;
             if (const char* value = std::getenv("RI_CUDA_KQ_CACHE_MB")) {
                 char* end = nullptr;
@@ -1276,7 +1397,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     } else if (cfg.gpu_mode == vk::GpuMode::Off) {
         gpu_init_attempted_ = true;
         load_stats_.gpu_info = "off";
-    } else {
+    } else if (!gpu_init_attempted_) {
         gpu_init_attempted_ = false;
         load_stats_.gpu_info = "auto (deferred until pp>=32)";
     }
@@ -1364,6 +1485,8 @@ Result<void> Qwen35Model::ensure_stream_layer_loaded(uint32_t il, int slab_idx, 
 void Qwen35Model::reset_state() {
     if (moe_cache_.has_spec_pending()) (void)moe_cache_.finish_spec(io_, UINT32_MAX, nullptr, timing_.moe_spec_hits);
     state_tokens_.clear();
+    gpu_logits_dirty_ = false;
+    gpu_argmax_valid_ = false;
     if (recr_s_curr_) std::memset(recr_s_curr_, 0, static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_ * sizeof(float));
     if (recr_conv_)   std::memset(recr_conv_, 0, static_cast<size_t>(n_recr_layers_) * recr_conv_layer_elems_ * sizeof(float));
     mtp_kv_pos_ = 0;
@@ -2161,10 +2284,12 @@ Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
 }
 
 uint64_t Qwen35Model::cuda_dispatch_count() const {
-    return gpu_ && gpu_->using_cuda() ? gpu_->dispatch_count() : 0;
+    const uint64_t dec_d = (cuda_dec_ && cuda_dec_->ready()) ? cuda_dec_->dispatches() : 0;
+    return dec_d + (gpu_ && gpu_->using_cuda() ? gpu_->dispatch_count() : 0);
 }
 uint64_t Qwen35Model::cuda_cached_weight_bytes() const {
-    return gpu_ && gpu_->using_cuda() ? gpu_->cuda()->cached_weight_bytes() : 0;
+    const uint64_t dec_b = (cuda_dec_ && cuda_dec_->ready()) ? cuda_dec_->allocated_bytes() : 0;
+    return dec_b + (gpu_ && gpu_->using_cuda() ? gpu_->cuda()->cached_weight_bytes() : 0);
 }
 
 void Qwen35Model::run_lm_head(const Qwen35TensorRef& head_w, const float* hidden_vec, float* out_logits) {
@@ -2327,7 +2452,75 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     if (moe_cache_.has_spec_pending()) {
         if (auto sr = moe_cache_.finish_spec(io_, UINT32_MAX, nullptr, timing_.moe_spec_hits); !sr) return sr.error();
     }
+    gpu_argmax_valid_ = false;
+    gpu_logits_dirty_ = false;
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
+
+    if (cuda_dec_ && cuda_dec_->ready() && !capture_h) {
+        if (n_tokens <= cuda::CudaDenseDecoder::kMaxBatch) {
+            const uint32_t m = static_cast<uint32_t>(n_tokens);
+            if (cuda_dec_->is_whole_model()) {
+                if (!compute_logits) {
+                    if (auto r = cuda_dec_->step_batch(hidden_.data(), m, pos0, nullptr, false, nullptr); !r) return r;
+                } else if (!active_sampler_) {
+                    if (auto r = cuda_dec_->step_batch(hidden_.data(), m, pos0, nullptr, false, &gpu_argmax_); !r) return r;
+                    gpu_argmax_valid_ = true;
+                    gpu_logits_row_ = 0;
+                    gpu_logits_dirty_ = true;
+                } else {
+                    if (auto r = cuda_dec_->step_batch(hidden_.data(), m, pos0, logits_buf_.data(), false, nullptr); !r) return r;
+                }
+                return {};
+            } else {
+                if (auto r = cuda_dec_->step_prefix(hidden_.data(), m, pos0, hidden_.data()); !r) return r;
+                for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer; ++il) {
+                    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
+                                      norm_buf_.data(), n_tokens, E, cfg_.rms_eps);
+                    run_full_attn_layer(il, n_tokens, pos0, false);
+                    if (auto fr = run_ffn_layer(il, n_tokens); !fr) return fr;
+                }
+                if (compute_logits) {
+                    if (!active_sampler_) {
+                        if (auto r = cuda_dec_->step_head(hidden_.data(), m, nullptr, false, &gpu_argmax_); !r) return r;
+                        gpu_argmax_valid_ = true;
+                        gpu_logits_row_ = 0;
+                        gpu_logits_dirty_ = true;
+                    } else {
+                        if (auto r = cuda_dec_->step_head(hidden_.data(), m, logits_buf_.data(), false, nullptr); !r) return r;
+                    }
+                }
+                return {};
+            }
+        } else {
+            // Chunked GPU prefill (+ CPU tail if prefix offload)
+            std::vector<float> all_h = std::move(hidden_);
+            const uint32_t chunk = cuda_dec_->max_prefill_batch();
+            for (size_t off = 0; off < n_tokens; off += chunk) {
+                const uint32_t mc = static_cast<uint32_t>((std::min)(size_t(chunk), n_tokens - off));
+                const uint32_t pcur = pos0 + static_cast<uint32_t>(off);
+                hidden_.resize(size_t(mc) * E);
+                if (auto r = cuda_dec_->prefill_prefix(all_h.data() + off * E, mc, pcur, hidden_.data()); !r) return r;
+                for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer; ++il) {
+                    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
+                                      norm_buf_.data(), mc, E, cfg_.rms_eps);
+                    run_full_attn_layer(il, mc, pcur, false);
+                    if (auto fr = run_ffn_layer(il, mc); !fr) return fr;
+                }
+                if (off + mc == n_tokens && compute_logits) {
+                    const float* h_last = hidden_.data() + size_t(mc - 1u) * E;
+                    if (!active_sampler_) {
+                        if (auto r = cuda_dec_->step_head(h_last, 1u, nullptr, false, &gpu_argmax_); !r) return r;
+                        gpu_argmax_valid_ = true;
+                        gpu_logits_row_ = 0;
+                        gpu_logits_dirty_ = true;
+                    } else {
+                        if (auto r = cuda_dec_->step_head(h_last, 1u, logits_buf_.data(), false, nullptr); !r) return r;
+                    }
+                }
+            }
+            return {};
+        }
+    }
 
     if (auto r = run_trunk(n_tokens, pos0, false, prof, qpf); !r) return r;
 
@@ -2549,7 +2742,63 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     hidden_.resize(n_tokens * E);
     residual_.resize(n_tokens * E);
     norm_buf_.resize(n_tokens * E);
+    gpu_argmax_valid_ = false;
+    gpu_logits_dirty_ = false;
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
+
+    if (cuda_dec_ && cuda_dec_->ready() && !out_h_accepted && n_tokens <= cuda::CudaDenseDecoder::kMaxBatch) {
+        const uint32_t m = static_cast<uint32_t>(n_tokens);
+        out_tokens.clear();
+        out_accepted = 0;
+        if (!active_sampler_) {
+            uint32_t argmax_arr[cuda::CudaDenseDecoder::kMaxBatch]{};
+            if (cuda_dec_->is_whole_model()) {
+                if (auto r = cuda_dec_->step_batch(hidden_.data(), m, pos0, nullptr, true, argmax_arr); !r) return r;
+            } else {
+                if (auto r = cuda_dec_->step_prefix(hidden_.data(), m, pos0, hidden_.data()); !r) return r;
+                for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer; ++il) {
+                    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
+                                      norm_buf_.data(), n_tokens, E, cfg_.rms_eps);
+                    run_full_attn_layer(il, n_tokens, pos0, false);
+                    if (auto fr = run_ffn_layer(il, n_tokens); !fr) return fr;
+                }
+                if (auto r = cuda_dec_->step_head(hidden_.data(), m, nullptr, true, argmax_arr); !r) return r;
+            }
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const int32_t pred = static_cast<int32_t>(argmax_arr[i]);
+                out_tokens.push_back(pred);
+                ++out_accepted;
+                if (i + 1 < n_tokens && pred != tokens[i + 1]) break;
+            }
+            gpu_logits_row_ = static_cast<uint32_t>(out_accepted - 1);
+            gpu_logits_dirty_ = true;
+            gpu_argmax_ = static_cast<uint32_t>(out_tokens.back());
+            gpu_argmax_valid_ = true;
+            return {};
+        } else {
+            std::vector<float> logits_all(n_tokens * cfg_.vocab_size);
+            if (cuda_dec_->is_whole_model()) {
+                if (auto r = cuda_dec_->step_batch(hidden_.data(), m, pos0, logits_all.data(), true, nullptr); !r) return r;
+            } else {
+                if (auto r = cuda_dec_->step_prefix(hidden_.data(), m, pos0, hidden_.data()); !r) return r;
+                for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer; ++il) {
+                    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
+                                      norm_buf_.data(), n_tokens, E, cfg_.rms_eps);
+                    run_full_attn_layer(il, n_tokens, pos0, false);
+                    if (auto fr = run_ffn_layer(il, n_tokens); !fr) return fr;
+                }
+                if (auto r = cuda_dec_->step_head(hidden_.data(), m, logits_all.data(), true, nullptr); !r) return r;
+            }
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const uint32_t pred = pick_token(logits_all.data() + i * cfg_.vocab_size, pos0 + i + 1);
+                out_tokens.push_back(static_cast<int32_t>(pred));
+                ++out_accepted;
+                if (i + 1 < n_tokens && static_cast<int32_t>(pred) != tokens[i + 1]) break;
+            }
+            std::memcpy(logits_buf_.data(), logits_all.data() + (out_accepted - 1) * cfg_.vocab_size, cfg_.vocab_size * sizeof(float));
+            return {};
+        }
+    }
 
     if (auto r = run_trunk(n_tokens, pos0, true, false, 0); !r) return r;
 
@@ -2705,13 +2954,24 @@ Result<void> Qwen35Model::mtp_catchup_and_step(const int32_t* tokens, const floa
     return {};
 }
 
-uint32_t Qwen35Model::sample_greedy() const {
-    return sample_argmax_f32(logits_buf_.data(), cfg_.vocab_size);
+const float* Qwen35Model::logits() const {
+    if (gpu_logits_dirty_ && cuda_dec_ && cuda_dec_->ready()) {
+        auto r = cuda_dec_->download_logits(const_cast<float*>(logits_buf_.data()), gpu_logits_row_);
+        if (r) gpu_logits_dirty_ = false;
+    }
+    return logits_buf_.data();
 }
 
-uint32_t Qwen35Model::pick_token(const float* logits, uint64_t pos) {
-    return active_sampler_ ? active_sampler_->sample(logits, cfg_.vocab_size, pos)
-                           : sample_argmax_f32(logits, cfg_.vocab_size);
+uint32_t Qwen35Model::sample_greedy() const {
+    if (gpu_argmax_valid_) return gpu_argmax_;
+    return sample_argmax_f32(logits(), cfg_.vocab_size);
+}
+
+uint32_t Qwen35Model::pick_token(const float* lg, uint64_t pos) {
+    if (!active_sampler_ && gpu_argmax_valid_ && lg == logits_buf_.data()) return gpu_argmax_;
+    if (lg == logits_buf_.data() && gpu_logits_dirty_) lg = logits();
+    return active_sampler_ ? active_sampler_->sample(lg, cfg_.vocab_size, pos)
+                           : sample_argmax_f32(lg, cfg_.vocab_size);
 }
 
 Result<Qwen35GenStats> Qwen35Model::generate_greedy(const std::vector<int32_t>& prompt_ids,

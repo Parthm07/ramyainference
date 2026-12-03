@@ -22,6 +22,7 @@
 #include <vector>
 
 namespace winfer {
+namespace cuda { class CudaDenseDecoder; }
 
 enum class Qwen35MemMode {
     Auto = 0,
@@ -222,7 +223,7 @@ struct Qwen35Timing {
 
 class Qwen35Model {
 public:
-    Qwen35Model() = default;
+    Qwen35Model();
     ~Qwen35Model();
     Qwen35Model(const Qwen35Model&) = delete;
     Qwen35Model& operator=(const Qwen35Model&) = delete;
@@ -265,7 +266,7 @@ public:
     uint64_t release_moe_cache(uint64_t bytes) { return moe_cache_.shrink(bytes); }
     uint64_t moe_cache_bytes() const { return moe_cache_.enabled() ? moe_cache_.live_bytes() : 0; }
 
-    const float* logits() const { return logits_buf_.data(); }
+    const float* logits() const;
     const std::vector<float>& last_hidden() const { return last_h_; }
     uint32_t sample_greedy() const;
 
@@ -419,6 +420,13 @@ private:
     bool state_tokens_valid_ = false;
     std::vector<int32_t> state_tokens_; // tokens whose effects are in the KV cache / DeltaNet state       // set by request_stop() (e.g. from on_token) to end generate() early
     std::unique_ptr<vk::GpuVkBackend> gpu_;
+    std::unique_ptr<cuda::CudaDenseDecoder> cuda_dec_;
+    uint32_t gpu_prefix_layers_ = 0;
+    std::vector<float> dec_rope_inv_;
+    mutable bool gpu_logits_dirty_ = false;
+    uint32_t gpu_logits_row_ = 0;
+    uint32_t gpu_argmax_ = 0;
+    bool gpu_argmax_valid_ = false;
     bool gpu_init_attempted_ = false;
     uint32_t pick_token(const float* logits, uint64_t pos);
 

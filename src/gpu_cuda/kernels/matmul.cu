@@ -447,62 +447,390 @@ f32_gemm(const float* __restrict__ X, const float* __restrict__ W, float* __rest
 }
 
 
-// Q8_K x P_ROWPANEL8_KQ: one warp per panel/token, four lanes per output row.
-// Integer partials reduce within each four-lane row before the reference-order FP32 FMAs.
+// Q8_K x P_ROWPANEL8_KQ: pair-wise nibble/uint2 activation loads + scale/min reuse (bit-exact vs CPU ref).
 #include "kquant_index.hpp"
+
+template <u32 type>
+__device__ __forceinline__ float kq_sb_accum(const u8* __restrict__ b, const signed char* __restrict__ x, float dx,
+                                             u32 row, u32 part, float sum) {
+    const float dd = (part == 0u) ? (h2f(reinterpret_cast<const u16*>(b)[row]) * dx) : 0.0f;
+    const float dm = (type != 6u && part == 0u) ? (h2f(reinterpret_cast<const u16*>(b + 16u)[row]) * dx) : 0.0f;
+    int si = 0, mi = 0;
+#pragma unroll
+    for (u32 j = 0; j < 8u; ++j) {
+        const u32 k = j * 4u + part;
+        const u32 qpair = ri_kq::load4(b + (type == 6u ? 144u : 160u) + k * 32u + row * 4u);
+        u32 q0 = qpair & 0x0f0f0f0fu;
+        u32 q1 = (qpair >> 4) & 0x0f0f0f0fu;
+        if (type == 5u) {
+            const u32 hi = ri_kq::load4(b + 1184u + j * 32u + row * 4u);
+            q0 |= ((hi >> (2u * part)) & 0x01010101u) << 4;
+            q1 |= ((hi >> (2u * part + 1u)) & 0x01010101u) << 4;
+        } else if (type == 6u) {
+            const u32 hi = ri_kq::load4(b + 1168u + (2u * j + (part >> 1)) * 32u + row * 4u);
+            const u32 sh = (part & 1u) * 4u;
+            q0 |= ((hi >> sh) & 0x03030303u) << 4;
+            q1 |= ((hi >> (sh + 2u)) & 0x03030303u) << 4;
+        }
+        const uint2 a2 = *reinterpret_cast<const uint2*>(x + j * 32u + part * 8u);
+        int dot0, dot1, ax0, ax1;
+        asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(dot0) : "r"(q0), "r"(a2.x));
+        asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(dot1) : "r"(q1), "r"(a2.y));
+        asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(ax0)  : "r"(0x01010101u), "r"(a2.x));
+        asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(ax1)  : "r"(0x01010101u), "r"(a2.y));
+        if (type == 6u) {
+            const int sc = (int)(signed char)b[16u + (2u * j + (part >> 1)) * 8u + row];
+            si += sc * ((dot0 + dot1) - 32 * (ax0 + ax1));
+        } else {
+            const int sc = (int)b[32u + j * 8u + row];
+            const int mn = (int)b[96u + j * 8u + row];
+            si += sc * (dot0 + dot1);
+            mi += mn * (ax0 + ax1);
+        }
+    }
+    si += __shfl_xor_sync(0xffffffffu, si, 2, 4);
+    si += __shfl_xor_sync(0xffffffffu, si, 1, 4);
+    mi += __shfl_xor_sync(0xffffffffu, mi, 2, 4);
+    mi += __shfl_xor_sync(0xffffffffu, mi, 1, 4);
+    if (part != 0u) return sum;
+    sum = fmaf(dd, (float)si, sum);
+    if (type != 6u) sum = fmaf(-dm, (float)mi, sum);
+    return sum;
+}
+
 template <u32 type>
 __device__ __forceinline__ void kq_body(const signed char* __restrict__ X, const float* __restrict__ D,
                                        const u8* __restrict__ W, float* __restrict__ Y, u32 M, u32 N, u32 K) {
     const u32 panel = blockIdx.x * 4u + (threadIdx.x >> 5);
     const u32 token = blockIdx.y;
-    if (panel >= N / 8u || token >= M) return; // KQ packing contains full eight-row panels only.
+    if (panel >= N / 8u || token >= M) return;
     const u32 lane = threadIdx.x & 31u, row = lane >> 2, part = lane & 3u;
     const u32 nsb = K / 256u, bytes = ri_kq::panel_bytes(type);
     float sum = 0.0f;
+#pragma unroll 2
     for (u32 sb = 0; sb < nsb; ++sb) {
         const u8* b = W + ((u64)panel * nsb + sb) * bytes;
         const signed char* x = X + (u64)token * K + sb * 256u;
-        int si = 0, mi = 0;
-#pragma unroll 1
-        for (u32 group = part; group < 64u; group += 4u) {
-            const u32 q = ri_kq::code4(b, row, group, type);
-            const u32 a = *reinterpret_cast<const u32*>(x + group * 4u);
-            int dot, ax;
-            asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(dot) : "r"(q), "r"(a));
-            asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(ax) : "r"(0x01010101u), "r"(a));
-            si += ri_kq::scale(b, row, group * 4u, type) * (dot - (type == 6 ? 32 * ax : 0));
-            if (type != 6) mi += int(b[96 + (group / 8) * 8 + row]) * ax;
+        const float dx = D[(u64)token * nsb + sb];
+        sum = kq_sb_accum<type>(b, x, dx, row, part, sum);
+    }
+    if (part == 0u) Y[(u64)token * N + panel * 8u + row] = sum;
+}
+
+template <u32 type>
+__device__ __forceinline__ void kq_coop1_panel(const signed char* __restrict__ X, const float* __restrict__ D,
+                                               const u8* __restrict__ W, float* __restrict__ Y,
+                                               u32 panel, u32 K, float sh[4][8]) {
+    const u32 wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const u32 row = lane >> 2, part = lane & 3u, nsb = K / 256u, bytes = ri_kq::panel_bytes(type);
+    float sum = 0.0f;
+#pragma unroll 2
+    for (u32 sb = wid; sb < nsb; sb += 4u) {
+        const u8* b = W + ((u64)panel * nsb + sb) * bytes;
+        const signed char* x = X + sb * 256u;
+        const float dx = D[sb];
+        sum = kq_sb_accum<type>(b, x, dx, row, part, sum);
+    }
+    if (part == 0u) sh[wid][row] = sum;
+    __syncthreads();
+    if (wid == 0u && part == 0u) {
+        Y[panel * 8u + row] = (sh[0][row] + sh[1][row]) + (sh[2][row] + sh[3][row]);
+    }
+}
+
+template <u32 type>
+__device__ __forceinline__ void kq_coop1_body(const signed char* __restrict__ X, const float* __restrict__ D,
+                                              const u8* __restrict__ W, float* __restrict__ Y, u32 N, u32 K) {
+    __shared__ float sh[4][8];
+    kq_coop1_panel<type>(X, D, W, Y, blockIdx.x, K, sh);
+}
+
+template <u32 type>
+__device__ __forceinline__ void kq_coop8_body(const signed char* __restrict__ X, const float* __restrict__ D,
+                                              const u8* __restrict__ W, float* __restrict__ Y, u32 N, u32 K) {
+    __shared__ float sh[8][8];
+    const u32 panel = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const u32 row = lane >> 2, part = lane & 3u, nsb = K / 256u, bytes = ri_kq::panel_bytes(type);
+    float sum = 0.0f;
+#pragma unroll 2
+    for (u32 sb = wid; sb < nsb; sb += 8u) {
+        const u8* b = W + ((u64)panel * nsb + sb) * bytes;
+        const signed char* x = X + sb * 256u;
+        const float dx = D[sb];
+        sum = kq_sb_accum<type>(b, x, dx, row, part, sum);
+    }
+    if (part == 0u) sh[wid][row] = sum;
+    __syncthreads();
+    if (wid == 0u && part == 0u) {
+        Y[panel * 8u + row] = ((sh[0][row] + sh[1][row]) + (sh[2][row] + sh[3][row])) +
+                              ((sh[4][row] + sh[5][row]) + (sh[6][row] + sh[7][row]));
+    }
+}
+
+template <u32 type, int BM>
+__device__ __forceinline__ void kq_gemm_body(const signed char* __restrict__ X, const float* __restrict__ D,
+                                             const u8* __restrict__ W, float* __restrict__ Y, u32 M, u32 N, u32 K) {
+    const u32 panel = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const u32 m0 = blockIdx.y * (u32)BM;
+    if (panel >= N / 8u || m0 >= M) return;
+    const u32 mc = (M - m0 < (u32)BM) ? (M - m0) : (u32)BM;
+    const u32 lane = threadIdx.x & 31u, row = lane >> 2, part = lane & 3u;
+    const u32 nsb = K / 256u, bytes = ri_kq::panel_bytes(type);
+    float sum[BM];
+#pragma unroll
+    for (int m = 0; m < BM; ++m) sum[m] = 0.0f;
+    for (u32 sb = 0; sb < nsb; ++sb) {
+        const u8* b = W + ((u64)panel * nsb + sb) * bytes;
+        int si[BM], mi[BM];
+#pragma unroll
+        for (int m = 0; m < BM; ++m) { si[m] = 0; mi[m] = 0; }
+#pragma unroll 2
+        for (u32 j = 0; j < 8u; ++j) {
+            const u32 k = j * 4u + part;
+            const u32 qpair = ri_kq::load4(b + (type == 6u ? 144u : 160u) + k * 32u + row * 4u);
+            u32 q0 = qpair & 0x0f0f0f0fu;
+            u32 q1 = (qpair >> 4) & 0x0f0f0f0fu;
+            if (type == 5u) {
+                const u32 hi = ri_kq::load4(b + 1184u + j * 32u + row * 4u);
+                q0 |= ((hi >> (2u * part)) & 0x01010101u) << 4;
+                q1 |= ((hi >> (2u * part + 1u)) & 0x01010101u) << 4;
+            } else if (type == 6u) {
+                const u32 hi = ri_kq::load4(b + 1168u + (2u * j + (part >> 1)) * 32u + row * 4u);
+                const u32 sh = (part & 1u) * 4u;
+                q0 |= ((hi >> sh) & 0x03030303u) << 4;
+                q1 |= ((hi >> (sh + 2u)) & 0x03030303u) << 4;
+            }
+            const int sc = (type == 6u) ? (int)(signed char)b[16u + (2u * j + (part >> 1)) * 8u + row]
+                                        : (int)b[32u + j * 8u + row];
+            const int mn = (type == 6u) ? 0 : (int)b[96u + j * 8u + row];
+            const u32 xoff = sb * 256u + j * 32u + part * 8u;
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                if ((u32)m < mc) {
+                    const uint2 a2 = *reinterpret_cast<const uint2*>(X + (u64)(m0 + m) * K + xoff);
+                    int dot0, dot1, ax0, ax1;
+                    asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(dot0) : "r"(q0), "r"(a2.x));
+                    asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(dot1) : "r"(q1), "r"(a2.y));
+                    asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(ax0)  : "r"(0x01010101u), "r"(a2.x));
+                    asm("dp4a.u32.s32 %0, %1, %2, 0;" : "=r"(ax1)  : "r"(0x01010101u), "r"(a2.y));
+                    if (type == 6u) si[m] += sc * ((dot0 + dot1) - 32 * (ax0 + ax1));
+                    else { si[m] += sc * (dot0 + dot1); mi[m] += mn * (ax0 + ax1); }
+                }
+            }
         }
-        si += __shfl_xor_sync(0xffffffffu, si, 2, 4);
-        si += __shfl_xor_sync(0xffffffffu, si, 1, 4);
-        mi += __shfl_xor_sync(0xffffffffu, mi, 2, 4);
-        mi += __shfl_xor_sync(0xffffffffu, mi, 1, 4);
-        if (part == 0) {
-            const float dx = D[(u64)token * nsb + sb];
-            const float dd = h2f((u16)b[2 * row] | ((u16)b[2 * row + 1] << 8)) * dx;
-            sum = fmaf(dd, (float)si, sum);
-            if (type != 6) {
-                const float dm = h2f((u16)b[16 + 2 * row] | ((u16)b[17 + 2 * row] << 8)) * dx;
-                sum = fmaf(-dm, (float)mi, sum);
+        const float dd_raw = (part == 0u) ? h2f((u16)b[2u * row] | ((u16)b[2u * row + 1u] << 8)) : 0.0f;
+        const float dm_raw = (part == 0u && type != 6u) ? h2f((u16)b[16u + 2u * row] | ((u16)b[17u + 2u * row] << 8)) : 0.0f;
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            si[m] += __shfl_xor_sync(0xffffffffu, si[m], 2, 4);
+            si[m] += __shfl_xor_sync(0xffffffffu, si[m], 1, 4);
+            mi[m] += __shfl_xor_sync(0xffffffffu, mi[m], 2, 4);
+            mi[m] += __shfl_xor_sync(0xffffffffu, mi[m], 1, 4);
+            if (part == 0u && (u32)m < mc) {
+                const float dx = D[(u64)(m0 + m) * nsb + sb];
+                sum[m] = fmaf(dd_raw * dx, (float)si[m], sum[m]);
+                if (type != 6u) sum[m] = fmaf(-dm_raw * dx, (float)mi[m], sum[m]);
             }
         }
     }
-    if (part == 0) Y[(u64)token * N + panel * 8u + row] = sum;
+    if (part == 0u) {
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            if ((u32)m < mc) Y[(u64)(m0 + m) * N + panel * 8u + row] = sum[m];
+        }
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(128)
 q4k_gemv(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
     kq_body<4>(X, D, W, Y, M, N, K);
 }
-
 extern "C" __global__ void __launch_bounds__(128)
 q5k_gemv(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
     kq_body<5>(X, D, W, Y, M, N, K);
 }
-
 extern "C" __global__ void __launch_bounds__(128)
 q6k_gemv(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
     kq_body<6>(X, D, W, Y, M, N, K);
+}
+extern "C" __global__ void __launch_bounds__(128)
+q4k_gemv_coop1(const signed char* X, const float* D, const u8* W, float* Y, u32 N, u32 K) {
+    kq_coop1_body<4>(X, D, W, Y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(128)
+q5k_gemv_coop1(const signed char* X, const float* D, const u8* W, float* Y, u32 N, u32 K) {
+    kq_coop1_body<5>(X, D, W, Y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(128)
+q6k_gemv_coop1(const signed char* X, const float* D, const u8* W, float* Y, u32 N, u32 K) {
+    kq_coop1_body<6>(X, D, W, Y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(256)
+q4k_gemv_coop8(const signed char* X, const float* D, const u8* W, float* Y, u32 N, u32 K) {
+    kq_coop8_body<4>(X, D, W, Y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(256)
+q5k_gemv_coop8(const signed char* X, const float* D, const u8* W, float* Y, u32 N, u32 K) {
+    kq_coop8_body<5>(X, D, W, Y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(256)
+q6k_gemv_coop8(const signed char* X, const float* D, const u8* W, float* Y, u32 N, u32 K) {
+    kq_coop8_body<6>(X, D, W, Y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(128)
+kq_gemv_qkv_coop1(const signed char* __restrict__ X, const float* __restrict__ D,
+                  const u8* __restrict__ Wq, const u8* __restrict__ Wk, const u8* __restrict__ Wv,
+                  float* __restrict__ Y, u32 Nq, u32 Nk, u32 K, u32 tq, u32 tk, u32 tv) {
+    __shared__ float sh[4][8];
+    const u32 pq = Nq >> 3, pk = Nk >> 3, b = blockIdx.x;
+    const u8* W; float* Yo; u32 panel, tp;
+    if (b < pq) { W = Wq; Yo = Y; panel = b; tp = tq; }
+    else if (b < pq + pk) { W = Wk; Yo = Y + Nq; panel = b - pq; tp = tk; }
+    else { W = Wv; Yo = Y + Nq + Nk; panel = b - pq - pk; tp = tv; }
+    if (tp == 4u) kq_coop1_panel<4>(X, D, W, Yo, panel, K, sh);
+    else if (tp == 5u) kq_coop1_panel<5>(X, D, W, Yo, panel, K, sh);
+    else kq_coop1_panel<6>(X, D, W, Yo, panel, K, sh);
+}
+extern "C" __global__ void __launch_bounds__(128)
+q4k_gemm(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
+    kq_gemm_body<4, 8>(X, D, W, Y, M, N, K);
+}
+extern "C" __global__ void __launch_bounds__(128)
+q5k_gemm(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
+    kq_gemm_body<5, 8>(X, D, W, Y, M, N, K);
+}
+extern "C" __global__ void __launch_bounds__(128)
+q6k_gemm(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
+    kq_gemm_body<6, 8>(X, D, W, Y, M, N, K);
+}
+
+// One warp per 256-col Q8_K superblock: blockIdx.x = sb, blockIdx.y = tok.
+extern "C" __global__ void __launch_bounds__(32)
+quantize_q8k_f32(const float* __restrict__ X, signed char* __restrict__ Q, float* __restrict__ D, u32 K) {
+    const u32 sb = blockIdx.x, tok = blockIdx.y, lane = threadIdx.x, nsb = K >> 8;
+    const float* xb = X + (u64)tok * K + sb * 256u + lane * 8u;
+    const float4 v0 = __ldg(reinterpret_cast<const float4*>(xb));
+    const float4 v1 = __ldg(reinterpret_cast<const float4*>(xb + 4));
+    const float vs[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float amax = 0.0f, mx = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float a = fabsf(vs[i]);
+        if (a > amax) { amax = a; mx = vs[i]; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float oa = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float om = __shfl_xor_sync(0xffffffffu, mx, o);
+        if (oa > amax) { amax = oa; mx = om; }
+    }
+    signed char* qb = Q + (u64)tok * K + sb * 256u + lane * 8u;
+    if (amax == 0.0f) {
+        if (lane == 0u) D[(u64)tok * nsb + sb] = 0.0f;
+        *reinterpret_cast<uint2*>(qb) = make_uint2(0u, 0u);
+        return;
+    }
+    const float iscale = -127.0f / mx;
+    if (lane == 0u) D[(u64)tok * nsb + sb] = 1.0f / iscale;
+    u32 p0 = 0u, p1 = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int q = __float2int_rn(iscale * vs[i]);
+        if (q > 127) q = 127;
+        p0 |= ((u32)(u8)(signed char)q) << (i * 8);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int q = __float2int_rn(iscale * vs[4 + i]);
+        if (q > 127) q = 127;
+        p1 |= ((u32)(u8)(signed char)q) << (i * 8);
+    }
+    *reinterpret_cast<uint2*>(qb) = make_uint2(p0, p1);
+}
+
+// Cooperative 4-warp P_ROWPANEL8 F16 GEMV (for mixed Q4_K_M models with F16 attn_v).
+extern "C" __global__ void __launch_bounds__(128)
+f16_gemv_coop1(const float* __restrict__ X, const u16* __restrict__ W, float* __restrict__ Y, u32 N, u32 K) {
+    __shared__ float sh[4][8];
+    const u32 panel = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const u32 full = N >> 3, lanes = (panel < full) ? 8u : (N & 7u);
+    const u16* wp = W + (u64)panel * K * 8u;
+    float acc[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (u32 k = threadIdx.x; k < K; k += 128u) {
+        const float xk = X[k];
+        if (lanes == 8u) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(wp + (u64)k * 8u);
+            acc[0] = fmaf(h2f((u16)(wv.x & 0xFFFFu)), xk, acc[0]);
+            acc[1] = fmaf(h2f((u16)(wv.x >> 16)), xk, acc[1]);
+            acc[2] = fmaf(h2f((u16)(wv.y & 0xFFFFu)), xk, acc[2]);
+            acc[3] = fmaf(h2f((u16)(wv.y >> 16)), xk, acc[3]);
+            acc[4] = fmaf(h2f((u16)(wv.z & 0xFFFFu)), xk, acc[4]);
+            acc[5] = fmaf(h2f((u16)(wv.z >> 16)), xk, acc[5]);
+            acc[6] = fmaf(h2f((u16)(wv.w & 0xFFFFu)), xk, acc[6]);
+            acc[7] = fmaf(h2f((u16)(wv.w >> 16)), xk, acc[7]);
+        } else {
+            const u16* wk = wp + (u64)k * lanes;
+            for (u32 r = 0; r < lanes; ++r) acc[r] = fmaf(h2f(wk[r]), xk, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        acc[r] = v;
+    }
+    if (lane < lanes) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) if ((u32)r == lane) sh[wid][lane] = acc[r];
+    }
+    __syncthreads();
+    if (wid == 0u && lane < lanes) Y[panel * 8u + lane] = (sh[0][lane] + sh[1][lane]) + (sh[2][lane] + sh[3][lane]);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+f16_gemm(const float* __restrict__ X, const u16* __restrict__ W, float* __restrict__ Y, u32 M, u32 N, u32 K) {
+    const u32 panel = blockIdx.x, tok = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    if (tok >= M) return;
+    __shared__ float sh[4][8];
+    const u32 full = N >> 3, lanes = (panel < full) ? 8u : (N & 7u);
+    const u16* wp = W + (u64)panel * K * 8u;
+    const float* xt = X + (u64)tok * K;
+    float acc[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (u32 k = threadIdx.x; k < K; k += 128u) {
+        const float xk = xt[k];
+        if (lanes == 8u) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(wp + (u64)k * 8u);
+            acc[0] = fmaf(h2f((u16)(wv.x & 0xFFFFu)), xk, acc[0]);
+            acc[1] = fmaf(h2f((u16)(wv.x >> 16)), xk, acc[1]);
+            acc[2] = fmaf(h2f((u16)(wv.y & 0xFFFFu)), xk, acc[2]);
+            acc[3] = fmaf(h2f((u16)(wv.y >> 16)), xk, acc[3]);
+            acc[4] = fmaf(h2f((u16)(wv.z & 0xFFFFu)), xk, acc[4]);
+            acc[5] = fmaf(h2f((u16)(wv.z >> 16)), xk, acc[5]);
+            acc[6] = fmaf(h2f((u16)(wv.w & 0xFFFFu)), xk, acc[6]);
+            acc[7] = fmaf(h2f((u16)(wv.w >> 16)), xk, acc[7]);
+        } else {
+            const u16* wk = wp + (u64)k * lanes;
+            for (u32 r = 0; r < lanes; ++r) acc[r] = fmaf(h2f(wk[r]), xk, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        acc[r] = v;
+    }
+    if (lane < lanes) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) if ((u32)r == lane) sh[wid][lane] = acc[r];
+    }
+    __syncthreads();
+    if (wid == 0u && lane < lanes) Y[(u64)tok * N + panel * 8u + lane] = (sh[0][lane] + sh[1][lane]) + (sh[2][lane] + sh[3][lane]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

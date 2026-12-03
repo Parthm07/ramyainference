@@ -94,9 +94,12 @@ private:
     CUcontext ctx_ = nullptr;
     CUmodule mod_ = nullptr;
     CUmodule mod_decode_ = nullptr;
+    CUmodule mod_sm80_ = nullptr;
     CUstream stream_ = nullptr;
     CUfunction fn_q8p8_gemm_ = nullptr, fn_q8p8_gemv_ = nullptr, fn_f32_gemm_ = nullptr;
     CUfunction fn_kq_[3]{};
+    CUfunction fn_kq_gemm_[3]{};
+    CUfunction fn_kq_gemm_tc_[3]{};
     CUevent ev0_ = nullptr, ev1_ = nullptr;
     double last_kernel_ms_ = 0.0;
     CudaDeviceInfo info_;
