@@ -321,6 +321,7 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
                 auto f = be.function(tc_names[i]);
                 if (f) f_kq_gemm_tc_[i] = *f;
             }
+            if (auto fq = be.function("q8p8_gemm_tc")) f_gemm_tc_ = *fq;
         }
         char an[48], ap[48];
         std::snprintf(an, sizeof(an), "attn_decode_hd%u", d.head_dim);
@@ -606,9 +607,9 @@ Result<void> CudaQwen35Decoder::launch(CUfunction f, unsigned grid_x, unsigned g
 }
 
 Result<void> CudaQwen35Decoder::gemv_q8(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, uint32_t m, uint32_t n, uint32_t k) {
-    if (m > kMaxBatch && f_gemm_) {
+    if (m > kMaxBatch && (f_gemm_tc_ || f_gemm_)) {
         void* args[] = {&x, &w, &y, &m, &n, &k};
-        return launch(f_gemm_, (n + 63u) / 64u, (m + 63u) / 64u, 256, args);
+        return launch(f_gemm_tc_ ? f_gemm_tc_ : f_gemm_, (n + 63u) / 64u, (m + 63u) / 64u, 256, args);
     }
     const unsigned panels = (n + 7u) / 8u;
     if (panels <= 2048u && k >= 128u && f_gemv_coop1_ && f_gemv_coop4_) {

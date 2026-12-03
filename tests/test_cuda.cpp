@@ -1573,6 +1573,35 @@ int main(int argc, char** argv) {
         std::printf("  q8 M=%u N=%u K=%u checked\n", s.M, s.N, s.K);
     }
     std::printf("[1] q8_0 panel8 GEMV/GEMM vs reference: %s\n", g_fail ? "FAIL" : "PASS");
+    // 1b) q8p8_gemm_tc (Int8 Tensor Core with on-the-fly Q8 activation quant): parity on all 12 shapes (incl. odd N, K/32=3)
+    if (cb.info().cc_major >= 8) {
+        auto f_tc = cb.function("q8p8_gemm_tc");
+        CHECK(static_cast<bool>(f_tc), "q8p8_gemm_tc");
+        const auto* api = cb.api();
+        const cuda::CUstream st = cb.stream();
+        for (const Shape& s : shapes) {
+            Q8Mat w = make_q8(rng, s.N, s.K);
+            std::vector<float> X(size_t(s.M) * s.K), Y(size_t(s.M) * s.N, -999.0f), R(size_t(s.M) * s.N);
+            for (auto& v : X) v = xd(rng);
+            ref_matmul(X.data(), w.deq.data(), R.data(), s.M, s.N, s.K);
+            cuda::CUdeviceptr dx = 0, dw = 0, dy = 0;
+            CHECK(api->cuMemAlloc(&dx, X.size() * 4) == cuda::CUDA_SUCCESS &&
+                  api->cuMemAlloc(&dw, w.packed.size()) == cuda::CUDA_SUCCESS &&
+                  api->cuMemAlloc(&dy, Y.size() * 4) == cuda::CUDA_SUCCESS, "q8 tc alloc");
+            CHECK(api->cuMemcpyHtoDAsync(dx, X.data(), X.size() * 4, st) == cuda::CUDA_SUCCESS &&
+                  api->cuMemcpyHtoDAsync(dw, w.packed.data(), w.packed.size(), st) == cuda::CUDA_SUCCESS, "q8 tc up");
+            uint32_t M = s.M, N = s.N, K = s.K;
+            void* args[] = {&dx, &dw, &dy, &M, &N, &K};
+            CHECK(api->cuLaunchKernel(*f_tc, (N + 63u) / 64u, (M + 63u) / 64u, 1, 256, 1, 1, 0, st, args, nullptr) == cuda::CUDA_SUCCESS, "q8 tc launch");
+            CHECK(api->cuMemcpyDtoHAsync(Y.data(), dy, Y.size() * 4, st) == cuda::CUDA_SUCCESS &&
+                  api->cuStreamSynchronize(st) == cuda::CUDA_SUCCESS, "q8 tc dn");
+            const float e = rel_err(Y, R);
+            if (!(e < 1.5e-2f)) std::fprintf(stderr, "  q8_tc M=%u N=%u K=%u rel_err=%.4g\n", M, N, K, e);
+            CHECK(e < 1.5e-2f, "q8p8_gemm_tc mismatch vs reference");
+            api->cuMemFree(dx); api->cuMemFree(dw); api->cuMemFree(dy);
+        }
+        std::printf("[1b] q8p8_gemm_tc (Int8 Tensor Core) vs reference: %s\n", g_fail ? "FAIL" : "PASS");
+    }
 
     // 2) F32 GEMM including K not a multiple of 32.
     const int fails_before = g_fail;
@@ -1682,6 +1711,35 @@ int main(int argc, char** argv) {
         gk /= 10;
         std::printf("    GEMM M=64: kernel %.3f ms -> %.2f TFLOP/s (fp32 FMA) | end-to-end %.3f ms\n", gk,
                     2.0 * 64 * N * double(K) / (gk * 1e-3) / 1e12, gemm_s * 1e3);
+        if (cb.info().cc_major >= 8) {
+            if (auto f_tc = cb.function("q8p8_gemm_tc")) {
+                std::vector<float> X256(256u * K, 0.25f), Y256(256u * N);
+                cuda::CUdeviceptr dx = 0, dw = 0, dy = 0;
+                cuda::CUevent te0 = nullptr, te1 = nullptr;
+                CHECK(api->cuMemAlloc(&dx, X256.size() * 4) == cuda::CUDA_SUCCESS &&
+                      api->cuMemAlloc(&dw, w.packed.size()) == cuda::CUDA_SUCCESS &&
+                      api->cuMemAlloc(&dy, Y256.size() * 4) == cuda::CUDA_SUCCESS, "alloc q8 tc bench");
+                CHECK(api->cuEventCreate(&te0, 0) == cuda::CUDA_SUCCESS && api->cuEventCreate(&te1, 0) == cuda::CUDA_SUCCESS, "q8 tc events");
+                CHECK(api->cuMemcpyHtoDAsync(dx, X256.data(), X256.size() * 4, st) == cuda::CUDA_SUCCESS &&
+                      api->cuMemcpyHtoDAsync(dw, w.packed.data(), w.packed.size(), st) == cuda::CUDA_SUCCESS, "up q8 tc bench");
+                uint32_t tc_n = N, tc_k = K;
+                for (uint32_t M : {64u, 256u}) {
+                    uint32_t tc_m = M;
+                    void* args[] = {&dx, &dw, &dy, &tc_m, &tc_n, &tc_k};
+                    CHECK(api->cuLaunchKernel(*f_tc, (tc_n + 63u) / 64u, (tc_m + 63u) / 64u, 1, 256, 1, 1, 0, st, args, nullptr) == cuda::CUDA_SUCCESS, "q8 tc warm");
+                    CHECK(api->cuStreamSynchronize(st) == cuda::CUDA_SUCCESS, "q8 tc sync");
+                    api->cuEventRecord(te0, st);
+                    for (int i = 0; i < 10; ++i) api->cuLaunchKernel(*f_tc, (tc_n + 63u) / 64u, (tc_m + 63u) / 64u, 1, 256, 1, 1, 0, st, args, nullptr);
+                    api->cuEventRecord(te1, st);
+                    api->cuEventSynchronize(te1);
+                    float ms = 0.0f; api->cuEventElapsedTime(&ms, te0, te1); ms /= 10.0f;
+                    std::printf("[3c] Q8_0 TC M=%3u %ux%u: kernel %.3f ms -> %.2f TOPS\n",
+                                tc_m, tc_n, tc_k, ms, 2.0 * tc_m * tc_n * double(tc_k) / (ms * 1e-3) / 1e12);
+                }
+                api->cuEventDestroy(te0); api->cuEventDestroy(te1);
+                api->cuMemFree(dx); api->cuMemFree(dw); api->cuMemFree(dy);
+            }
+        }
 
         // 3b) K-quant Q4_K 14336x4096 baseline BW (M=1, M=4, M=64)
         {

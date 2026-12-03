@@ -393,6 +393,7 @@ bool Qwen3Model::cuda_decode_ready() {
     d.head_dim = cfg_.head_dim;
     d.vocab = cfg_.vocab_size;
     d.max_ctx = run_cfg_.max_context;
+    d.max_prefill_batch = (std::max<uint32_t>)(cuda::CudaDenseDecoder::kMaxBatch, (std::min<uint32_t>)(run_cfg_.max_context, 256u));
     d.rms_eps = cfg_.rms_eps;
     d.rope_inv_freq = rope_inv_freq_.data();
     d.output_norm = output_norm_;
@@ -663,6 +664,54 @@ Result<void> Qwen3Model::eval_tokens_impl(const int32_t* tokens, size_t n_tokens
     ensure_scratch(n_tokens);
     cuda_argmax_valid_ = false;
     cuda_logits_stale_ = false;
+
+    // Whole-model GPU prefill (n_tokens > kMaxBatch, !all_token_logits) via CudaDenseDecoder::prefill_prefix.
+    if (n_tokens >= 32 && !all_token_logits && cuda_decode_ready() &&
+        cuda_dec_->max_prefill_batch() > cuda::CudaDenseDecoder::kMaxBatch) {
+        const double tc0 = run_cfg_.enable_timing ? qpc_now_ms(qpc_freq()) : 0.0;
+        if (dev_kv_valid_ < pos0) {
+            if (auto r = cuda_dec_->upload_kv(k_cache_, v_cache_, dev_kv_valid_, pos0); !r) return r;
+        }
+        const size_t h = cfg_.n_embd;
+        const size_t chunk_max = cuda_dec_->max_prefill_batch();
+        size_t off = 0;
+        while (off < n_tokens) {
+            const size_t chunk = (std::min)(chunk_max, n_tokens - off);
+            const uint32_t pcur = pos0 + static_cast<uint32_t>(off);
+            const bool is_last = (off + chunk == n_tokens);
+            for (size_t t = 0; t < chunk; ++t) {
+                embed_token(tokens[off + t], hidden_buf_.data() + t * h);
+            }
+            if (chunk <= cuda::CudaDenseDecoder::kMaxBatch) {
+                uint32_t* out_am = (is_last && compute_logits) ? &cuda_argmax_ : nullptr;
+                if (auto r = cuda_dec_->step_batch(hidden_buf_.data(), static_cast<uint32_t>(chunk), pcur, nullptr, false, out_am); !r) {
+                    return r;
+                }
+                if (out_am) {
+                    cuda_argmax_valid_ = true;
+                    cuda_logits_stale_ = true;
+                }
+            } else {
+                if (auto r = cuda_dec_->prefill_prefix(hidden_buf_.data(), static_cast<uint32_t>(chunk), pcur, hidden_buf_.data()); !r) {
+                    return r;
+                }
+                if (is_last && compute_logits) {
+                    const float* last_h = hidden_buf_.data() + (chunk - 1) * h;
+                    if (auto r = cuda_dec_->step_head(last_h, 1u, nullptr, false, &cuda_argmax_); !r) return r;
+                    cuda_argmax_valid_ = true;
+                    cuda_logits_stale_ = true;
+                }
+            }
+            off += chunk;
+        }
+        dev_kv_valid_ = pos0 + static_cast<uint32_t>(n_tokens);
+        host_kv_valid_ = (std::min)(host_kv_valid_, pos0);
+        if (run_cfg_.enable_timing) {
+            timing_.ffn_ms += qpc_now_ms(qpc_freq()) - tc0;
+            timing_.total_tokens += n_tokens;
+        }
+        return {};
+    }
 
     // Whole-model GPU decode & verify/short-batch (< 32 tokens, chunked into <= kMaxBatch = 8).
     if (n_tokens < 32 && cuda_decode_ready()) {

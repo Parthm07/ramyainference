@@ -238,6 +238,7 @@ Result<void> CudaDenseDecoder::init(CudaBackend& be, const DenseDecoderDesc& d) 
                 if (!ftc) return ftc.error();
                 f_kq_gemm_tc_[i] = *ftc;
             }
+            if (auto fq = be.function("q8p8_gemm_tc")) f_gemm_tc_ = *fq;
         }
         const char* attn_name = d.head_dim == 64 ? "attn_decode_hd64" : d.head_dim == 128 ? "attn_decode_hd128" : "attn_decode_hd256";
         auto fa = be.function(attn_name);
@@ -454,9 +455,9 @@ Result<void> CudaDenseDecoder::launch(CUfunction f, unsigned grid_x, unsigned gr
 }
 
 Result<void> CudaDenseDecoder::gemv_q8(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, uint32_t m, uint32_t n, uint32_t k) {
-    if (m > kMaxBatch && f_gemm_) {
+    if (m > kMaxBatch && (f_gemm_tc_ || f_gemm_)) {
         void* args[] = {&x, &w, &y, &m, &n, &k};
-        return launch(f_gemm_, (n + 63u) / 64u, (m + 63u) / 64u, 256, args);
+        return launch(f_gemm_tc_ ? f_gemm_tc_ : f_gemm_, (n + 63u) / 64u, (m + 63u) / 64u, 256, args);
     }
     const unsigned panels = (n + 7u) / 8u;
     if (panels <= 2048u && k >= 128u && f_gemv_coop1_ && f_gemv_coop4_) {

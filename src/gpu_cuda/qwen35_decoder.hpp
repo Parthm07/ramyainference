@@ -195,7 +195,7 @@ private:
     float* host_x_ = nullptr;
     float* host_logits_ = nullptr;
 
-    CUfunction f_gemv_ = nullptr, f_gemv_coop1_ = nullptr, f_gemv_coop4_ = nullptr, f_gemm_ = nullptr;
+    CUfunction f_gemv_ = nullptr, f_gemv_coop1_ = nullptr, f_gemv_coop4_ = nullptr, f_gemm_ = nullptr, f_gemm_tc_ = nullptr;
     CUfunction f_kq_[3]{}, f_kq_coop1_[3]{}, f_kq_coop8_[3]{}, f_kq_gemm_[3]{}, f_kq_gemm_tc_[3]{};
     CUfunction f_kq_qkv_coop1_ = nullptr;
     CUfunction f_q8k_quant_ = nullptr, f_f16_gemv_ = nullptr, f_f16_gemm_ = nullptr;
