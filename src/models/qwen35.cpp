@@ -2,6 +2,7 @@
 #include "core/safetensors.hpp"
 #include "gpu_cuda/cuda_backend.hpp"
 #include "gpu_cuda/cuda_decoder.hpp"
+#include "gpu_cuda/qwen35_decoder.hpp"
 #include "core/sampling.hpp"
 #include "kernels/ref_kernels.hpp"
 #include "kernels/kquant.hpp"
@@ -514,6 +515,7 @@ Qwen35Model::Qwen35Model() = default;
 
 void Qwen35Model::shutdown() {
     cuda_dec_.reset();
+    cuda_q35_dec_.reset();
     gpu_prefix_layers_ = 0;
     dec_rope_inv_.clear();
     gpu_logits_dirty_ = false;
@@ -858,14 +860,16 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
     // Explicit dense CUDA K-quant matrix offload (`--gpu cuda --mem-mode hybrid`) keeps CPU fallbacks mapped.
     const bool cuda_kq_placement = cfg.gpu_mode == vk::GpuMode::Cuda && cfg_.arch == "qwen3" &&
                                    is_kquant(output_w_.type) && cfg.mem_mode == Qwen35MemMode::HybridMap;
-    // Dense Qwen3 whole-model / prefix-VRAM CUDA decoder (active in --gpu auto and --gpu cuda, except --mem-mode hybrid/stream).
-    const bool cuda_dense_dec_try = (cfg.gpu_mode == vk::GpuMode::Auto || cfg.gpu_mode == vk::GpuMode::Cuda) &&
-                                    cfg_.arch == "qwen3" && !cfg_.moe && !cfg_.has_hadamard && !use_mtp &&
-                                    !loop_ && !cfg_.tied_embeddings && !cuda_kq_placement &&
-                                    cfg.mem_mode != Qwen35MemMode::HybridMap &&
-                                    cfg.mem_mode != Qwen35MemMode::StreamIoRing &&
+    // Dense Qwen3 / hybrid Qwen3.5 whole-model / prefix-VRAM CUDA decoder (active in --gpu auto and --gpu cuda).
+    const bool cuda_common_ok = (cfg.gpu_mode == vk::GpuMode::Auto || cfg.gpu_mode == vk::GpuMode::Cuda) &&
+                                !cfg_.moe && !cfg_.has_hadamard && !use_mtp && !loop_ && !cuda_kq_placement &&
+                                cfg.mem_mode != Qwen35MemMode::HybridMap &&
+                                cfg.mem_mode != Qwen35MemMode::StreamIoRing;
+    const bool cuda_dense_dec_try = cuda_common_ok && cfg_.arch == "qwen3" && !cfg_.tied_embeddings &&
                                     cfg_.rotary_dim == cfg_.head_dim;
+    const bool cuda_q35_dec_try = cuda_common_ok && cfg_.arch == "qwen35";
     cuda::DenseDecoderDesc dec_plan{};
+    cuda::Qwen35DecoderDesc q35_plan{};
     if (cuda_dense_dec_try) {
         gpu_init_attempted_ = true;
         if (vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info) && gpu_ && gpu_->using_cuda()) {
@@ -932,9 +936,118 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                 }
             }
         }
+    } else if (cuda_q35_dec_try) {
+        gpu_init_attempted_ = true;
+        if (vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info) && gpu_ && gpu_->using_cuda()) {
+            q35_plan.n_layer = cfg_.n_layer;
+            q35_plan.n_embd = cfg_.n_embd;
+            q35_plan.n_ff = cfg_.n_ff;
+            q35_plan.n_head = cfg_.n_head;
+            q35_plan.n_kv = cfg_.n_head_kv;
+            q35_plan.head_dim = cfg_.head_dim;
+            q35_plan.rotary_dim = cfg_.rotary_dim;
+            q35_plan.ssm_conv_kernel = cfg_.ssm_conv_kernel;
+            q35_plan.ssm_d_state = cfg_.ssm_d_state;
+            q35_plan.ssm_n_group = cfg_.ssm_n_group;
+            q35_plan.ssm_dt_rank = cfg_.ssm_dt_rank;
+            q35_plan.ssm_d_inner = cfg_.ssm_d_inner;
+            q35_plan.ssm_conv_channels = cfg_.ssm_conv_channels;
+            q35_plan.vocab = cfg_.vocab_size;
+            q35_plan.max_ctx = max_ctx;
+            q35_plan.rms_eps = cfg_.rms_eps;
+            const float* dummy_f = reinterpret_cast<const float*>(uintptr_t(1));
+            const uint8_t* dummy_b = reinterpret_cast<const uint8_t*>(uintptr_t(1));
+            q35_plan.rope_inv_freq = dummy_f;
+            q35_plan.output_norm = dummy_f;
+            q35_plan.lm_head = dummy_b;
+            q35_plan.lm_head_type = cfg_.tied_embeddings ? token_embd_.type : output_w_.type;
+            q35_plan.allow_prefix = true;
+            const uint32_t max_c = (std::min<uint32_t>)(max_ctx, 256u);
+            const uint32_t want_chunk = (std::max<uint32_t>)(8u, (std::min<uint32_t>)(cfg.prefill_chunk > 0 ? cfg.prefill_chunk : max_c, max_c));
+            q35_plan.max_prefill_batch = want_chunk;
+            if (snap.has_dxgi_gpu && snap.dxgi_budget > (128ull << 20)) {
+                q35_plan.vram_budget_cap = snap.dxgi_budget - (128ull << 20);
+            }
+            q35_plan.layers.resize(cfg_.n_layer);
+            bool meta_ok = true;
+            const uint32_t q_dim = cfg_.n_head * cfg_.head_dim;
+            for (uint32_t l = 0; l < cfg_.n_layer && meta_ok; ++l) {
+                auto& ql = q35_plan.layers[l];
+                ql.is_recr = ((l + 1u) % cfg_.full_attn_interval) != 0u;
+                ql.attn_norm = ql.ffn_norm = dummy_f;
+                ql.gate = ql.up = ql.down = dummy_b;
+                const std::string pfx = "blk." + std::to_string(l) + ".";
+                auto tr = [&](const char* suf, GGMLType& ot, const WpkTensor** out_wt = nullptr) -> bool {
+                    const WpkTensor* wt = pf.find_tensor((pfx + suf).c_str());
+                    if (!wt) return false;
+                    ot = static_cast<GGMLType>(wt->src_type);
+                    if (out_wt) *out_wt = wt;
+                    return true;
+                };
+                meta_ok = tr("ffn_gate.weight", ql.gate_type) && tr("ffn_up.weight", ql.up_type) &&
+                          tr("ffn_down.weight", ql.down_type);
+                if (!meta_ok) break;
+                if (ql.is_recr) {
+                    const WpkTensor* cwt = nullptr;
+                    GGMLType ct = GGMLType::F32;
+                    meta_ok = tr("attn_qkv.weight", ql.qkv_type) && tr("attn_gate.weight", ql.z_type) &&
+                              tr("ssm_alpha.weight", ql.alpha_type) && tr("ssm_beta.weight", ql.beta_type) &&
+                              tr("ssm_out.weight", ql.ssm_out_type) && tr("ssm_conv1d.weight", ct, &cwt);
+                    if (meta_ok) {
+                        ql.conv1d_panel8 = (cwt->pack_type == P_ROWPANEL8);
+                        ql.ssm_a = ql.ssm_dt_bias = ql.ssm_conv1d = ql.ssm_norm = dummy_f;
+                        ql.attn_qkv = ql.attn_gate = ql.ssm_alpha = ql.ssm_beta = ql.ssm_out = dummy_b;
+                    }
+                } else {
+                    const WpkTensor* qwt = nullptr;
+                    meta_ok = tr("attn_q.weight", ql.q_type, &qwt) && tr("attn_k.weight", ql.k_type) &&
+                              tr("attn_v.weight", ql.v_type) && tr("attn_output.weight", ql.o_type);
+                    if (meta_ok) {
+                        ql.gated_q = (qwt->shape[1] == 2ull * q_dim);
+                        ql.q_norm = ql.k_norm = dummy_f;
+                        ql.q = ql.k = ql.v = ql.o = dummy_b;
+                    }
+                }
+            }
+            if (meta_ok && cuda::CudaQwen35Decoder::supports(q35_plan)) {
+                gpu_prefix_layers_ = cuda::CudaQwen35Decoder::plan_prefix(*gpu_->cuda(), q35_plan);
+                if (want_chunk > 256u) {
+                    q35_plan.max_prefill_batch = 256u;
+                    const uint32_t g256 = cuda::CudaQwen35Decoder::plan_prefix(*gpu_->cuda(), q35_plan);
+                    if (g256 > gpu_prefix_layers_) gpu_prefix_layers_ = g256;
+                    else q35_plan.max_prefill_batch = want_chunk;
+                }
+                if (q35_plan.max_prefill_batch > 64u) {
+                    const uint32_t cur_chunk = q35_plan.max_prefill_batch;
+                    q35_plan.max_prefill_batch = 64u;
+                    const uint32_t g64 = cuda::CudaQwen35Decoder::plan_prefix(*gpu_->cuda(), q35_plan);
+                    if (g64 > gpu_prefix_layers_) gpu_prefix_layers_ = g64;
+                    else q35_plan.max_prefill_batch = cur_chunk;
+                }
+                if (gpu_prefix_layers_ > 0) {
+                    n_kv_layers_ = 0;
+                    n_recr_layers_ = 0;
+                    for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+                        const bool recr = ((il + 1u) % cfg_.full_attn_interval) != 0u;
+                        if (il < gpu_prefix_layers_) {
+                            layer_kv_idx_[il] = -1;
+                            layer_recr_idx_[il] = -1;
+                        } else if (recr) {
+                            layer_recr_idx_[il] = static_cast<int32_t>(n_recr_layers_++);
+                            layer_kv_idx_[il] = -1;
+                        } else {
+                            layer_kv_idx_[il] = static_cast<int32_t>(n_kv_layers_++);
+                            layer_recr_idx_[il] = -1;
+                        }
+                    }
+                }
+            }
+        }
     }
     const size_t cpu_kv_bytes = static_cast<size_t>(align_up_u64(2ull * n_kv_layers_ * kv_layer_elems_ * sizeof(uint16_t), 4096));
-    const uint64_t eff_fixed_rw = cpu_kv_bytes + state_bytes;
+    const size_t cpu_state_bytes = static_cast<size_t>(align_up_u64(
+        static_cast<uint64_t>(n_recr_layers_) * (recr_s_layer_elems_ + recr_conv_layer_elems_) * sizeof(float), 4096));
+    const uint64_t eff_fixed_rw = cpu_kv_bytes + cpu_state_bytes;
     const bool use_gpu_prefix = (gpu_prefix_layers_ > 0);
     const bool pin_g0 = !cuda_kq_placement && !use_gpu_prefix && ((cfg.mem_mode == Qwen35MemMode::RamOnly) ||
                         ((std::min)(snap.budget_ram, commit_avail) >= eff_fixed_rw + g0_pin_bytes + stream_slabs_est + (64ull << 20)));
@@ -1015,7 +1128,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
 
     // Allocate Hot Arenas
     const size_t total_hot_weights = static_cast<size_t>(pinned_g0_bytes + pinned_layer_bytes);
-    if (!gov_.check_commit_safe(snap2, total_hot_weights + cpu_kv_bytes + state_bytes + extra_stream_bytes)) {
+    if (!gov_.check_commit_safe(snap2, total_hot_weights + cpu_kv_bytes + cpu_state_bytes + extra_stream_bytes)) {
         return fail("Commit check failed allocating Qwen3.5 hot arenas");
     }
 
@@ -1035,11 +1148,11 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         k_cache_ = v_cache_ = nullptr;
     }
 
-    if (state_bytes > 0) { // dense models (qwen3) have no DeltaNet state
-        auto sa_r = gov_.alloc_hot_arena(state_bytes, false);
+    if (cpu_state_bytes > 0) { // dense models (qwen3) have no DeltaNet state
+        auto sa_r = gov_.alloc_hot_arena(cpu_state_bytes, false);
         if (!sa_r) return sa_r.error();
         state_arena_ = *sa_r;
-        std::memset(state_arena_.base, 0, state_bytes);
+        std::memset(state_arena_.base, 0, cpu_state_bytes);
         recr_s_curr_ = static_cast<float*>(state_arena_.base);
         recr_conv_ = recr_s_curr_ + static_cast<size_t>(n_recr_layers_) * recr_s_layer_elems_;
     } else {
@@ -1346,7 +1459,48 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         if (auto mr = init_moe_runtime(cfg, total_hot_weights + cpu_kv_bytes + state_bytes); !mr) return mr.error();
     }
 
-    if (use_gpu_prefix && gpu_ && gpu_->using_cuda()) {
+    if (use_gpu_prefix && gpu_ && gpu_->using_cuda() && cuda_q35_dec_try) {
+        const uint32_t rdim = cfg_.rotary_dim > 0 ? cfg_.rotary_dim : cfg_.head_dim;
+        dec_rope_inv_.resize(rdim / 2);
+        for (uint32_t i = 0; i < rdim / 2; ++i) {
+            dec_rope_inv_[i] = static_cast<float>(std::pow(static_cast<double>(cfg_.rope_freq_base), -2.0 * double(i) / double(rdim)));
+        }
+        q35_plan.rope_inv_freq = dec_rope_inv_.data();
+        q35_plan.output_norm = reinterpret_cast<const float*>(output_norm_.ptr);
+        q35_plan.lm_head = output_w_.ptr;
+        q35_plan.lm_head_type = output_w_.type;
+        for (uint32_t l = 0; l < cfg_.n_layer; ++l) {
+            const auto& L = layers_[l];
+            auto& ql = q35_plan.layers[l];
+            ql.attn_norm = reinterpret_cast<const float*>(L.attn_norm.ptr);
+            ql.ffn_norm = reinterpret_cast<const float*>(L.post_attention_norm.ptr);
+            ql.gate = L.ffn_gate.ptr; ql.up = L.ffn_up.ptr; ql.down = L.ffn_down.ptr;
+            if (ql.is_recr) {
+                ql.attn_qkv = L.attn_qkv.ptr; ql.attn_gate = L.attn_gate.ptr;
+                ql.ssm_alpha = L.ssm_alpha.ptr; ql.ssm_beta = L.ssm_beta.ptr; ql.ssm_out = L.ssm_out.ptr;
+                ql.ssm_a = reinterpret_cast<const float*>(L.ssm_a.ptr);
+                ql.ssm_dt_bias = reinterpret_cast<const float*>(L.ssm_dt_bias.ptr);
+                ql.ssm_conv1d = reinterpret_cast<const float*>(L.ssm_conv1d.ptr);
+                ql.ssm_norm = reinterpret_cast<const float*>(L.ssm_norm.ptr);
+            } else {
+                ql.q_norm = reinterpret_cast<const float*>(L.attn_q_norm.ptr);
+                ql.k_norm = reinterpret_cast<const float*>(L.attn_k_norm.ptr);
+                ql.q = L.attn_q.ptr; ql.k = L.attn_k.ptr; ql.v = L.attn_v.ptr; ql.o = L.attn_output.ptr;
+            }
+        }
+        auto dec = std::make_unique<cuda::CudaQwen35Decoder>();
+        if (auto dr = dec->init(*gpu_->cuda(), q35_plan); dr) {
+            cuda_q35_dec_ = std::move(dec);
+            gpu_prefix_layers_ = cuda_q35_dec_->gpu_layers();
+            load_stats_.gpu_info += " | cuda q35 decode: " +
+                (gpu_prefix_layers_ == cfg_.n_layer
+                    ? std::string("whole model in VRAM")
+                    : ("prefix " + std::to_string(gpu_prefix_layers_) + "/" + std::to_string(cfg_.n_layer) + " layers + head in VRAM")) +
+                " (" + std::to_string(cuda_q35_dec_->allocated_bytes() >> 20) + " MiB)";
+        } else {
+            return fail("cuda q35 decoder init failed after planning: " + dr.error().message);
+        }
+    } else if (use_gpu_prefix && gpu_ && gpu_->using_cuda()) {
         const uint32_t hdim = cfg_.head_dim;
         dec_rope_inv_.resize(hdim / 2);
         for (uint32_t i = 0; i < hdim / 2; ++i) {
@@ -1483,6 +1637,7 @@ Result<void> Qwen35Model::ensure_stream_layer_loaded(uint32_t il, int slab_idx, 
 }
 
 void Qwen35Model::reset_state() {
+    if (cuda_q35_dec_ && cuda_q35_dec_->ready()) (void)cuda_q35_dec_->reset_state();
     if (moe_cache_.has_spec_pending()) (void)moe_cache_.finish_spec(io_, UINT32_MAX, nullptr, timing_.moe_spec_hits);
     state_tokens_.clear();
     gpu_logits_dirty_ = false;
@@ -2284,11 +2439,13 @@ Result<void> Qwen35Model::run_ffn_layer(uint32_t il, size_t M) {
 }
 
 uint64_t Qwen35Model::cuda_dispatch_count() const {
-    const uint64_t dec_d = (cuda_dec_ && cuda_dec_->ready()) ? cuda_dec_->dispatches() : 0;
+    const uint64_t dec_d = (cuda_dec_ && cuda_dec_->ready()) ? cuda_dec_->dispatches()
+                         : ((cuda_q35_dec_ && cuda_q35_dec_->ready()) ? cuda_q35_dec_->dispatches() : 0);
     return dec_d + (gpu_ && gpu_->using_cuda() ? gpu_->dispatch_count() : 0);
 }
 uint64_t Qwen35Model::cuda_cached_weight_bytes() const {
-    const uint64_t dec_b = (cuda_dec_ && cuda_dec_->ready()) ? cuda_dec_->allocated_bytes() : 0;
+    const uint64_t dec_b = (cuda_dec_ && cuda_dec_->ready()) ? cuda_dec_->allocated_bytes()
+                         : ((cuda_q35_dec_ && cuda_q35_dec_->ready()) ? cuda_q35_dec_->allocated_bytes() : 0);
     return dec_b + (gpu_ && gpu_->using_cuda() ? gpu_->cuda()->cached_weight_bytes() : 0);
 }
 
@@ -2456,6 +2613,78 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     gpu_logits_dirty_ = false;
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
 
+    if (cuda_q35_dec_ && cuda_q35_dec_->ready() && !capture_h) {
+        auto run_cpu_tail = [&](size_t mc, uint32_t pcur) -> Result<void> {
+            for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer; ++il) {
+                if (layers_[il].is_recr) {
+                    run_gdn_layer(il, mc, false, nullptr, nullptr, nullptr, nullptr);
+                } else {
+                    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
+                                      norm_buf_.data(), mc, E, cfg_.rms_eps);
+                    run_full_attn_layer(il, mc, pcur, false);
+                }
+                if (auto fr = run_ffn_layer(il, mc); !fr) return fr;
+            }
+            return {};
+        };
+        if (n_tokens <= cuda::CudaQwen35Decoder::kMaxBatch) {
+            const uint32_t m = static_cast<uint32_t>(n_tokens);
+            if (cuda_q35_dec_->is_whole_model()) {
+                if (!compute_logits) {
+                    if (auto r = cuda_q35_dec_->step_batch(hidden_.data(), m, pos0, nullptr, false, nullptr); !r) return r;
+                } else if (!active_sampler_) {
+                    if (auto r = cuda_q35_dec_->step_batch(hidden_.data(), m, pos0, nullptr, false, &gpu_argmax_); !r) return r;
+                    gpu_argmax_valid_ = true;
+                    gpu_logits_row_ = 0;
+                    gpu_logits_dirty_ = true;
+                } else {
+                    if (auto r = cuda_q35_dec_->step_batch(hidden_.data(), m, pos0, logits_buf_.data(), false, nullptr); !r) return r;
+                }
+                return {};
+            } else {
+                if (auto r = cuda_q35_dec_->step_prefix(hidden_.data(), m, pos0, hidden_.data()); !r) return r;
+                if (auto r = run_cpu_tail(n_tokens, pos0); !r) return r;
+                if (compute_logits) {
+                    if (!active_sampler_) {
+                        if (auto r = cuda_q35_dec_->step_head(hidden_.data(), m, nullptr, false, &gpu_argmax_); !r) return r;
+                        gpu_argmax_valid_ = true;
+                        gpu_logits_row_ = 0;
+                        gpu_logits_dirty_ = true;
+                    } else {
+                        if (auto r = cuda_q35_dec_->step_head(hidden_.data(), m, logits_buf_.data(), false, nullptr); !r) return r;
+                    }
+                }
+                return {};
+            }
+        } else {
+            std::vector<float> all_h = std::move(hidden_);
+            const uint32_t chunk = cuda_q35_dec_->max_prefill_batch();
+            const bool whole = cuda_q35_dec_->is_whole_model();
+            for (size_t off = 0; off < n_tokens; off += chunk) {
+                const uint32_t mc = static_cast<uint32_t>((std::min)(size_t(chunk), n_tokens - off));
+                const uint32_t pcur = pos0 + static_cast<uint32_t>(off);
+                const bool last_need_logits = (off + mc == n_tokens && compute_logits);
+                hidden_.resize(size_t(mc) * E);
+                float* out_p = (!whole || last_need_logits) ? hidden_.data() : nullptr;
+                if (auto r = cuda_q35_dec_->prefill_prefix(all_h.data() + off * E, mc, pcur, out_p); !r) return r;
+                if (!whole) {
+                    if (auto r = run_cpu_tail(mc, pcur); !r) return r;
+                }
+                if (last_need_logits) {
+                    const float* h_last = hidden_.data() + size_t(mc - 1u) * E;
+                    if (!active_sampler_) {
+                        if (auto r = cuda_q35_dec_->step_head(h_last, 1u, nullptr, false, &gpu_argmax_); !r) return r;
+                        gpu_argmax_valid_ = true;
+                        gpu_logits_row_ = 0;
+                        gpu_logits_dirty_ = true;
+                    } else {
+                        if (auto r = cuda_q35_dec_->step_head(h_last, 1u, logits_buf_.data(), false, nullptr); !r) return r;
+                    }
+                }
+            }
+            return {};
+        }
+    }
     if (cuda_dec_ && cuda_dec_->ready() && !capture_h) {
         if (n_tokens <= cuda::CudaDenseDecoder::kMaxBatch) {
             const uint32_t m = static_cast<uint32_t>(n_tokens);
@@ -2746,6 +2975,100 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
     gpu_logits_dirty_ = false;
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
 
+    if (cuda_q35_dec_ && cuda_q35_dec_->ready() && !out_h_accepted && n_tokens <= cuda::CudaQwen35Decoder::kMaxBatch) {
+        const uint32_t m = static_cast<uint32_t>(n_tokens);
+        cuda::CudaQwen35Decoder::GdnSnapshot gdn_snap;
+        if (auto sr = cuda_q35_dec_->download_gdn_state(gdn_snap); !sr) return sr;
+        std::vector<float> emb_copy;
+        if (!cuda_q35_dec_->is_whole_model()) emb_copy = hidden_;
+        std::vector<float> cpu_conv_bak;
+        std::vector<float> cpu_s_bak;
+        if (n_recr_layers_ > 0 && recr_conv_ && recr_s_curr_) {
+            const size_t ce = size_t(n_recr_layers_) * recr_conv_layer_elems_;
+            const size_t se = size_t(n_recr_layers_) * recr_s_layer_elems_;
+            cpu_conv_bak.assign(recr_conv_, recr_conv_ + ce);
+            cpu_s_bak.assign(recr_s_curr_, recr_s_curr_ + se);
+        }
+        auto run_cpu_tail = [&](size_t mc) -> Result<void> {
+            for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer; ++il) {
+                if (layers_[il].is_recr) {
+                    run_gdn_layer(il, mc, false, nullptr, nullptr, nullptr, nullptr);
+                } else {
+                    rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
+                                      norm_buf_.data(), mc, E, cfg_.rms_eps);
+                    run_full_attn_layer(il, mc, pos0, false);
+                }
+                if (auto fr = run_ffn_layer(il, mc); !fr) return fr;
+            }
+            return {};
+        };
+        out_tokens.clear();
+        out_accepted = 0;
+        if (!active_sampler_) {
+            uint32_t argmax_arr[cuda::CudaQwen35Decoder::kMaxBatch]{};
+            if (cuda_q35_dec_->is_whole_model()) {
+                if (auto r = cuda_q35_dec_->step_batch(hidden_.data(), m, pos0, nullptr, true, argmax_arr); !r) return r;
+            } else {
+                if (auto r = cuda_q35_dec_->step_prefix(hidden_.data(), m, pos0, hidden_.data()); !r) return r;
+                if (auto r = run_cpu_tail(n_tokens); !r) return r;
+                if (auto r = cuda_q35_dec_->step_head(hidden_.data(), m, nullptr, true, argmax_arr); !r) return r;
+            }
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const int32_t pred = static_cast<int32_t>(argmax_arr[i]);
+                out_tokens.push_back(pred);
+                ++out_accepted;
+                if (i + 1 < n_tokens && pred != tokens[i + 1]) break;
+            }
+            if (out_accepted < n_tokens) {
+                if (auto ur = cuda_q35_dec_->upload_gdn_state(gdn_snap); !ur) return ur;
+                if (!cpu_conv_bak.empty()) std::memcpy(recr_conv_, cpu_conv_bak.data(), cpu_conv_bak.size() * 4);
+                if (!cpu_s_bak.empty()) std::memcpy(recr_s_curr_, cpu_s_bak.data(), cpu_s_bak.size() * 4);
+                const float* eptr = emb_copy.empty() ? hidden_.data() : emb_copy.data();
+                if (cuda_q35_dec_->is_whole_model()) {
+                    if (auto r = cuda_q35_dec_->step_batch(eptr, static_cast<uint32_t>(out_accepted), pos0, nullptr, false, nullptr); !r) return r;
+                } else {
+                    hidden_.assign(eptr, eptr + out_accepted * E);
+                    if (auto r = cuda_q35_dec_->step_prefix(hidden_.data(), static_cast<uint32_t>(out_accepted), pos0, hidden_.data()); !r) return r;
+                    if (auto r = run_cpu_tail(out_accepted); !r) return r;
+                }
+            }
+            gpu_logits_row_ = static_cast<uint32_t>(out_accepted - 1);
+            gpu_logits_dirty_ = true;
+            gpu_argmax_ = static_cast<uint32_t>(out_tokens.back());
+            gpu_argmax_valid_ = true;
+            return {};
+        } else {
+            std::vector<float> logits_all(n_tokens * cfg_.vocab_size);
+            if (cuda_q35_dec_->is_whole_model()) {
+                if (auto r = cuda_q35_dec_->step_batch(hidden_.data(), m, pos0, logits_all.data(), true, nullptr); !r) return r;
+            } else {
+                if (auto r = cuda_q35_dec_->step_prefix(hidden_.data(), m, pos0, hidden_.data()); !r) return r;
+                if (auto r = run_cpu_tail(n_tokens); !r) return r;
+                if (auto r = cuda_q35_dec_->step_head(hidden_.data(), m, logits_all.data(), true, nullptr); !r) return r;
+            }
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const uint32_t pred = pick_token(logits_all.data() + i * cfg_.vocab_size, pos0 + i + 1);
+                out_tokens.push_back(static_cast<int32_t>(pred));
+                ++out_accepted;
+                if (i + 1 < n_tokens && static_cast<int32_t>(pred) != tokens[i + 1]) break;
+            }
+            if (out_accepted < n_tokens) {
+                if (auto ur = cuda_q35_dec_->upload_gdn_state(gdn_snap); !ur) return ur;
+                if (!cpu_conv_bak.empty()) std::memcpy(recr_conv_, cpu_conv_bak.data(), cpu_conv_bak.size() * 4);
+                if (!cpu_s_bak.empty()) std::memcpy(recr_s_curr_, cpu_s_bak.data(), cpu_s_bak.size() * 4);
+                const float* eptr = emb_copy.empty() ? hidden_.data() : emb_copy.data();
+                if (cuda_q35_dec_->is_whole_model()) {
+                    if (auto r = cuda_q35_dec_->step_batch(eptr, static_cast<uint32_t>(out_accepted), pos0, nullptr, false, nullptr); !r) return r;
+                } else {
+                    hidden_.assign(eptr, eptr + out_accepted * E);
+                    if (auto r = cuda_q35_dec_->step_prefix(hidden_.data(), static_cast<uint32_t>(out_accepted), pos0, hidden_.data()); !r) return r;
+                    if (auto r = run_cpu_tail(out_accepted); !r) return r;
+                }
+            }
+            std::memcpy(logits_buf_.data(), logits_all.data() + (out_accepted - 1) * cfg_.vocab_size, cfg_.vocab_size * sizeof(float));
+            return {};
+        }
+    }
     if (cuda_dec_ && cuda_dec_->ready() && !out_h_accepted && n_tokens <= cuda::CudaDenseDecoder::kMaxBatch) {
         const uint32_t m = static_cast<uint32_t>(n_tokens);
         out_tokens.clear();
@@ -2958,6 +3281,9 @@ const float* Qwen35Model::logits() const {
     if (gpu_logits_dirty_ && cuda_dec_ && cuda_dec_->ready()) {
         auto r = cuda_dec_->download_logits(const_cast<float*>(logits_buf_.data()), gpu_logits_row_);
         if (r) gpu_logits_dirty_ = false;
+    } else if (gpu_logits_dirty_ && cuda_q35_dec_ && cuda_q35_dec_->ready()) {
+        auto r = cuda_q35_dec_->download_logits(const_cast<float*>(logits_buf_.data()), gpu_logits_row_);
+        if (r) gpu_logits_dirty_ = false;
     }
     return logits_buf_.data();
 }
@@ -3023,7 +3349,7 @@ Result<Qwen35GenStats> Qwen35Model::generate(const std::vector<int32_t>& prompt_
         size_t common = 0;
         const size_t lim = (std::min)(state_tokens_.size(), prompt_ids.size() - 1);
         while (common < lim && state_tokens_[common] == prompt_ids[common]) ++common;
-        reuse = (n_recr_layers_ == 0 || common == state_tokens_.size()) ? common : 0;
+        const bool is_hybrid = (n_recr_layers_ > 0) || (cuda_q35_dec_ && cuda_q35_dec_->gpu_recr_layers() > 0); reuse = (!is_hybrid || common == state_tokens_.size()) ? common : 0;
     }
     if (reuse == 0) reset_state();
     state_tokens_valid_ = true;

@@ -22,7 +22,7 @@
 #include <vector>
 
 namespace winfer {
-namespace cuda { class CudaDenseDecoder; }
+namespace cuda { class CudaDenseDecoder; class CudaQwen35Decoder; }
 
 enum class Qwen35MemMode {
     Auto = 0,
@@ -420,7 +420,7 @@ private:
     bool state_tokens_valid_ = false;
     std::vector<int32_t> state_tokens_; // tokens whose effects are in the KV cache / DeltaNet state       // set by request_stop() (e.g. from on_token) to end generate() early
     std::unique_ptr<vk::GpuVkBackend> gpu_;
-    std::unique_ptr<cuda::CudaDenseDecoder> cuda_dec_;
+    std::unique_ptr<cuda::CudaDenseDecoder> cuda_dec_; std::unique_ptr<cuda::CudaQwen35Decoder> cuda_q35_dec_;
     uint32_t gpu_prefix_layers_ = 0;
     std::vector<float> dec_rope_inv_;
     mutable bool gpu_logits_dirty_ = false;

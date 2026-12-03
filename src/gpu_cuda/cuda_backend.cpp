@@ -102,6 +102,12 @@ Result<void> CudaBackend::init() {
         shutdown();
         return fail(msg);
     }
+    const CUresult lrq = api_->cuModuleLoadDataEx(&mod_qwen35_, kPtx_qwen35, 2, opts, vals);
+    if (lrq != CUDA_SUCCESS) {
+        const std::string msg = "cuda: PTX JIT (qwen35) failed: " + error_string(*api_, lrq) + " " + err_log.data();
+        shutdown();
+        return fail(msg);
+    }
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemm_, mod_, "q8p8_gemm"), "get q8p8_gemm"); !r) return r;
     if (auto r = check(api_->cuModuleGetFunction(&fn_q8p8_gemv_, mod_, "q8p8_gemv"), "get q8p8_gemv"); !r) return r;
     if (auto r = check(api_->cuModuleGetFunction(&fn_f32_gemm_, mod_, "f32_gemm"), "get f32_gemm"); !r) return r;
@@ -143,7 +149,7 @@ void CudaBackend::recompute_cache_budget() {
 
 Result<CUfunction> CudaBackend::function(const char* name) const {
     CUfunction f = nullptr;
-    for (CUmodule m : {mod_, mod_decode_, mod_sm80_}) {
+    for (CUmodule m : {mod_, mod_decode_, mod_qwen35_, mod_sm80_}) {
         if (m && api_->cuModuleGetFunction(&f, m, name) == CUDA_SUCCESS && f) return f;
     }
     return fail(std::string("cuda: kernel not found: ") + name);
@@ -178,6 +184,8 @@ void CudaBackend::shutdown() {
     mod_ = nullptr;
     if (mod_decode_) api_->cuModuleUnload(mod_decode_);
     mod_decode_ = nullptr;
+    if (mod_qwen35_) api_->cuModuleUnload(mod_qwen35_);
+    mod_qwen35_ = nullptr;
     if (mod_sm80_) api_->cuModuleUnload(mod_sm80_);
     mod_sm80_ = nullptr;
     for (int i = 0; i < 3; ++i) fn_kq_gemm_tc_[i] = nullptr;

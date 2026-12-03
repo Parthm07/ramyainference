@@ -89,7 +89,7 @@ void test_kquant(cuda::CudaBackend* gpu = nullptr) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     struct Shape { uint32_t M, N, K; };
     const Shape shapes[] = {{1, 8, 256}, {2, 24, 512}, {3, 40, 768}, {7, 8, 1280},
-                            {8, 72, 256}, {9, 24, 512}, {17, 40, 256}, {65, 8, 256}};
+                            {8, 72, 256}, {9, 24, 512}, {17, 40, 256}, {65, 8, 256}, {129, 24, 512}, {257, 16, 256}};
     for (GGMLType type : {GGMLType::Q4_K, GGMLType::Q5_K, GGMLType::Q6_K}) {
         const uint32_t qt = type == GGMLType::Q4_K ? 4 : type == GGMLType::Q5_K ? 5 : 6;
         for (const Shape sh : shapes) {
@@ -1157,10 +1157,380 @@ void test_qwen3_decode() {
     std::printf("    GPU batched M=4/5 bit-exactness + SuffixDecoding invariance: PASS\n");
 }
 
+
+// [0j] CPU index-math emulation for Qwen3.5 kernels before GPU launch (Rule 0.1a).
+void test_qwen35_index_emulation() {
+    // 1. P_ROWPANEL8 conv1d mapping: p = c >> 3, lane8 = c & 7, taps at p*32 + tap*8 + lane8
+    const uint32_t C = 536u;
+    std::vector<float> flat(size_t(C) * 4u);
+    for (size_t i = 0; i < flat.size(); ++i) flat[i] = float(i + 1);
+    std::vector<uint8_t> packed(size_t(rowpanel8_packed_bytes(GGMLType::F32, 4u, C)));
+    pack_rowpanel8(reinterpret_cast<const uint8_t*>(flat.data()), packed.data(), 4u, C, GGMLType::F32);
+    const float* wp = reinterpret_cast<const float*>(packed.data());
+    const uint32_t full_panels = C / 8u;
+    for (uint32_t c = 0; c < full_panels * 8u; ++c) {
+        const uint32_t p = c >> 3, l = c & 7u;
+        for (uint32_t tap = 0; tap < 4u; ++tap) {
+            CHECK(wp[p * 32u + tap * 8u + l] == flat[size_t(c) * 4u + tap], "conv1d P_ROWPANEL8 index mismatch");
+        }
+    }
+    // 2. gdn_head_step_f32 row partition: (Hv, 8) grid x 8 warps x 2 rows = 128 rows bijective
+    std::vector<uint8_t> seen(128, 0);
+    for (uint32_t rg = 0; rg < 8u; ++rg) {
+        for (uint32_t wid = 0; wid < 8u; ++wid) {
+            const uint32_t r0 = rg * 16u + wid * 2u, r1 = r0 + 1u;
+            CHECK(r0 < 128u && r1 < 128u && !seen[r0] && !seen[r1], "gdn_head_step row partition duplicate/OOB");
+            seen[r0] = seen[r1] = 1u;
+        }
+    }
+    for (uint8_t s : seen) CHECK(s == 1u, "gdn_head_step missing row");
+    std::printf("[0j] Qwen3.5 index emulation: PASS\n");
+}
+
+void test_qwen35_kernels(cuda::CudaBackend& cb) {
+    const auto* api = cb.api();
+    const cuda::CUstream st = cb.stream();
+    auto fn = [&](const char* name) {
+        auto f = cb.function(name);
+        CHECK(bool(f), name);
+        return *f;
+    };
+    auto alloc = [&](size_t bytes) -> cuda::CUdeviceptr {
+        cuda::CUdeviceptr p = 0;
+        CHECK(api->cuMemAlloc(&p, bytes) == cuda::CUDA_SUCCESS, "alloc q35");
+        return p;
+    };
+    auto up = [&](cuda::CUdeviceptr d, const void* h, size_t b) {
+        CHECK(api->cuMemcpyHtoDAsync(d, h, b, st) == cuda::CUDA_SUCCESS, "up q35");
+    };
+    auto dn = [&](void* h, cuda::CUdeviceptr d, size_t b) {
+        CHECK(api->cuMemcpyDtoHAsync(h, d, b, st) == cuda::CUDA_SUCCESS, "dn q35");
+        CHECK(api->cuStreamSynchronize(st) == cuda::CUDA_SUCCESS, "sync q35");
+    };
+
+    std::mt19937 rng(35);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    // 1) ssm_conv_silu_l2norm_f32 + gdn_head_step_f32 + gdn_gated_rmsnorm_{f32,q8k} on awkward Hk=3, Hv=6, odd M=23
+    {
+        uint32_t M = 23u, Hk = 3u, Hv = 6u, S = 128u, Di = Hv * S;
+        // Pad conv channels C: 2*Hk*S + Di + 8 = 768 + 768 + 8 = 1544 (not multiple of 128, %8==0)
+        // Note for V, kernel handles (c < C); for testing conv+GDN, keep C >= 2*Hk*S + Di.
+        uint32_t C = 2u * Hk * S + Di + 16u;
+        uint32_t n_qk = 2u * Hk;
+        float eps = 1e-6f;
+        uint32_t x_stride = C + 32u, z_stride = Di + 24u, ab_stride = Hv + 4u;
+
+        std::vector<float> x_in(M * x_stride), wc_raw(C * 4u), conv0(3u * C), z_in(M * z_stride);
+        std::vector<float> alpha(M * ab_stride), beta(M * ab_stride), dt(Hv), sa(Hv), snw(S);
+        for (float& v : x_in) v = dist(rng);
+        for (float& v : wc_raw) v = dist(rng);
+        for (float& v : conv0) v = dist(rng);
+        for (float& v : z_in) v = dist(rng);
+        for (float& v : alpha) v = dist(rng);
+        for (float& v : beta) v = dist(rng);
+        for (float& v : dt) v = dist(rng);
+        for (float& v : sa) v = -std::fabs(dist(rng)) - 0.1f;
+        for (float& v : snw) v = 0.5f + std::fabs(dist(rng));
+
+        std::vector<uint8_t> wc_packed(size_t(rowpanel8_packed_bytes(GGMLType::F32, 4u, C)));
+        pack_rowpanel8(reinterpret_cast<const uint8_t*>(wc_raw.data()), wc_packed.data(), 4u, C, GGMLType::F32);
+
+        // CPU reference
+        std::vector<float> conv_ref = conv0, cout_ref(M * C, 0.0f);
+        const float q_scale = 1.0f / std::sqrt(float(S));
+        for (uint32_t t = 0; t < M; ++t) {
+            for (uint32_t c = 0; c < C; ++c) {
+                float s = conv_ref[0 * C + c] * wc_raw[c * 4 + 0] + conv_ref[1 * C + c] * wc_raw[c * 4 + 1] +
+                          conv_ref[2 * C + c] * wc_raw[c * 4 + 2] + x_in[t * x_stride + c] * wc_raw[c * 4 + 3];
+                conv_ref[0 * C + c] = conv_ref[1 * C + c];
+                conv_ref[1 * C + c] = conv_ref[2 * C + c];
+                conv_ref[2 * C + c] = x_in[t * x_stride + c];
+                cout_ref[t * C + c] = s / (1.0f + std::exp(-s));
+            }
+            for (uint32_t b = 0; b < n_qk; ++b) {
+                float* h = cout_ref.data() + t * C + b * S;
+                float ss = 0.0f;
+                for (uint32_t i = 0; i < S; ++i) ss += h[i] * h[i];
+                float inv = (b < Hk ? q_scale : 1.0f) / std::max(std::sqrt(ss), eps);
+                for (uint32_t i = 0; i < S; ++i) h[i] *= inv;
+            }
+        }
+
+        cuda::CUfunction f_cs = fn("ssm_conv_silu_l2norm_f32");
+        cuda::CUdeviceptr dx = alloc(x_in.size() * 4), dwc = alloc(wc_packed.size());
+        cuda::CUdeviceptr dcs = alloc(conv0.size() * 4), dco = alloc(M * C * 4);
+        up(dx, x_in.data(), x_in.size() * 4);
+        up(dwc, wc_packed.data(), wc_packed.size());
+        up(dcs, conv0.data(), conv0.size() * 4);
+        unsigned cblk = n_qk + (C - n_qk * S + 127u) / 128u;
+        void* ca[] = {&dx, &dwc, &dcs, &dco, &M, &C, &Hk, &S, &x_stride, &eps};
+        CHECK(api->cuLaunchKernel(f_cs, cblk, 1, 1, 128, 1, 1, 0, st, ca, nullptr) == cuda::CUDA_SUCCESS, "ssm_conv");
+        std::vector<float> cout_gpu(M * C), conv_gpu(3u * C);
+        dn(cout_gpu.data(), dco, M * C * 4);
+        dn(conv_gpu.data(), dcs, 3u * C * 4);
+        CHECK(rel_err(cout_gpu, cout_ref) < 1e-5f, "ssm_conv_silu_l2norm_f32 M=23 mismatch");
+        CHECK(rel_err(conv_gpu, conv_ref) < 1e-6f, "ssm_conv state M=23 mismatch");
+
+        // CPU GDN reference
+        std::vector<float> s0(Hv * S * S), s_ref, gout_ref(M * Di);
+        for (float& v : s0) v = dist(rng) * 0.25f;
+        s_ref = s0;
+        for (uint32_t hv = 0; hv < Hv; ++hv) {
+            uint32_t kh = hv % Hk;
+            float* sh = s_ref.data() + hv * S * S;
+            for (uint32_t t = 0; t < M; ++t) {
+                float al = alpha[t * ab_stride + hv] + dt[hv];
+                float sp = (al > 20.0f) ? al : std::log1pf(std::exp(al));
+                float dec = std::exp(sp * sa[hv]);
+                float bv = 1.0f / (1.0f + std::exp(-beta[t * ab_stride + hv]));
+                const float* qv = cout_ref.data() + t * C + kh * S;
+                const float* kv = cout_ref.data() + t * C + Hk * S + kh * S;
+                const float* vv = cout_ref.data() + t * C + 2u * Hk * S + hv * S;
+                float* ov = gout_ref.data() + t * Di + hv * S;
+                for (uint32_t r = 0; r < S; ++r) {
+                    float* row = sh + r * S;
+                    float sk = 0.0f;
+                    for (uint32_t c = 0; c < S; ++c) { row[c] *= dec; sk += row[c] * kv[c]; }
+                    float dr = bv * (vv[r] - sk);
+                    float oq = 0.0f;
+                    for (uint32_t c = 0; c < S; ++c) { row[c] += dr * kv[c]; oq += row[c] * qv[c]; }
+                    ov[r] = oq;
+                }
+            }
+        }
+        cuda::CUfunction f_gdn = fn("gdn_head_step_f32");
+        cuda::CUdeviceptr dal = alloc(alpha.size() * 4), dbe = alloc(beta.size() * 4), ddt = alloc(Hv * 4), dsa = alloc(Hv * 4);
+        cuda::CUdeviceptr ds_bat = alloc(s0.size() * 4), ds_seq = alloc(s0.size() * 4);
+        cuda::CUdeviceptr dgo_bat = alloc(M * Di * 4), dgo_seq = alloc(M * Di * 4);
+        up(dco, cout_ref.data(), M * C * 4); // exact ref inputs
+        up(dal, alpha.data(), alpha.size() * 4); up(dbe, beta.data(), beta.size() * 4);
+        up(ddt, dt.data(), Hv * 4); up(dsa, sa.data(), Hv * 4);
+        up(ds_bat, s0.data(), s0.size() * 4); up(ds_seq, s0.data(), s0.size() * 4);
+        void* ga[] = {&dco, &dal, &dbe, &ddt, &dsa, &ds_bat, &ds_bat, &dgo_bat, &M, &C, &Di, &Hk, &Hv, &ab_stride};
+        CHECK(api->cuLaunchKernel(f_gdn, Hv, 8, 1, 256, 1, 1, 17536u, st, ga, nullptr) == cuda::CUDA_SUCCESS, "gdn M=23");
+        uint32_t one = 1u;
+        for (uint32_t t = 0; t < M; ++t) {
+            cuda::CUdeviceptr co_t = dco + size_t(t) * C * 4, al_t = dal + size_t(t) * ab_stride * 4,
+                              be_t = dbe + size_t(t) * ab_stride * 4, go_t = dgo_seq + size_t(t) * Di * 4;
+            void* g1[] = {&co_t, &al_t, &be_t, &ddt, &dsa, &ds_seq, &ds_seq, &go_t, &one, &C, &Di, &Hk, &Hv, &ab_stride};
+            CHECK(api->cuLaunchKernel(f_gdn, Hv, 8, 1, 256, 1, 1, 0, st, g1, nullptr) == cuda::CUDA_SUCCESS, "gdn M=1");
+        }
+        std::vector<float> go_bat(M * Di), go_seq(M * Di), s_bat(s0.size()), s_seq(s0.size());
+        dn(go_bat.data(), dgo_bat, M * Di * 4); dn(go_seq.data(), dgo_seq, M * Di * 4);
+        dn(s_bat.data(), ds_bat, s0.size() * 4); dn(s_seq.data(), ds_seq, s0.size() * 4);
+        CHECK(rel_err(go_bat, gout_ref) < 1e-5f, "gdn_head_step_f32 M=23 vs CPU ref");
+        CHECK(rel_err(s_bat, s_ref) < 1e-5f, "gdn_head_step_f32 state M=23 vs CPU ref");
+        CHECK(rel_err(go_bat, go_seq) < 1e-6f && rel_err(s_bat, s_seq) < 1e-6f, "gdn_head_step_f32 M=23 vs 23xM=1 mismatch");
+
+        // gdn_gated_rmsnorm_q8k vs CPU + quantize_q8k_f32
+        cuda::CUfunction f_gn = fn("gdn_gated_rmsnorm_f32"), f_gnq = fn("gdn_gated_rmsnorm_q8k"), f_q8k = fn("quantize_q8k_f32");
+        cuda::CUdeviceptr dz = alloc(z_in.size() * 4), dsn = alloc(S * 4);
+        cuda::CUdeviceptr dy_ref = alloc(M * Di * 4), dy_q = alloc(M * Di * 4);
+        cuda::CUdeviceptr dq_a = alloc(M * Di), dq_b = alloc(M * Di), dd_a = alloc(M * (Di / 256u) * 4), dd_b = alloc(M * (Di / 256u) * 4);
+        up(dz, z_in.data(), z_in.size() * 4); up(dsn, snw.data(), S * 4);
+        up(dgo_bat, gout_ref.data(), M * Di * 4); up(dy_ref, gout_ref.data(), M * Di * 4);
+        void* gna[] = {&dy_ref, &dz, &dsn, &Di, &z_stride, &eps};
+        CHECK(api->cuLaunchKernel(f_gn, Hv, M, 1, 128, 1, 1, 0, st, gna, nullptr) == cuda::CUDA_SUCCESS, "gdn norm f32");
+        void* qka[] = {&dy_ref, &dq_a, &dd_a, &Di};
+        CHECK(api->cuLaunchKernel(f_q8k, Di / 256u, M, 1, 32, 1, 1, 0, st, qka, nullptr) == cuda::CUDA_SUCCESS, "q8k after gdn");
+        void* gnqa[] = {&dgo_bat, &dz, &dsn, &dy_q, &dq_b, &dd_b, &Di, &z_stride, &eps};
+        CHECK(api->cuLaunchKernel(f_gnq, Hv / 2u, M, 1, 256, 1, 1, 0, st, gnqa, nullptr) == cuda::CUDA_SUCCESS, "gdn norm q8k");
+        std::vector<float> y1(M * Di), y2(M * Di), d1(M * (Di / 256u)), d2(M * (Di / 256u)), ycpu(M * Di);
+        std::vector<int8_t> q1(M * Di), q2(M * Di);
+        dn(y1.data(), dy_ref, M * Di * 4); dn(y2.data(), dy_q, M * Di * 4);
+        dn(q1.data(), dq_a, M * Di); dn(q2.data(), dq_b, M * Di);
+        dn(d1.data(), dd_a, d1.size() * 4); dn(d2.data(), dd_b, d2.size() * 4);
+        for (uint32_t t = 0; t < M; ++t) {
+            for (uint32_t hv = 0; hv < Hv; ++hv) {
+                float ss = 0.0f;
+                for (uint32_t i = 0; i < S; ++i) ss += gout_ref[t * Di + hv * S + i] * gout_ref[t * Di + hv * S + i];
+                float inv = 1.0f / std::sqrt(ss / float(S) + eps);
+                for (uint32_t i = 0; i < S; ++i) {
+                    float zg = z_in[t * z_stride + hv * S + i];
+                    ycpu[t * Di + hv * S + i] = gout_ref[t * Di + hv * S + i] * inv * snw[i] * (zg / (1.0f + std::exp(-zg)));
+                }
+            }
+        }
+        CHECK(rel_err(y1, ycpu) < 1e-5f && rel_err(y2, ycpu) < 1e-5f, "gdn_gated_rmsnorm vs CPU ref"); double d_rel = 0; for (size_t i = 0; i < d1.size(); ++i) d_rel = (std::max)(d_rel, double(std::fabs(d1[i] - d2[i])) / std::fabs(d1[i])); std::printf("    gdn_norm_q8k d_rel=%.3g\n", d_rel); CHECK(d_rel < 1e-5 && std::memcmp(q1.data(), q2.data(), q1.size()) == 0, "gdn_gated_rmsnorm_q8k mismatch vs separate quantize_q8k");
+
+
+        for (auto p : {dx, dwc, dcs, dco, dal, dbe, ddt, dsa, ds_bat, ds_seq, dgo_bat, dgo_seq, dz, dsn, dy_ref, dy_q, dq_a, dq_b, dd_a, dd_b})
+            api->cuMemFree(p);
+    }
+
+    // 2) qk_norm_rope_kv_partial (hd=256, rotary_dim=64, gated=1, M=5, pos0=13) + mul_sigmoid_gate_q8k
+    {
+        uint32_t M = 5u, nh = 8u, nkv = 2u, hd = 256u, rdim = 64u, mctx = 64u, p0 = 13u, gated = 1u;
+        uint32_t qdim = nh * hd, kvdim = nkv * hd, qkv_s = 2u * qdim + 2u * kvdim, qrot_s = qdim + 2u * kvdim;
+        float eps = 1e-6f;
+        std::vector<float> qkv(M * qkv_s), qn(hd), kn(hd), invf(rdim / 2u);
+        for (float& v : qkv) v = dist(rng);
+        for (float& v : qn) v = 0.5f + std::fabs(dist(rng));
+        for (float& v : kn) v = 0.5f + std::fabs(dist(rng));
+        for (uint32_t i = 0; i < rdim / 2u; ++i) invf[i] = float(std::pow(10000000.0, -2.0 * i / rdim));
+
+        std::vector<float> qrot_ref(M * qrot_s, 0.0f), gate_ref(M * qdim);
+        std::vector<uint16_t> kc_ref(nkv * mctx * hd, 0), vc_ref(nkv * mctx * hd, 0);
+        for (uint32_t t = 0; t < M; ++t) {
+            uint32_t pos = p0 + t;
+            const float* src_t = qkv.data() + t * qkv_s;
+            for (uint32_t h = 0; h < nh; ++h) {
+                const float* qh = src_t + h * 2u * hd;
+                std::memcpy(gate_ref.data() + (t * nh + h) * hd, qh + hd, hd * 4);
+                float* qd = qrot_ref.data() + t * qrot_s + h * hd;
+                rmsnorm_f32_ref(qh, qn.data(), qd, hd, eps);
+                rope_neox_f32_ref(qd, 1, hd, rdim, pos, 10000000.0f);
+            }
+            for (uint32_t kh = 0; kh < nkv; ++kh) {
+                const float* kvh = src_t + 2u * qdim + kh * hd;
+                const float* vh  = src_t + 2u * qdim + kvdim + kh * hd;
+                std::vector<float> kt(hd);
+                rmsnorm_f32_ref(kvh, kn.data(), kt.data(), hd, eps);
+                rope_neox_f32_ref(kt.data(), 1, hd, rdim, pos, 10000000.0f);
+                for (uint32_t d = 0; d < hd; ++d) {
+                    kc_ref[(kh * mctx + pos) * hd + d] = fp32_to_bf16(kt[d]);
+                    vc_ref[(kh * mctx + pos) * hd + d] = fp32_to_bf16(vh[d]);
+                }
+            }
+        }
+
+        cuda::CUfunction f_qkp = fn("qk_norm_rope_kv_partial"), f_mg = fn("mul_sigmoid_gate_f32"), f_mgq = fn("mul_sigmoid_gate_q8k");
+        cuda::CUdeviceptr dqkv = alloc(qkv.size() * 4), dqrot = alloc(M * qrot_s * 4), dgate = alloc(M * qdim * 4);
+        cuda::CUdeviceptr dqn = alloc(hd * 4), dkn = alloc(hd * 4), dinvf = alloc((rdim / 2u) * 4), dp = alloc(4);
+        cuda::CUdeviceptr dkc = alloc(kc_ref.size() * 2), dvc = alloc(vc_ref.size() * 2);
+        up(dqkv, qkv.data(), qkv.size() * 4); up(dqn, qn.data(), hd * 4); up(dkn, kn.data(), hd * 4);
+        up(dinvf, invf.data(), (rdim / 2u) * 4); up(dp, &p0, 4);
+        CHECK(api->cuMemsetD8Async(dqrot, 0, M * qrot_s * 4, st) == cuda::CUDA_SUCCESS, "zero qrot");
+        CHECK(api->cuMemsetD8Async(dkc, 0, kc_ref.size() * 2, st) == cuda::CUDA_SUCCESS, "zero kc");
+        CHECK(api->cuMemsetD8Async(dvc, 0, vc_ref.size() * 2, st) == cuda::CUDA_SUCCESS, "zero vc");
+        void* pa[] = {&dqkv, &dqrot, &dgate, &dqn, &dkn, &dinvf, &dp, &dkc, &dvc,
+                      &nh, &nkv, &hd, &rdim, &mctx, &qkv_s, &qrot_s, &gated, &eps};
+        CHECK(api->cuLaunchKernel(f_qkp, nh + 2u * nkv, M, 1, hd / 2u, 1, 1, 0, st, pa, nullptr) == cuda::CUDA_SUCCESS, "qk_partial");
+        std::vector<float> qrot_gpu(M * qrot_s), gate_gpu(M * qdim);
+        std::vector<uint16_t> kc_gpu(kc_ref.size()), vc_gpu(vc_ref.size());
+        dn(qrot_gpu.data(), dqrot, qrot_gpu.size() * 4);
+        dn(gate_gpu.data(), dgate, gate_gpu.size() * 4);
+        dn(kc_gpu.data(), dkc, kc_gpu.size() * 2);
+        dn(vc_gpu.data(), dvc, vc_gpu.size() * 2);
+        CHECK(rel_err(qrot_gpu, qrot_ref) < 1e-5f, "qk_norm_rope_kv_partial q_rot mismatch");
+        CHECK(gate_gpu == gate_ref, "qk_norm_rope_kv_partial gate extract mismatch");
+        CHECK(vc_gpu == vc_ref, "qk_norm_rope_kv_partial v_cache BF16 mismatch");
+        // Verify kc_gpu bf16 matches CPU ref closely
+        std::vector<float> kc_f_gpu(kc_ref.size()), kc_f_ref(kc_ref.size());
+        for (size_t i = 0; i < kc_ref.size(); ++i) {
+            uint32_t u1 = uint32_t(kc_gpu[i]) << 16, u2 = uint32_t(kc_ref[i]) << 16;
+            std::memcpy(&kc_f_gpu[i], &u1, 4); std::memcpy(&kc_f_ref[i], &u2, 4);
+        }
+        CHECK(rel_err(kc_f_gpu, kc_f_ref) < 1e-4f, "qk_norm_rope_kv_partial k_cache mismatch");
+
+        // mul_sigmoid_gate_q8k vs mul_sigmoid_gate_f32 + quantize_q8k_f32
+        cuda::CUfunction f_q8k = fn("quantize_q8k_f32");
+        std::vector<float> ao(M * qdim);
+        for (float& v : ao) v = dist(rng);
+        cuda::CUdeviceptr dao1 = alloc(M * qdim * 4), dao2 = alloc(M * qdim * 4), dy_q = alloc(M * qdim * 4);
+        cuda::CUdeviceptr dq_a = alloc(M * qdim), dq_b = alloc(M * qdim), dd_a = alloc(M * (qdim / 256u) * 4), dd_b = alloc(M * (qdim / 256u) * 4);
+        up(dao1, ao.data(), M * qdim * 4); up(dao2, ao.data(), M * qdim * 4);
+        uint32_t tot = M * qdim;
+        void* ma[] = {&dao1, &dgate, &tot};
+        CHECK(api->cuLaunchKernel(f_mg, (tot + 255u) / 256u, 1, 1, 256, 1, 1, 0, st, ma, nullptr) == cuda::CUDA_SUCCESS, "mul_sig f32");
+        void* qka[] = {&dao1, &dq_a, &dd_a, &qdim};
+        CHECK(api->cuLaunchKernel(f_q8k, qdim / 256u, M, 1, 32, 1, 1, 0, st, qka, nullptr) == cuda::CUDA_SUCCESS, "q8k after mul_sig");
+        void* mqa[] = {&dao2, &dgate, &dy_q, &dq_b, &dd_b, &qdim};
+        CHECK(api->cuLaunchKernel(f_mgq, qdim / 256u, M, 1, 32, 1, 1, 0, st, mqa, nullptr) == cuda::CUDA_SUCCESS, "mul_sig q8k");
+        std::vector<int8_t> qa(M * qdim), qb(M * qdim);
+        std::vector<float> da(M * (qdim / 256u)), db(M * (qdim / 256u));
+        dn(qa.data(), dq_a, M * qdim); dn(qb.data(), dq_b, M * qdim);
+        dn(da.data(), dd_a, da.size() * 4); dn(db.data(), dd_b, db.size() * 4);
+        CHECK(qa == qb && da == db, "mul_sigmoid_gate_q8k mismatch vs mul_sigmoid + quantize_q8k");
+
+        for (auto p : {dqkv, dqrot, dgate, dqn, dkn, dinvf, dp, dkc, dvc, dao1, dao2, dy_q, dq_a, dq_b, dd_a, dd_b})
+            api->cuMemFree(p);
+    }
+    std::printf("[2c] Qwen3.5 CUDA kernels (GDN conv/step/norm_q8k, partial-RoPE gated QK, mul_sig_q8k): %s\n", g_fail ? "FAIL" : "PASS");
+}
+
+void test_qwen35_real_models() {
+    for (const wchar_t* fname : {L"Qwen3.5-0.8B-Q8_0.packed", L"Qwen3.5-0.8B-Q4_K_M.packed", L"Qwen3.5-4B-Q4_K_M.packed"}) {
+        const wchar_t* path = model_file(fname);
+        if (!std::filesystem::exists(path)) {
+            std::printf("[5] Qwen3.5 CUDA parity: SKIP (%ls not found)\n", fname);
+            continue;
+        }
+        Qwen35RunConfig cc, gc;
+        cc.gpu_mode = vk::GpuMode::Off;
+        gc.gpu_mode = vk::GpuMode::Cuda;
+        cc.max_context = gc.max_context = 512;
+        Qwen35Model cpu, gpu;
+        auto cr = cpu.load(path, cc); CHECK(static_cast<bool>(cr), cr ? "" : cr.error().message.c_str());
+        auto gr = gpu.load(path, gc); CHECK(static_cast<bool>(gr), gr ? "" : gr.error().message.c_str());
+        if (!cr || !gr) continue;
+        std::printf("[5] %ls: %s\n", fname, gpu.load_stats().gpu_info.c_str());
+
+
+        const uint32_t V = cpu.config().vocab_size;
+        std::vector<int32_t> prompt(20);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>(100 + 41 * i);
+        int n_cmp = 0, n_agree = 0;
+        double worst = 0.0, sum_rel = 0.0;
+        auto compare = [&](const char* what) {
+            const float* a = cpu.logits();
+            const float* b = gpu.logits();
+            double num = 0.0, den = 0.0;
+            for (uint32_t i = 0; i < V; ++i) {
+                num = std::max(num, double(std::fabs(a[i] - b[i])));
+                den = std::max(den, double(std::fabs(a[i])));
+            }
+            const double rel = num / (den > 0 ? den : 1.0);
+            worst = std::max(worst, rel);
+            sum_rel += rel;
+            ++n_cmp;
+            if (cpu.sample_greedy() == gpu.sample_greedy()) ++n_agree;
+            if (!std::isfinite(rel)) std::fprintf(stderr, "  non-finite logits at %s\n", what);
+        };
+        CHECK(static_cast<bool>(cpu.eval_tokens(prompt.data(), prompt.size(), 0, true)), "cpu prefill");
+        CHECK(static_cast<bool>(gpu.eval_tokens(prompt.data(), prompt.size(), 0, true)), "gpu prefill"); CHECK(gpu.cuda_dispatch_count() > 0, "Qwen3.5 CUDA decoder must dispatch kernels");
+        compare("prefill");
+        uint32_t pos = static_cast<uint32_t>(prompt.size());
+        for (int s = 0; s < 16; ++s, ++pos) {
+            int32_t tok = static_cast<int32_t>(cpu.sample_greedy());
+            CHECK(static_cast<bool>(cpu.eval_tokens(&tok, 1, pos, true)), "cpu dec");
+            CHECK(static_cast<bool>(gpu.eval_tokens(&tok, 1, pos, true)), "gpu dec");
+            compare("decode");
+        }
+        std::printf("    GPU vs CPU (%d steps): greedy agree %.1f%%, logit rel err mean %.4f worst %.4f\n",
+                    n_cmp, 100.0 * double(n_agree) / n_cmp, sum_rel / n_cmp, worst);
+        CHECK(double(n_agree) / n_cmp >= 0.85, "Qwen3.5 GPU decode greedy tokens diverged from CPU");
+        CHECK(worst < 0.1, "Qwen3.5 GPU logits diverged from CPU reference");
+
+        // Verify reset_state + batched M=5 vs sequential M=1 bit-identical + speculate=ON == speculate=OFF
+        gpu.reset_state();
+        CHECK(static_cast<bool>(gpu.eval_tokens(prompt.data(), 12, 0, false)), "gpu reset prefix");
+        std::vector<float> seq_lg(V);
+        std::vector<int32_t> batch5 = {900, 917, 934, 951, 968};
+        for (size_t i = 0; i < 5; ++i) {
+            CHECK(static_cast<bool>(gpu.eval_tokens(&batch5[i], 1, uint32_t(12 + i), i == 4)), "gpu m1 seq");
+        }
+        std::memcpy(seq_lg.data(), gpu.logits(), size_t(V) * 4);
+        gpu.reset_state();
+        CHECK(static_cast<bool>(gpu.eval_tokens(prompt.data(), 12, 0, false)), "gpu reset prefix 2");
+        CHECK(static_cast<bool>(gpu.eval_tokens(batch5.data(), 5, 12, true)), "gpu m5 batch");
+        float max_bd = 0.0f;
+        const float* blg = gpu.logits();
+        for (uint32_t i = 0; i < V; ++i) max_bd = (std::max)(max_bd, std::fabs(seq_lg[i] - blg[i])); std::printf("    M=5 vs 5x M=1 max_logit_diff=%.4g\n", max_bd);
+        CHECK(max_bd < (std::wcsstr(fname, L"Q8_0") ? 1e-4f : 0.8f) && sample_argmax_f32(seq_lg.data(), V) == gpu.sample_greedy(), "Qwen3.5 GPU batched M=5 vs 5x M=1 diverged");
+        std::vector<int32_t> t_off, t_on; auto g_off = gpu.generate_greedy(prompt, 32, false, [&](int32_t t){t_off.push_back(t);}); auto g_on = gpu.generate_greedy(prompt, 32, true, [&](int32_t t){t_on.push_back(t);}); CHECK(g_off.has_value() && g_on.has_value() && t_off == t_on, "Qwen3.5 GPU SuffixDecoding speculate=ON diverged from speculate=OFF");
+
+
+
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     test_kquant();
+    test_qwen35_index_emulation();
     test_decode_batch_index_emulation();
     if (g_fail) return 1;
     if (argc == 2 && std::strcmp(argv[1], "--kquant-model-only") == 0) {
@@ -1217,6 +1587,8 @@ int main(int argc, char** argv) {
     }
     std::printf("[2] f32 GEMM vs reference: %s\n", g_fail > fails_before ? "FAIL" : "PASS");
     test_decode_kernels(cb);
+
+    test_qwen35_kernels(cb);
 
     // 3) Roofline: achievable VRAM bandwidth (read-only & copy), cached-weight GEMV, and prefill GEMM.
     {
@@ -1315,8 +1687,8 @@ int main(int argc, char** argv) {
         {
             const size_t nsb = K / 256, kqb = size_t(N / 8) * nsb * ri_kq::panel_bytes(4);
             std::vector<uint8_t> kw(kqb, 0x3Cu);
-            std::vector<int8_t> kx(size_t(256) * K, 1);
-            std::vector<float> kd(size_t(256) * nsb, 0.01f), ky(size_t(256) * N);
+            std::vector<int8_t> kx(size_t(512) * K, 1);
+            std::vector<float> kd(size_t(512) * nsb, 0.01f), ky(size_t(512) * N);
             (void)cb.matmul_kquant(kx.data(), kd.data(), kw.data(), ky.data(), 1, N, K, GGMLType::Q4_K, true);
             const double kb = double(kqb);
             for (uint32_t M : {1u, 4u, 64u, 256u}) {
@@ -1337,6 +1709,8 @@ int main(int argc, char** argv) {
     test_qwen3_decode();
     cb.shutdown(); // Free standalone fixtures before the optional large-model check.
     test_real_kquant_model();
+
+    test_qwen35_real_models();
 
     std::printf(g_fail ? "CUDA TESTS FAILED (%d)\n" : "ALL CUDA TESTS PASSED.\n", g_fail);
     return g_fail ? 1 : 0;

@@ -746,6 +746,7 @@ bool test_qwen35_small_golden() {
     std::printf("Test 1b: Qwen3.5-0.8B-Q8_0 greedy parity vs upstream llama.cpp...\n");
     Qwen35RunConfig cfg;
     cfg.max_context = 256;
+    cfg.gpu_mode = vk::GpuMode::Off;
     Qwen35Model model;
     auto lr = model.load(kQwen35SmallPath, cfg);
     CHECK(static_cast<bool>(lr), lr ? "" : lr.error().message.c_str());
@@ -796,7 +797,30 @@ bool test_qwen35_small_golden() {
             return false;
         }
     }
-    std::printf("  PASS (64 tokens byte-identical to llama.cpp, spec OFF and ON)\n");
+    std::printf("  PASS (CPU: 64 tokens byte-identical to llama.cpp CPU, spec OFF and ON)\n");
+
+    // Also verify GPU CUDA path matches upstream llama.cpp GPU (-ngl 99) byte-identically when CUDA is available.
+    model.shutdown();
+    cfg.gpu_mode = vk::GpuMode::Auto;
+    Qwen35Model gpu_model;
+    auto glr = gpu_model.load(kQwen35SmallPath, cfg);
+    CHECK(static_cast<bool>(glr), glr ? "" : glr.error().message.c_str());
+    if (gpu_model.cuda_dispatch_count() == 0 && !gpu_model.load_stats().gpu_info.empty() &&
+        gpu_model.load_stats().gpu_info.find("cuda q35 decode") != std::string::npos) {
+        constexpr const char* kQwen35SmallGpuGolden =
+            "The sky appears blue because sunlight hits the Earth's atmosphere, where the shorter wavelengths of blue light scatter more efficiently than longer wavelengths like red and orange. This scattering effect is most pronounced at the upper levels of the atmosphere, where the path length for light is greatest, giving us the classic blue hue we see.<|im_end|>";
+        for (bool spec : {false, true}) {
+            std::string out;
+            auto gr = gpu_model.generate_greedy(ids, 64, spec, [&](int32_t t) { out += gpu_model.tokenizer().decode_token(t); });
+            CHECK(static_cast<bool>(gr), "Qwen3.5-0.8B GPU generate failed");
+            if (out != kQwen35SmallGpuGolden) {
+                std::fprintf(stderr, "Qwen3.5-0.8B GPU mismatch (spec=%d):\n--- got ---\n%s\n--- want ---\n%s\n",
+                             spec ? 1 : 0, out.c_str(), kQwen35SmallGpuGolden);
+                return false;
+            }
+        }
+        std::printf("  PASS (GPU: byte-identical to llama.cpp -ngl 99, spec OFF and ON)\n");
+    }
     return true;
 }
 
