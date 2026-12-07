@@ -564,6 +564,7 @@ bool test_looped_variant(bool stock) {
         Qwen35RunConfig cfg;
         cfg.max_context = 128;
         cfg.use_mtp = false;
+        cfg.gpu_mode = vk::GpuMode::Off;
         cfg.prefill_chunk = 3; // multi-chunk prefill: per-pass state must carry across chunks
         if (adapter) { cfg.loop_adapter = adapter->wstring(); cfg.loop_passes = T; }
         Qwen35Model m;

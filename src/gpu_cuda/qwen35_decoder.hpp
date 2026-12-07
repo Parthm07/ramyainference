@@ -36,6 +36,8 @@ struct Qwen35DecoderDesc {
         GGMLType qkv_type = GGMLType::Q8_0, z_type = GGMLType::Q8_0;
         GGMLType alpha_type = GGMLType::Q8_0, beta_type = GGMLType::Q8_0;
         GGMLType ssm_out_type = GGMLType::Q8_0;
+        bool alpha_panel8 = false, beta_panel8 = false;
+        bool qkv_hadamard = false, ssm_out_hadamard = false, ssm_out_gdn_v_perm = false;
 
         // Full Attention weights (when is_recr == false)
         const float* q_norm = nullptr;
@@ -45,12 +47,14 @@ struct Qwen35DecoderDesc {
         const uint8_t* v = nullptr;
         const uint8_t* o = nullptr;
         GGMLType q_type = GGMLType::Q8_0, k_type = GGMLType::Q8_0, v_type = GGMLType::Q8_0, o_type = GGMLType::Q8_0;
+        bool q_hadamard = false, o_hadamard = false;
 
         // SwiGLU FFN weights
         const uint8_t* gate = nullptr;
         const uint8_t* up = nullptr;
         const uint8_t* down = nullptr;
         GGMLType gate_type = GGMLType::Q8_0, up_type = GGMLType::Q8_0, down_type = GGMLType::Q8_0;
+        bool gate_hadamard = false, down_hadamard = false;
     };
 
     uint32_t n_layer = 0, n_embd = 0, n_ff = 0;
@@ -63,6 +67,12 @@ struct Qwen35DecoderDesc {
     const uint8_t* lm_head = nullptr;     // [vocab, n_embd]
     GGMLType lm_head_type = GGMLType::Q8_0;
     bool allow_prefix = false;
+    bool has_hadamard = false, lm_head_hadamard = false;
+    uint32_t hdmd_block_size = 0;
+    const float* signs_embd = nullptr;
+    const float* signs_ff = nullptr;
+    const float* signs_di = nullptr;
+    const float* signs_qdim = nullptr;
     uint32_t max_prefill_batch = 8;
     uint64_t vram_budget_cap = 0;
     std::vector<Layer> layers;
@@ -132,8 +142,13 @@ private:
         //   qkv_2kq = (attn_qkv, attn_gate) both K-quant, or unfused qkv + attn_gate;
         //   ab_fused = [ssm_alpha | ssm_beta] (when alpha_type == beta_type && (Q8_0 || KQ))
         bool gdn_all_fused = false;
+        bool qkv_z_fused = false;
         bool ab_fused = false;
-        DevMat gdn_proj_all;
+        bool alpha_panel8 = false, beta_panel8 = false;
+        bool qkv_hadamard = false, ssm_out_hadamard = false, ssm_out_gdn_v_perm = false;
+        bool q_hadamard = false, o_hadamard = false;
+        bool gate_hadamard = false, down_hadamard = false;
+        DevMat gdn_proj_all, qkv_z;
         DevMat qkv, z, ab, alpha, beta, ssm_out;
         CUdeviceptr ssm_a = 0, ssm_dt = 0, ssm_conv = 0, ssm_norm = 0;
 
@@ -151,9 +166,11 @@ private:
     Result<CUdeviceptr> upload(const void* host, size_t bytes);
     Result<void> launch(CUfunction f, unsigned grid_x, unsigned grid_y, unsigned block, void** args,
                         unsigned grid_z = 1, unsigned shared_bytes = 0);
+    Result<void> prepare_pq2_act(CUdeviceptr x, uint32_t m, uint32_t k, bool hadamard, CUdeviceptr signs,
+                                 uint32_t perm_hd = 0, uint32_t perm_nk = 0, uint32_t perm_rep = 0);
     Result<void> gemv_q8(CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, uint32_t m, uint32_t n, uint32_t k);
     Result<void> gemv_mat(CUdeviceptr x, const DevMat& w, CUdeviceptr y, uint32_t m, uint32_t n, uint32_t k,
-                          bool q8k_ready = false);
+                          bool act_ready = false, bool panel8 = true);
     Result<void> enqueue_step(uint32_t m, uint32_t logits_mode, bool long_ctx, uint32_t phase);
     Result<void> check(CUresult r, const char* what) const;
     void destroy_graphs();
@@ -167,6 +184,7 @@ private:
     uint32_t max_batch_ = kMaxBatch;
     bool ready_ = false;
     bool any_kq_ = false;
+    bool any_pq2_ = false;
     std::vector<CUdeviceptr> allocs_;
     uint64_t alloc_bytes_ = 0;
     uint64_t dispatches_ = 0;
@@ -176,6 +194,7 @@ private:
     std::vector<int32_t> layer_recr_idx_;
 
     CUdeviceptr out_norm_ = 0, inv_freq_ = 0;
+    CUdeviceptr signs_embd_ = 0, signs_ff_ = 0, signs_di_ = 0, signs_qdim_ = 0;
     DevMat lm_head_{};
     CUdeviceptr k_cache_ = 0, v_cache_ = 0;
     CUdeviceptr recr_conv_ = 0, recr_s_ = 0;
@@ -199,6 +218,8 @@ private:
     CUfunction f_kq_[3]{}, f_kq_coop1_[3]{}, f_kq_coop8_[3]{}, f_kq_gemm_[3]{}, f_kq_gemm_tc_[3]{};
     CUfunction f_kq_qkv_coop1_ = nullptr;
     CUfunction f_q8k_quant_ = nullptr, f_f16_gemv_ = nullptr, f_f16_gemm_ = nullptr;
+    CUfunction f_pq2_m1_ = nullptr, f_pq2_mb_ = nullptr, f_pq2_gemm_tc_ = nullptr;
+    CUfunction f_q8_0_quant_ = nullptr, f_fwht1024_ = nullptr, f_f32_p8_gemv_ = nullptr;
     CUfunction f_rms_ = nullptr, f_add_rms_ = nullptr, f_rms_q8k_ = nullptr, f_add_rms_q8k_ = nullptr, f_add_ = nullptr;
     CUfunction f_attn_ = nullptr, f_attn_prefill_ = nullptr, f_attn_split_ = nullptr, f_attn_comb_ = nullptr;
     CUfunction f_swiglu_ = nullptr, f_swiglu_q8k_ = nullptr, f_swiglu_split_ = nullptr, f_pack_qkv_ = nullptr;

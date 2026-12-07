@@ -1,4 +1,10 @@
 #include "gpu_cuda/qwen35_decoder.hpp"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include "core/packed_format.hpp"
 #include "kernels/kquant.hpp"
 
@@ -13,30 +19,55 @@ namespace winfer::cuda {
 
 namespace {
 
+void release_mapped_host_pages(const void* host, size_t bytes) {
+#ifdef _WIN32
+    if (!host || bytes == 0) return;
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(host, &info, sizeof(info)) && info.Type == MEM_MAPPED && info.Protect == PAGE_READONLY) {
+        (void)VirtualUnlock(const_cast<void*>(host), bytes);
+    }
+#else
+    (void)host; (void)bytes;
+#endif
+}
+
+bool is_pq2(GGMLType t) {
+    return t == GGMLType::PQ2_0 || t == GGMLType::PTQ1_0;
+}
+
 size_t mat_bytes(uint32_t rows, uint32_t cols, GGMLType t) {
     if (t == GGMLType::Q8_0) return size_t(rows) * (cols / 32u) * 34ull;
+    if (is_pq2(t)) return size_t(rows) * (cols / 128u) * 34ull;
     if (t == GGMLType::F16) return static_cast<size_t>(rowpanel8_packed_bytes(GGMLType::F16, cols, rows));
+    if (t == GGMLType::F32) return size_t(rows) * cols * 4ull;
     if (is_kquant(t)) return (size_t(rows) / 8u) * (cols / 256u) * kq_panel_sb_bytes(t);
     return 0;
 }
 
 bool valid_mat_type(uint32_t rows, uint32_t cols, GGMLType t) {
     if (t == GGMLType::Q8_0) return (cols % 32u) == 0 && rows > 0 && cols > 0;
+    if (is_pq2(t)) return (cols % 128u) == 0 && rows > 0 && cols > 0;
     if (t == GGMLType::F16) return rows > 0 && cols > 0;
     if (is_kquant(t)) return rows > 0 && cols > 0 && (rows % 8u) == 0 && (cols % 256u) == 0;
     return false;
 }
 
 bool can_fuse_q8_pair(uint32_t rows_a, GGMLType ta, uint32_t rows_b, GGMLType tb) {
-    return ta == tb && (ta == GGMLType::Q8_0 || is_kquant(ta)) && ((rows_a % 8u) == 0u) && ((rows_b % 8u) == 0u);
+    return ta == tb && (ta == GGMLType::Q8_0 || is_kquant(ta) || is_pq2(ta) || ta == GGMLType::F32) &&
+           ((rows_a % 8u) == 0u) && ((rows_b % 8u) == 0u);
 }
 
 bool can_fuse_qkv(const Qwen35DecoderDesc& d, const Qwen35DecoderDesc::Layer& hl) {
     const uint32_t q_rows = (hl.gated_q ? 2u : 1u) * d.n_head * d.head_dim;
     const uint32_t kv_rows = d.n_kv * d.head_dim;
     return hl.q_type == hl.k_type && hl.k_type == hl.v_type &&
-           (hl.q_type == GGMLType::Q8_0 || is_kquant(hl.q_type)) &&
+           (hl.q_type == GGMLType::Q8_0 || is_kquant(hl.q_type) || is_pq2(hl.q_type)) &&
            ((q_rows % 8u) == 0u) && ((kv_rows % 8u) == 0u);
+}
+
+bool can_fuse_qkv_z(const Qwen35DecoderDesc& d, const Qwen35DecoderDesc::Layer& hl) {
+    return hl.qkv_type == hl.z_type && is_pq2(hl.qkv_type) &&
+           ((d.ssm_conv_channels % 8u) == 0u) && ((d.ssm_d_inner % 8u) == 0u);
 }
 
 bool can_fuse_gdn_all(const Qwen35DecoderDesc& d, const Qwen35DecoderDesc::Layer& hl) {
@@ -92,6 +123,21 @@ bool has_any_kquant(const Qwen35DecoderDesc& d, uint32_t n_layers) {
     return false;
 }
 
+bool has_any_pq2(const Qwen35DecoderDesc& d, uint32_t n_layers) {
+    if (is_pq2(d.lm_head_type)) return true;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        const auto& L = d.layers[l];
+        if (is_pq2(L.gate_type) || is_pq2(L.up_type) || is_pq2(L.down_type)) return true;
+        if (L.is_recr) {
+            if (is_pq2(L.qkv_type) || is_pq2(L.z_type) || is_pq2(L.alpha_type) ||
+                is_pq2(L.beta_type) || is_pq2(L.ssm_out_type)) return true;
+        } else {
+            if (is_pq2(L.q_type) || is_pq2(L.k_type) || is_pq2(L.v_type) || is_pq2(L.o_type)) return true;
+        }
+    }
+    return false;
+}
+
 bool has_unfused_full_attn(const Qwen35DecoderDesc& d, uint32_t n_layers) {
     for (uint32_t l = 0; l < n_layers; ++l) {
         if (!d.layers[l].is_recr && !can_fuse_qkv(d, d.layers[l])) return true;
@@ -122,17 +168,21 @@ ScratchLayout compute_scratch_layout(const Qwen35DecoderDesc& d) {
     return s;
 }
 
-uint64_t fixed_non_layer_bytes(const Qwen35DecoderDesc& d, uint32_t max_batch, bool any_kq) {
+uint64_t fixed_non_layer_bytes(const Qwen35DecoderDesc& d, uint32_t max_batch, bool any_kq, bool any_pq2) {
     const ScratchLayout s = compute_scratch_layout(d);
-    const uint64_t E = d.n_embd, hd = d.head_dim;
+    const uint64_t E = d.n_embd, F = d.n_ff, hd = d.head_dim;
+    const uint64_t Di = d.ssm_d_inner, q_dim = uint64_t(d.n_head) * hd;
     const uint64_t split_floats = uint64_t(CudaQwen35Decoder::kAttnSplits) * d.n_head * (hd + 2ull);
     const uint64_t batch_acts = (3ull * E + s.a_elems + s.b_elems + s.c_elems + s.d_elems) * max_batch * 4ull;
     const uint64_t small_acts = (split_floats + d.vocab + CudaQwen35Decoder::kArgmaxBlocks * 2ull + 1ull) *
                                 CudaQwen35Decoder::kMaxBatch * 4ull + (d.rotary_dim / 2ull + 64ull) * 4ull;
-    const uint64_t q8k_acts = any_kq ? (uint64_t(max_batch) * s.q8k_max_k +
-                                        uint64_t(max_batch) * (s.q8k_max_k / 256ull) * 4ull)
-                                     : 0ull;
-    return mat_bytes(d.vocab, d.n_embd, d.lm_head_type) + E * 4ull + batch_acts + small_acts + q8k_acts + 8192ull;
+    const uint64_t q8_d_elems = any_pq2 ? (s.q8k_max_k / 32ull) : (s.q8k_max_k / 256ull);
+    const uint64_t q8k_acts = (any_kq || any_pq2)
+        ? (uint64_t(max_batch) * s.q8k_max_k + uint64_t(max_batch) * q8_d_elems * 4ull)
+        : 0ull;
+    const uint64_t sign_b = (d.signs_embd ? E * 4ull : 0ull) + (d.signs_ff ? F * 4ull : 0ull) +
+                            (d.signs_di ? Di * 4ull : 0ull) + (d.signs_qdim ? q_dim * 4ull : 0ull);
+    return mat_bytes(d.vocab, d.n_embd, d.lm_head_type) + E * 4ull + batch_acts + small_acts + q8k_acts + sign_b + 8192ull;
 }
 
 } // namespace
@@ -162,6 +212,12 @@ Result<void> CudaQwen35Decoder::supports(const Qwen35DecoderDesc& d) {
     }
     const uint32_t E = d.n_embd, F = d.n_ff, q_dim = d.n_head * d.head_dim, kv_dim = d.n_kv * d.head_dim;
     const uint32_t C = d.ssm_conv_channels, Di = d.ssm_d_inner, Hv = d.ssm_dt_rank;
+    if (d.has_hadamard) {
+        if (d.hdmd_block_size != 1024u || (E % 1024u) != 0u || (F % 1024u) != 0u ||
+            (Di % 1024u) != 0u || (q_dim % 1024u) != 0u) {
+            return fail("cuda q35: hadamard requires block_size=1024 and dims divisible by 1024");
+        }
+    }
     if (!valid_mat_type(d.vocab, E, d.lm_head_type)) return fail("cuda q35: unsupported lm_head format/shape");
     for (uint32_t l = 0; l < d.n_layer; ++l) {
         const auto& L = d.layers[l];
@@ -174,10 +230,14 @@ Result<void> CudaQwen35Decoder::supports(const Qwen35DecoderDesc& d) {
             if (!L.conv1d_panel8 || !L.ssm_a || !L.ssm_dt_bias || !L.ssm_conv1d || !L.ssm_norm) {
                 return fail("cuda q35: missing or unpanelled GDN weights");
             }
+            const bool a_ok = valid_mat_type(Hv, E, L.alpha_type) || (L.alpha_type == GGMLType::F32 && Hv > 0 && E > 0);
+            const bool b_ok = valid_mat_type(Hv, E, L.beta_type) || (L.beta_type == GGMLType::F32 && Hv > 0 && E > 0);
             if (!valid_mat_type(C, E, L.qkv_type) || !valid_mat_type(Di, E, L.z_type) ||
-                !valid_mat_type(Hv, E, L.alpha_type) || !valid_mat_type(Hv, E, L.beta_type) ||
-                !valid_mat_type(E, Di, L.ssm_out_type)) {
+                !a_ok || !b_ok || !valid_mat_type(E, Di, L.ssm_out_type)) {
                 return fail("cuda q35: unsupported GDN matrix format/shape");
+            }
+            if (L.ssm_out_gdn_v_perm && (Hv % d.ssm_n_group) != 0u) {
+                return fail("cuda q35: invalid GDN V perm dimensions");
             }
         } else {
             if (!L.q_norm || !L.k_norm) return fail("cuda q35: missing Q/K norm");
@@ -194,7 +254,7 @@ Result<void> CudaQwen35Decoder::supports(const Qwen35DecoderDesc& d) {
 uint64_t CudaQwen35Decoder::vram_bytes(const Qwen35DecoderDesc& d) {
     if (d.layers.size() != d.n_layer) return 0;
     const uint32_t mb = std::max<uint32_t>(kMaxBatch, d.max_prefill_batch);
-    uint64_t sum = fixed_non_layer_bytes(d, mb, has_any_kquant(d, d.n_layer));
+    uint64_t sum = fixed_non_layer_bytes(d, mb, has_any_kquant(d, d.n_layer), has_any_pq2(d, d.n_layer));
     for (uint32_t l = 0; l < d.n_layer; ++l) sum += layer_weight_and_state_bytes(d, l);
     return sum;
 }
@@ -209,7 +269,7 @@ uint32_t CudaQwen35Decoder::plan_prefix(CudaBackend& be, const Qwen35DecoderDesc
     if (d.vram_budget_cap > 0 && d.vram_budget_cap < usable) usable = d.vram_budget_cap;
 
     const uint32_t mb = std::max<uint32_t>(kMaxBatch, d.max_prefill_batch);
-    const uint64_t fixed = fixed_non_layer_bytes(d, mb, has_any_kquant(d, d.n_layer));
+    const uint64_t fixed = fixed_non_layer_bytes(d, mb, has_any_kquant(d, d.n_layer), has_any_pq2(d, d.n_layer));
     if (fixed > usable) return 0;
     uint64_t rem = usable - fixed;
     uint32_t ng = 0;
@@ -257,6 +317,7 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
     }
     if (n_gpu_ == 0) return fail("cuda q35: not enough VRAM for prefix + head");
     any_kq_ = has_any_kquant(d, n_gpu_);
+    any_pq2_ = has_any_pq2(d, n_gpu_);
 
     auto ok = [&]() -> Result<void> {
         for (const char* nm : {"q8p8_gemv", "q8p8_gemv_coop1", "q8p8_gemv_coop4", "q8p8_gemm",
@@ -265,6 +326,7 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
                                "q4k_gemv_coop8", "q5k_gemv_coop8", "q6k_gemv_coop8", "kq_gemv_qkv_coop1",
                                "q4k_gemm", "q5k_gemm", "q6k_gemm",
                                "quantize_q8k_f32", "f16_gemv_coop1", "f16_gemm",
+                               "quantize_q8_0_f32", "fwht1024_q8_0", "pq2_gemv_coop1_m1", "pq2_gemv_coop1_mb", "f32_p8_gemv",
                                "rmsnorm_f32", "add_rmsnorm_f32", "rmsnorm_q8k_f32", "add_rmsnorm_q8k_f32",
                                "add_f32", "pack_qkv_rows",
                                "attn_combine", "swiglu_f32", "swiglu_q8k_f32", "swiglu_split_f32",
@@ -295,6 +357,11 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
             else if (!std::strcmp(nm, "quantize_q8k_f32")) f_q8k_quant_ = fn;
             else if (!std::strcmp(nm, "f16_gemv_coop1")) f_f16_gemv_ = fn;
             else if (!std::strcmp(nm, "f16_gemm")) f_f16_gemm_ = fn;
+            else if (!std::strcmp(nm, "quantize_q8_0_f32")) f_q8_0_quant_ = fn;
+            else if (!std::strcmp(nm, "fwht1024_q8_0")) f_fwht1024_ = fn;
+            else if (!std::strcmp(nm, "pq2_gemv_coop1_m1")) f_pq2_m1_ = fn;
+            else if (!std::strcmp(nm, "pq2_gemv_coop1_mb")) f_pq2_mb_ = fn;
+            else if (!std::strcmp(nm, "f32_p8_gemv")) f_f32_p8_gemv_ = fn;
             else if (!std::strcmp(nm, "rmsnorm_f32")) f_rms_ = fn;
             else if (!std::strcmp(nm, "add_rmsnorm_f32")) f_add_rms_ = fn;
             else if (!std::strcmp(nm, "rmsnorm_q8k_f32")) f_rms_q8k_ = fn;
@@ -322,6 +389,7 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
                 if (f) f_kq_gemm_tc_[i] = *f;
             }
             if (auto fq = be.function("q8p8_gemm_tc")) f_gemm_tc_ = *fq;
+            if (auto fp = be.function("pq2_gemm_tc")) f_pq2_gemm_tc_ = *fp;
         }
         char an[48], ap[48];
         std::snprintf(an, sizeof(an), "attn_decode_hd%u", d.head_dim);
@@ -351,6 +419,10 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
         }
         p = upload(d.lm_head, mat_bytes(d.vocab, E, d.lm_head_type)); if (!p) return p.error();
         lm_head_ = {*p, d.lm_head_type};
+        if (d.signs_embd) { p = upload(d.signs_embd, E * 4ull); if (!p) return p.error(); signs_embd_ = *p; }
+        if (d.signs_ff) { p = upload(d.signs_ff, F * 4ull); if (!p) return p.error(); signs_ff_ = *p; }
+        if (d.signs_di) { p = upload(d.signs_di, Di * 4ull); if (!p) return p.error(); signs_di_ = *p; }
+        if (d.signs_qdim) { p = upload(d.signs_qdim, q_dim * 4ull); if (!p) return p.error(); signs_qdim_ = *p; }
 
         const size_t mb = max_batch_;
         p = alloc(mb * E * 4ull); if (!p) return p.error(); hidden_ = *p;
@@ -367,9 +439,10 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
         p = alloc(size_t(kMaxBatch) * kArgmaxBlocks * 4ull); if (!p) return p.error(); argmax_val_ = *p;
         p = alloc(size_t(kMaxBatch) * kArgmaxBlocks * 4ull); if (!p) return p.error(); argmax_idx_ = *p;
         p = alloc(size_t(kMaxBatch) * 4ull); if (!p) return p.error(); argmax_out_ = *p;
-        if (any_kq_) {
+        if (any_kq_ || any_pq2_) {
             p = alloc(mb * sl.q8k_max_k); if (!p) return p.error(); q8k_x_ = *p;
-            p = alloc(mb * (sl.q8k_max_k / 256ull) * 4ull); if (!p) return p.error(); q8k_d_ = *p;
+            const size_t qd_elems = any_pq2_ ? (sl.q8k_max_k / 32ull) : (sl.q8k_max_k / 256ull);
+            p = alloc(mb * qd_elems * 4ull); if (!p) return p.error(); q8k_d_ = *p;
         }
 
         layer_kv_idx_.assign(n_gpu_, -1);
@@ -409,6 +482,15 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
             DevLayer& dl = layers_[l];
             dl.is_recr = sl_d.is_recr;
             dl.gated_q = sl_d.gated_q;
+            dl.alpha_panel8 = sl_d.alpha_panel8;
+            dl.beta_panel8 = sl_d.beta_panel8;
+            dl.qkv_hadamard = sl_d.qkv_hadamard;
+            dl.ssm_out_hadamard = sl_d.ssm_out_hadamard;
+            dl.ssm_out_gdn_v_perm = sl_d.ssm_out_gdn_v_perm;
+            dl.q_hadamard = sl_d.q_hadamard;
+            dl.o_hadamard = sl_d.o_hadamard;
+            dl.gate_hadamard = sl_d.gate_hadamard;
+            dl.down_hadamard = sl_d.down_hadamard;
 
             p = upload(sl_d.attn_norm, E * 4ull); if (!p) return p.error(); dl.attn_norm = *p;
             p = upload(sl_d.ffn_norm, E * 4ull); if (!p) return p.error(); dl.ffn_norm = *p;
@@ -427,9 +509,15 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
                     if (auto r = check(api_->cuMemcpyHtoDAsync(*pa + qkv_b + z_b + a_b, sl_d.ssm_beta, b_b, be.stream()), "up gdn b"); !r) return r;
                     dl.gdn_proj_all = {*pa, sl_d.qkv_type};
                 } else {
-                    p = upload(sl_d.attn_qkv, qkv_b); if (!p) return p.error(); dl.qkv = {*p, sl_d.qkv_type};
-                    p = upload(sl_d.attn_gate, z_b); if (!p) return p.error(); dl.z = {*p, sl_d.z_type};
-                    if (can_fuse_q8_pair(Hv, sl_d.alpha_type, Hv, sl_d.beta_type)) {
+                    if (can_fuse_qkv_z(d, sl_d)) {
+                        dl.qkv_z_fused = true;
+                        p = upload_pair(sl_d.attn_qkv, qkv_b, sl_d.attn_gate, z_b); if (!p) return p.error();
+                        dl.qkv_z = {*p, sl_d.qkv_type};
+                    } else {
+                        p = upload(sl_d.attn_qkv, qkv_b); if (!p) return p.error(); dl.qkv = {*p, sl_d.qkv_type};
+                        p = upload(sl_d.attn_gate, z_b); if (!p) return p.error(); dl.z = {*p, sl_d.z_type};
+                    }
+                    if (can_fuse_q8_pair(Hv, sl_d.alpha_type, Hv, sl_d.beta_type) && sl_d.alpha_panel8 == sl_d.beta_panel8) {
                         dl.ab_fused = true;
                         p = upload_pair(sl_d.ssm_alpha, a_b, sl_d.ssm_beta, b_b); if (!p) return p.error();
                         dl.ab = {*p, sl_d.alpha_type};
@@ -487,6 +575,26 @@ Result<void> CudaQwen35Decoder::init(CudaBackend& be, const Qwen35DecoderDesc& d
         host_logits_ = host_x_ + size_t(max_batch_) * E;
 
         if (auto r = check(api_->cuStreamSynchronize(be.stream()), "init sync"); !r) return r;
+        release_mapped_host_pages(d.lm_head, mat_bytes(d.vocab, E, d.lm_head_type));
+        for (uint32_t l = 0; l < n_gpu_; ++l) {
+            const auto& sl_d = d.layers[l];
+            release_mapped_host_pages(sl_d.gate, mat_bytes(F, E, sl_d.gate_type));
+            release_mapped_host_pages(sl_d.up, mat_bytes(F, E, sl_d.up_type));
+            release_mapped_host_pages(sl_d.down, mat_bytes(E, F, sl_d.down_type));
+            if (sl_d.is_recr) {
+                release_mapped_host_pages(sl_d.attn_qkv, mat_bytes(C, E, sl_d.qkv_type));
+                release_mapped_host_pages(sl_d.attn_gate, mat_bytes(Di, E, sl_d.z_type));
+                release_mapped_host_pages(sl_d.ssm_alpha, mat_bytes(Hv, E, sl_d.alpha_type));
+                release_mapped_host_pages(sl_d.ssm_beta, mat_bytes(Hv, E, sl_d.beta_type));
+                release_mapped_host_pages(sl_d.ssm_out, mat_bytes(E, Di, sl_d.ssm_out_type));
+            } else {
+                const uint32_t q_rows = sl_d.gated_q ? 2u * q_dim : q_dim;
+                release_mapped_host_pages(sl_d.q, mat_bytes(q_rows, E, sl_d.q_type));
+                release_mapped_host_pages(sl_d.k, mat_bytes(kv_dim, E, sl_d.k_type));
+                release_mapped_host_pages(sl_d.v, mat_bytes(kv_dim, E, sl_d.v_type));
+                release_mapped_host_pages(sl_d.o, mat_bytes(E, q_dim, sl_d.o_type));
+            }
+        }
         return {};
     }();
     if (!ok) {
@@ -594,7 +702,9 @@ void CudaQwen35Decoder::shutdown() {
     layer_kv_idx_.clear();
     layer_recr_idx_.clear();
     k_cache_ = v_cache_ = recr_conv_ = recr_s_ = 0;
+    signs_embd_ = signs_ff_ = signs_di_ = signs_qdim_ = 0;
     n_gpu_ = n_gpu_kv_ = n_gpu_recr_ = 0;
+    any_kq_ = any_pq2_ = false;
     dispatches_ = 0;
     ready_ = false;
 }
@@ -637,11 +747,27 @@ Result<void> CudaQwen35Decoder::gemv_q8(CUdeviceptr x, CUdeviceptr w, CUdevicept
     return {};
 }
 
+Result<void> CudaQwen35Decoder::prepare_pq2_act(CUdeviceptr x, uint32_t m, uint32_t k, bool hadamard, CUdeviceptr signs,
+                                             uint32_t perm_hd, uint32_t perm_nk, uint32_t perm_rep) {
+    if (hadamard) {
+        CUdeviceptr opt_f32 = 0;
+        void* args[] = {&x, &signs, &opt_f32, &q8k_x_, &q8k_d_, &k, &perm_hd, &perm_nk, &perm_rep};
+        return launch(f_fwht1024_, k >> 10, m, 512, args);
+    }
+    void* args[] = {&x, &q8k_x_, &q8k_d_, &k};
+    return launch(f_q8_0_quant_, k >> 5, m, 32, args);
+}
+
 Result<void> CudaQwen35Decoder::gemv_mat(CUdeviceptr x, const DevMat& w, CUdeviceptr y, uint32_t m, uint32_t n, uint32_t k,
-                                         bool q8k_ready) {
+                                         bool act_ready, bool panel8) {
     if (w.type == GGMLType::Q8_0) return gemv_q8(x, w.ptr, y, m, n, k);
     const unsigned panels = (n + 7u) / 8u;
     CUdeviceptr wp = w.ptr;
+    if (w.type == GGMLType::F32) {
+        uint32_t p8 = panel8 ? 1u : 0u;
+        void* args[] = {&x, &wp, &y, &m, &n, &k, &p8};
+        return launch(f_f32_p8_gemv_, panels, (m + 7u) / 8u, 128, args);
+    }
     if (w.type == GGMLType::F16) {
         if (m == 1u) {
             void* args[] = {&x, &wp, &y, &n, &k};
@@ -650,7 +776,22 @@ Result<void> CudaQwen35Decoder::gemv_mat(CUdeviceptr x, const DevMat& w, CUdevic
         void* args[] = {&x, &wp, &y, &m, &n, &k};
         return launch(f_f16_gemm_, panels, m, 128, args);
     }
-    if (!q8k_ready) {
+    if (is_pq2(w.type)) {
+        if (!act_ready) {
+            if (auto r = prepare_pq2_act(x, m, k, false, 0); !r) return r;
+        }
+        if (m == 1u) {
+            void* args[] = {&q8k_x_, &q8k_d_, &wp, &y, &n, &k};
+            return launch(f_pq2_m1_, panels, 1, 128, args);
+        }
+        if (m > kMaxBatch && f_pq2_gemm_tc_) {
+            void* args[] = {&q8k_x_, &q8k_d_, &wp, &y, &m, &n, &k};
+            return launch(f_pq2_gemm_tc_, (panels + 7u) / 8u, (m + 63u) / 64u, 256, args);
+        }
+        void* args[] = {&q8k_x_, &q8k_d_, &wp, &y, &m, &n, &k};
+        return launch(f_pq2_mb_, panels, (m + 3u) / 4u, 128, args);
+    }
+    if (!act_ready) {
         void* qargs[] = {&x, &q8k_x_, &q8k_d_, &k};
         if (auto r = launch(f_q8k_quant_, k / 256u, m, 32, qargs); !r) return r;
     }
@@ -685,7 +826,7 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
     const unsigned norm_threads = ((E & 3u) == 0u) ? ((E >= 1024u) ? 256u : (((E >> 2) + 31u) / 32u) * 32u)
                                                      : (E >= 1024u ? 1024u : ((E + 31u) / 32u) * 32u);
 
-    const bool prof_now = prof_enabled_ && ((phase == 0u && m == 1u) || (phase == 1u && m > kMaxBatch));
+    const bool prof_now = prof_enabled_ && (m == 1u || (phase == 1u && m > kMaxBatch));
     size_t pool_idx = 0;
     auto mark = [&](int cat) {
         if (!prof_now) return;
@@ -711,7 +852,7 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                 need_f32 = !need_q8k;
             } else {
                 need_q8k = is_kquant(L.qkv.type) || is_kquant(L.z.type);
-                need_f32 = !is_kquant(L.qkv.type) || !is_kquant(L.z.type);
+                need_f32 = L.qkv_z_fused ? true : (!is_kquant(L.qkv.type) || !is_kquant(L.z.type));
                 if (L.ab_fused) {
                     need_q8k |= is_kquant(L.ab.type);
                     need_f32 |= !is_kquant(L.ab.type);
@@ -740,6 +881,7 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
     };
 
     bool x_q8k_ready = false;
+    bool x_pq2_ready = false;
     if (phase == 0u || phase == 1u) {
         mark(0);
         if (m <= kMaxBatch) {
@@ -776,7 +918,16 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                     beta_in = alpha_in + size_t(Hv) * 4;
                     qkv_stride = z_stride = ab_stride = tot;
                 } else {
-                    if (m == 1u && is_kquant(L.qkv.type) && is_kquant(L.z.type)) {
+                    if (L.qkv_z_fused) {
+                        if (!x_pq2_ready) {
+                            if (auto r = prepare_pq2_act(xn_, m, E, L.qkv_hadamard, signs_embd_); !r) return r;
+                            x_pq2_ready = true;
+                        }
+                        if (auto r = gemv_mat(xn_, L.qkv_z, buf_a_, m, C + Di, E, true); !r) return r;
+                        qkv_in = buf_a_;
+                        z_in = buf_a_ + size_t(C) * 4;
+                        qkv_stride = z_stride = C + Di;
+                    } else if (m == 1u && is_kquant(L.qkv.type) && is_kquant(L.z.type)) {
                         if (!x_q8k_ready) {
                             void* qargs[] = {&xn_, &q8k_x_, &q8k_d_, &E};
                             if (auto r = launch(f_q8k_quant_, E / 256u, 1, 32, qargs); !r) return r;
@@ -791,10 +942,20 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                         qkv_stride = C + Di;
                         z_stride = C + Di;
                     } else {
-                        if (auto r = gemv_mat(xn_, L.qkv, buf_a_, m, C, E, x_q8k_ready); !r) return r;
+                        if (is_pq2(L.qkv.type) && !x_pq2_ready) {
+                            if (auto r = prepare_pq2_act(xn_, m, E, L.qkv_hadamard, signs_embd_); !r) return r;
+                            x_pq2_ready = true;
+                        }
+                        const bool qkv_rdy = is_pq2(L.qkv.type) ? x_pq2_ready : x_q8k_ready;
+                        if (auto r = gemv_mat(xn_, L.qkv, buf_a_, m, C, E, qkv_rdy); !r) return r;
                         if (is_kquant(L.qkv.type)) x_q8k_ready = true;
                         CUdeviceptr zp = buf_a_ + size_t(m) * C * 4;
-                        if (auto r = gemv_mat(xn_, L.z, zp, m, Di, E, x_q8k_ready); !r) return r;
+                        if (is_pq2(L.z.type) && !x_pq2_ready) {
+                            if (auto r = prepare_pq2_act(xn_, m, E, L.qkv_hadamard, signs_embd_); !r) return r;
+                            x_pq2_ready = true;
+                        }
+                        const bool z_rdy = is_pq2(L.z.type) ? x_pq2_ready : x_q8k_ready;
+                        if (auto r = gemv_mat(xn_, L.z, zp, m, Di, E, z_rdy); !r) return r;
                         if (is_kquant(L.z.type)) x_q8k_ready = true;
                         qkv_in = buf_a_;
                         z_in = zp;
@@ -802,14 +963,14 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                         z_stride = Di;
                     }
                     if (L.ab_fused) {
-                        if (auto r = gemv_mat(xn_, L.ab, buf_d_, m, 2u * Hv, E, x_q8k_ready); !r) return r;
+                        if (auto r = gemv_mat(xn_, L.ab, buf_d_, m, 2u * Hv, E, x_q8k_ready, L.alpha_panel8); !r) return r;
                         alpha_in = buf_d_;
                         beta_in = buf_d_ + size_t(Hv) * 4;
                         ab_stride = 2u * Hv;
                     } else {
-                        if (auto r = gemv_mat(xn_, L.alpha, buf_d_, m, Hv, E, x_q8k_ready); !r) return r;
+                        if (auto r = gemv_mat(xn_, L.alpha, buf_d_, m, Hv, E, x_q8k_ready, L.alpha_panel8); !r) return r;
                         CUdeviceptr bp = buf_d_ + size_t(m) * Hv * 4;
-                        if (auto r = gemv_mat(xn_, L.beta, bp, m, Hv, E, x_q8k_ready); !r) return r;
+                        if (auto r = gemv_mat(xn_, L.beta, bp, m, Hv, E, x_q8k_ready, L.beta_panel8); !r) return r;
                         alpha_in = buf_d_;
                         beta_in = bp;
                         ab_stride = Hv;
@@ -835,19 +996,26 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                     if (auto r = launch(f_gdn_step_, Hv, 8, 256, gargs, 1, gdn_smem); !r) return r;
                 }
                 mark(3);
-                bool ssm_q8k = false;
+                bool ssm_act_ready = false;
                 CUdeviceptr snw = L.ssm_norm;
                 if (is_kquant(L.ssm_out.type) && (Di & 255u) == 0u && (Hv & 1u) == 0u) {
                     CUdeviceptr opt_y = 0;
                     void* nargs[] = {&buf_c_, &z_in, &snw, &opt_y, &q8k_x_, &q8k_d_, &Di, &z_stride, &eps};
                     if (auto r = launch(f_gdn_norm_q8k_, Hv / 2u, m, 256, nargs); !r) return r;
-                    ssm_q8k = true;
+                    ssm_act_ready = true;
                 } else {
                     void* nargs[] = {&buf_c_, &z_in, &snw, &Di, &z_stride, &eps};
                     if (auto r = launch(f_gdn_norm_, Hv, m, 128, nargs); !r) return r;
+                    if (is_pq2(L.ssm_out.type)) {
+                        const uint32_t phd = L.ssm_out_gdn_v_perm ? S : 0u;
+                        const uint32_t pnk = L.ssm_out_gdn_v_perm ? Hk : 0u;
+                        const uint32_t prep = L.ssm_out_gdn_v_perm ? (Hv / Hk) : 0u;
+                        if (auto r = prepare_pq2_act(buf_c_, m, Di, L.ssm_out_hadamard, signs_di_, phd, pnk, prep); !r) return r;
+                        ssm_act_ready = true;
+                    }
                 }
                 mark(4);
-                if (auto r = gemv_mat(buf_c_, L.ssm_out, proj_, m, E, Di, ssm_q8k); !r) return r;
+                if (auto r = gemv_mat(buf_c_, L.ssm_out, proj_, m, E, Di, ssm_act_ready); !r) return r;
                 mark(5);
             } else {
                 uint32_t q_rows = L.gated_q ? 2u * q_dim : q_dim;
@@ -855,7 +1023,15 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                 uint32_t q_rot_stride = q_dim + 2u * kv_dim;
                 CUdeviceptr qkv_src = buf_a_;
                 if (L.qkv_fused) {
-                    if (auto r = gemv_mat(xn_, L.qkv_attn, buf_a_, m, qkv_tot, E, x_q8k_ready); !r) return r;
+                    bool qkv_ready = x_q8k_ready;
+                    if (is_pq2(L.qkv_attn.type)) {
+                        if (!x_pq2_ready) {
+                            if (auto r = prepare_pq2_act(xn_, m, E, L.q_hadamard, signs_embd_); !r) return r;
+                            x_pq2_ready = true;
+                        }
+                        qkv_ready = x_pq2_ready;
+                    }
+                    if (auto r = gemv_mat(xn_, L.qkv_attn, buf_a_, m, qkv_tot, E, qkv_ready); !r) return r;
                 } else if (m == 1u && is_kquant(L.q.type) && is_kquant(L.k.type) && is_kquant(L.v.type)) {
                     if (!x_q8k_ready) {
                         void* qargs[] = {&xn_, &q8k_x_, &q8k_d_, &E};
@@ -873,11 +1049,15 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                         if (auto r = launch(f_q8k_quant_, E / 256u, m, 32, qargs); !r) return r;
                         kq_done = true;
                     }
+                    if ((is_pq2(L.q.type) || is_pq2(L.k.type) || is_pq2(L.v.type)) && !x_pq2_ready) {
+                        if (auto r = prepare_pq2_act(xn_, m, E, L.q_hadamard, signs_embd_); !r) return r;
+                        x_pq2_ready = true;
+                    }
                     CUdeviceptr k_ptr = buf_a_ + size_t(m) * q_rows * 4;
                     CUdeviceptr v_ptr = k_ptr + size_t(m) * kv_dim * 4;
-                    if (auto r = gemv_mat(xn_, L.q, buf_a_, m, q_rows, E, kq_done); !r) return r;
-                    if (auto r = gemv_mat(xn_, L.k, k_ptr, m, kv_dim, E, kq_done); !r) return r;
-                    if (auto r = gemv_mat(xn_, L.v, v_ptr, m, kv_dim, E, kq_done); !r) return r;
+                    if (auto r = gemv_mat(xn_, L.q, buf_a_, m, q_rows, E, is_pq2(L.q.type) ? x_pq2_ready : kq_done); !r) return r;
+                    if (auto r = gemv_mat(xn_, L.k, k_ptr, m, kv_dim, E, is_pq2(L.k.type) ? x_pq2_ready : kq_done); !r) return r;
+                    if (auto r = gemv_mat(xn_, L.v, v_ptr, m, kv_dim, E, is_pq2(L.v.type) ? x_pq2_ready : kq_done); !r) return r;
                     if (m > 1u) {
                         uint32_t m_arg = m, qv = q_rows, kvv = kv_dim;
                         void* pargs[] = {&buf_a_, &buf_d_, &m_arg, &qv, &kvv};
@@ -916,21 +1096,25 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                 }
                 mark(7);
 
-                bool o_q8k = false;
+                bool o_act_ready = false;
                 if (L.gated_q) {
                     if (is_kquant(L.o.type) && (q_dim & 255u) == 0u) {
                         CUdeviceptr opt_y = 0;
                         void* gargs[] = {&buf_c_, &gate_out, &opt_y, &q8k_x_, &q8k_d_, &q_dim};
                         if (auto r = launch(f_mul_sig_q8k_, q_dim >> 8, m, 32, gargs); !r) return r;
-                        o_q8k = true;
+                        o_act_ready = true;
                     } else {
                         uint32_t tot_o = m * q_dim;
                         void* gargs[] = {&buf_c_, &gate_out, &tot_o};
                         if (auto r = launch(f_mul_sig_, (tot_o + 255u) / 256u, 1, 256, gargs); !r) return r;
                     }
                 }
+                if (!o_act_ready && is_pq2(L.o.type)) {
+                    if (auto r = prepare_pq2_act(buf_c_, m, q_dim, L.o_hadamard, signs_qdim_); !r) return r;
+                    o_act_ready = true;
+                }
                 mark(8);
-                if (auto r = gemv_mat(buf_c_, L.o, proj_, m, E, q_dim, o_q8k); !r) return r;
+                if (auto r = gemv_mat(buf_c_, L.o, proj_, m, E, q_dim, o_act_ready); !r) return r;
                 mark(9);
             }
 
@@ -950,7 +1134,12 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
             }
             mark(10);
             if (L.gu_fused) {
-                if (auto r = gemv_mat(xn_, L.gate_up, buf_a_, m, 2u * F, E, gu_q8k_ready); !r) return r;
+                bool gu_ready = gu_q8k_ready;
+                if (is_pq2(L.gate_up.type)) {
+                    if (auto r = prepare_pq2_act(xn_, m, E, L.gate_hadamard, signs_embd_); !r) return r;
+                    gu_ready = true;
+                }
+                if (auto r = gemv_mat(xn_, L.gate_up, buf_a_, m, 2u * F, E, gu_ready); !r) return r;
             } else {
                 bool kq_done = gu_q8k_ready;
                 if (!kq_done && layer_gu_need_q8k(l)) {
@@ -958,16 +1147,21 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                     if (auto r = launch(f_q8k_quant_, E / 256u, m, 32, qargs); !r) return r;
                     kq_done = true;
                 }
-                if (auto r = gemv_mat(xn_, L.gate, buf_a_, m, F, E, kq_done); !r) return r;
+                bool pq2_done = false;
+                if (is_pq2(L.gate.type) || is_pq2(L.up.type)) {
+                    if (auto r = prepare_pq2_act(xn_, m, E, L.gate_hadamard, signs_embd_); !r) return r;
+                    pq2_done = true;
+                }
+                if (auto r = gemv_mat(xn_, L.gate, buf_a_, m, F, E, is_pq2(L.gate.type) ? pq2_done : kq_done); !r) return r;
                 CUdeviceptr up_ptr = buf_a_ + size_t(m) * F * 4;
-                if (auto r = gemv_mat(xn_, L.up, up_ptr, m, F, E, kq_done); !r) return r;
+                if (auto r = gemv_mat(xn_, L.up, up_ptr, m, F, E, is_pq2(L.up.type) ? pq2_done : kq_done); !r) return r;
             }
             mark(11);
-            bool down_q8k_ready = false;
+            bool down_act_ready = false;
             if (m == 1u && L.gu_fused && is_kquant(L.down.type) && (F & 255u) == 0u) {
                 void* args[] = {&buf_a_, &q8k_x_, &q8k_d_, &F};
                 if (auto r = launch(f_swiglu_q8k_, F >> 8, 1, 256, args); !r) return r;
-                down_q8k_ready = true;
+                down_act_ready = true;
             } else if (L.gu_fused || m == 1u) {
                 void* args[] = {&buf_a_, &buf_b_, &F};
                 if (auto r = launch(f_swiglu_, (F + 255u) / 256u, m, 256, args); !r) return r;
@@ -976,11 +1170,16 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                 void* args[] = {&buf_a_, &up_ptr, &buf_b_, &F};
                 if (auto r = launch(f_swiglu_split_, (F + 255u) / 256u, m, 256, args); !r) return r;
             }
+            if (!down_act_ready && is_pq2(L.down.type)) {
+                if (auto r = prepare_pq2_act(buf_b_, m, F, L.down_hadamard, signs_ff_); !r) return r;
+                down_act_ready = true;
+            }
             mark(12);
-            if (auto r = gemv_mat(buf_b_, L.down, proj_, m, E, F, down_q8k_ready); !r) return r;
+            if (auto r = gemv_mat(buf_b_, L.down, proj_, m, E, F, down_act_ready); !r) return r;
             mark(13);
 
             x_q8k_ready = false;
+            x_pq2_ready = false;
             if (l + 1u < n_gpu_) {
                 CUdeviceptr w = layers_[l + 1u].attn_norm;
                 bool nq = false, nf = false;
@@ -1025,7 +1224,7 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
         const bool argmax_only = (logits_mode == 3u || logits_mode == 4u);
         uint32_t lm_m = want_all ? m : 1u;
         CUdeviceptr lm_x = xn_;
-        bool lm_q8k_ready = (phase == 0u) && x_q8k_ready;
+        bool lm_act_ready = (phase == 0u) && x_q8k_ready;
         if (phase == 2u) {
             if (auto r = check(api_->cuMemcpyHtoDAsync(hidden_, host_x_, size_t(lm_m) * E * 4, st), "ul head x"); !r) return r;
             CUdeviceptr onw = out_norm_;
@@ -1033,16 +1232,20 @@ Result<void> CudaQwen35Decoder::enqueue_step(uint32_t m, uint32_t logits_mode, b
                 CUdeviceptr yp = CUdeviceptr(0);
                 void* rargs[] = {&hidden_, &onw, &yp, &q8k_x_, &q8k_d_, &E, &eps};
                 if (auto r = launch(f_rms_q8k_, 1, 1, 256, rargs); !r) return r;
-                lm_q8k_ready = true;
+                lm_act_ready = true;
             } else {
                 void* rargs[] = {&hidden_, &onw, &xn_, &E, &eps};
                 if (auto r = launch(f_rms_, 1, lm_m, norm_threads, rargs); !r) return r;
             }
         } else {
             lm_x = want_all ? xn_ : (xn_ + size_t(m - 1u) * E * 4);
-            if (want_all) lm_q8k_ready = false;
+            if (want_all) lm_act_ready = false;
         }
-        if (auto r = gemv_mat(lm_x, lm_head_, logits_, lm_m, d_.vocab, E, lm_q8k_ready); !r) return r;
+        if (is_pq2(lm_head_.type)) {
+            if (auto r = prepare_pq2_act(lm_x, lm_m, E, d_.lm_head_hadamard, signs_embd_); !r) return r;
+            lm_act_ready = true;
+        }
+        if (auto r = gemv_mat(lm_x, lm_head_, logits_, lm_m, d_.vocab, E, lm_act_ready); !r) return r;
         if (argmax_only) {
             uint32_t v = d_.vocab, nb = kArgmaxBlocks;
             void* a1[] = {&logits_, &argmax_val_, &argmax_idx_, &v, &nb};
@@ -1154,6 +1357,7 @@ Result<void> CudaQwen35Decoder::step_prefix(const float* x, uint32_t n_tokens, u
         if (auto r = enqueue_step(n_tokens, 0u, long_ctx, 1u); !r) return r;
     }
     if (auto r = check(api_->cuStreamSynchronize(st), "step_prefix sync"); !r) return r;
+    if (prof_enabled_ && n_tokens == 1u) flush_prof(prof_dec_);
     std::memcpy(out_hidden, host_x_, x_bytes);
     return {};
 }
@@ -1226,6 +1430,7 @@ Result<void> CudaQwen35Decoder::step_head(const float* hidden, uint32_t n_tokens
         if (auto r = enqueue_step(n_tokens, lm, false, 2u); !r) return r;
     }
     if (auto r = check(api_->cuStreamSynchronize(st), "step_head sync"); !r) return r;
+    if (prof_enabled_ && n_tokens == 1u) flush_prof(prof_dec_);
     if (out_argmax) {
         for (uint32_t i = 0; i < lm_m; ++i) out_argmax[i] = host_argmax_[i];
     } else if (logits) {

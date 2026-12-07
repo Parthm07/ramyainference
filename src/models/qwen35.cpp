@@ -862,7 +862,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                                    is_kquant(output_w_.type) && cfg.mem_mode == Qwen35MemMode::HybridMap;
     // Dense Qwen3 / hybrid Qwen3.5 whole-model / prefix-VRAM CUDA decoder (active in --gpu auto and --gpu cuda).
     const bool cuda_common_ok = (cfg.gpu_mode == vk::GpuMode::Auto || cfg.gpu_mode == vk::GpuMode::Cuda) &&
-                                !cfg_.moe && !cfg_.has_hadamard && !use_mtp && !loop_ && !cuda_kq_placement &&
+                                !cfg_.moe && !use_mtp && !loop_ && !cuda_kq_placement &&
                                 cfg.mem_mode != Qwen35MemMode::HybridMap &&
                                 cfg.mem_mode != Qwen35MemMode::StreamIoRing;
     const bool cuda_dense_dec_try = cuda_common_ok && cfg_.arch == "qwen3" && !cfg_.tied_embeddings &&
@@ -962,6 +962,13 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             q35_plan.lm_head = dummy_b;
             q35_plan.lm_head_type = cfg_.tied_embeddings ? token_embd_.type : output_w_.type;
             q35_plan.allow_prefix = true;
+            q35_plan.has_hadamard = cfg_.has_hadamard;
+            q35_plan.lm_head_hadamard = !cfg_.tied_embeddings && output_w_.hadamard;
+            q35_plan.hdmd_block_size = cfg_.hdmd_block_size;
+            q35_plan.signs_embd = signs_for(cfg_.n_embd);
+            q35_plan.signs_ff = signs_for(cfg_.n_ff);
+            q35_plan.signs_di = signs_for(cfg_.ssm_d_inner);
+            q35_plan.signs_qdim = signs_for(cfg_.n_head * cfg_.head_dim);
             const uint32_t max_c = (std::min<uint32_t>)(max_ctx, 256u);
             const uint32_t want_chunk = (std::max<uint32_t>)(8u, (std::min<uint32_t>)(cfg.prefill_chunk > 0 ? cfg.prefill_chunk : max_c, max_c));
             q35_plan.max_prefill_batch = want_chunk;
@@ -977,6 +984,9 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                 ql.attn_norm = ql.ffn_norm = dummy_f;
                 ql.gate = ql.up = ql.down = dummy_b;
                 const std::string pfx = "blk." + std::to_string(l) + ".";
+                auto has_h = [&](const char* suf) -> bool {
+                    return hdmd_weights.count(pfx + suf) > 0;
+                };
                 auto tr = [&](const char* suf, GGMLType& ot, const WpkTensor** out_wt = nullptr) -> bool {
                     const WpkTensor* wt = pf.find_tensor((pfx + suf).c_str());
                     if (!wt) return false;
@@ -985,25 +995,38 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                     return true;
                 };
                 meta_ok = tr("ffn_gate.weight", ql.gate_type) && tr("ffn_up.weight", ql.up_type) &&
-                          tr("ffn_down.weight", ql.down_type);
+                          tr("ffn_down.weight", ql.down_type) &&
+                          (has_h("ffn_gate.weight") == has_h("ffn_up.weight"));
                 if (!meta_ok) break;
+                ql.gate_hadamard = has_h("ffn_gate.weight");
+                ql.down_hadamard = has_h("ffn_down.weight");
                 if (ql.is_recr) {
-                    const WpkTensor* cwt = nullptr;
+                    const WpkTensor* cwt = nullptr, *awt = nullptr, *bwt = nullptr;
                     GGMLType ct = GGMLType::F32;
                     meta_ok = tr("attn_qkv.weight", ql.qkv_type) && tr("attn_gate.weight", ql.z_type) &&
-                              tr("ssm_alpha.weight", ql.alpha_type) && tr("ssm_beta.weight", ql.beta_type) &&
-                              tr("ssm_out.weight", ql.ssm_out_type) && tr("ssm_conv1d.weight", ct, &cwt);
+                              tr("ssm_alpha.weight", ql.alpha_type, &awt) && tr("ssm_beta.weight", ql.beta_type, &bwt) &&
+                              tr("ssm_out.weight", ql.ssm_out_type) && tr("ssm_conv1d.weight", ct, &cwt) &&
+                              (has_h("attn_qkv.weight") == has_h("attn_gate.weight"));
                     if (meta_ok) {
                         ql.conv1d_panel8 = (cwt->pack_type == P_ROWPANEL8);
+                        ql.alpha_panel8 = (awt->pack_type == P_ROWPANEL8);
+                        ql.beta_panel8 = (bwt->pack_type == P_ROWPANEL8);
+                        ql.qkv_hadamard = has_h("attn_qkv.weight");
+                        ql.ssm_out_hadamard = has_h("ssm_out.weight");
+                        ql.ssm_out_gdn_v_perm = cfg_.hdmd_gdn_v_grouped;
                         ql.ssm_a = ql.ssm_dt_bias = ql.ssm_conv1d = ql.ssm_norm = dummy_f;
                         ql.attn_qkv = ql.attn_gate = ql.ssm_alpha = ql.ssm_beta = ql.ssm_out = dummy_b;
                     }
                 } else {
                     const WpkTensor* qwt = nullptr;
                     meta_ok = tr("attn_q.weight", ql.q_type, &qwt) && tr("attn_k.weight", ql.k_type) &&
-                              tr("attn_v.weight", ql.v_type) && tr("attn_output.weight", ql.o_type);
+                              tr("attn_v.weight", ql.v_type) && tr("attn_output.weight", ql.o_type) &&
+                              (has_h("attn_q.weight") == has_h("attn_k.weight")) &&
+                              (has_h("attn_q.weight") == has_h("attn_v.weight"));
                     if (meta_ok) {
                         ql.gated_q = (qwt->shape[1] == 2ull * q_dim);
+                        ql.q_hadamard = has_h("attn_q.weight");
+                        ql.o_hadamard = has_h("attn_output.weight");
                         ql.q_norm = ql.k_norm = dummy_f;
                         ql.q = ql.k = ql.v = ql.o = dummy_b;
                     }
@@ -1815,7 +1838,7 @@ void Qwen35Model::run_gdn_layer(uint32_t il, size_t M, bool deferred_verify, con
         }
     };
     if (pool_.num_threads() > 1) {
-        pool_.parallel_for_dynamic(Hv, 2, gdn_work, true, 1, 8);
+        pool_.parallel_for_dynamic(Hv, 2, gdn_work, M >= 16, 1, 8);
     } else {
         gdn_work(0, Hv, 0);
     }
@@ -2616,14 +2639,31 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     if (cuda_q35_dec_ && cuda_q35_dec_->ready() && !capture_h) {
         auto run_cpu_tail = [&](size_t mc, uint32_t pcur) -> Result<void> {
             for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer; ++il) {
+                const double tl0 = prof ? qpc_now_ms(qpf) : 0.0;
+                const double ta0 = tl0;
                 if (layers_[il].is_recr) {
                     run_gdn_layer(il, mc, false, nullptr, nullptr, nullptr, nullptr);
+                    if (prof) timing_.decode_gdn_ms += qpc_now_ms(qpf) - ta0;
                 } else {
                     rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(layers_[il].attn_norm.ptr),
                                       norm_buf_.data(), mc, E, cfg_.rms_eps);
                     run_full_attn_layer(il, mc, pcur, false);
+                    if (prof) timing_.decode_attn_ms += qpc_now_ms(qpf) - ta0;
                 }
+                const double tf0 = prof ? qpc_now_ms(qpf) : 0.0;
                 if (auto fr = run_ffn_layer(il, mc); !fr) return fr;
+                if (prof) {
+                    const double dt_now = qpc_now_ms(qpf);
+                    timing_.decode_ffn_ms += dt_now - tf0;
+                    if (layer_groups_[il].residency == LayerResidency::PinnedHot) timing_.pin_layers_ms += dt_now - tl0;
+                    else timing_.map_layers_ms += dt_now - tl0;
+                }
+            }
+            if (prof) {
+                PROCESS_MEMORY_COUNTERS pmc{};
+                if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+                    timing_.eval_page_faults += (pmc.PageFaultCount - pf0);
+                }
             }
             return {};
         };

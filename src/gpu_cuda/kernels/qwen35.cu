@@ -438,3 +438,318 @@ mul_sigmoid_gate_q8k(const float* __restrict__ attn_out, const float* __restrict
     }
     *reinterpret_cast<uint2*>(qb) = make_uint2(p0, p1);
 }
+
+__device__ __forceinline__ int dp4a_us(u32 a, u32 b, int c) {
+    int r;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+__device__ __forceinline__ float h2f_q35(u16 h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+__device__ __forceinline__ void quantize_q8_0_warp1(float v, u32 tok, u32 kb, u32 n_kb4, u32 K, u32 lane,
+                                                     signed char* __restrict__ qx, float* __restrict__ qd) {
+    float amax = fabsf(v);
+#pragma unroll
+    for (u32 o = 16u; o >= 1u; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax * (1.0f / 127.0f);
+    if (lane == 0u) qd[(u64)tok * n_kb4 + kb] = d;
+    int q = 0;
+    if (amax > 0.0f) {
+        const float inv = __fdividef(127.0f, amax);
+        q = __float2int_rn(v * inv);
+        if (q > 127) q = 127;
+        else if (q < -127) q = -127;
+    }
+    qx[(u64)tok * K + (u64)kb * 32u + lane] = (signed char)q;
+}
+
+// Quantize row-major F32 [M, K] (K % 32 == 0) into SoA Q8_0 (int8 qx[M, K], float qd[M, K/32]).
+// Grid: (K >> 5, M), block = 32.
+extern "C" __global__ void __launch_bounds__(32)
+quantize_q8_0_f32(const float* __restrict__ X, signed char* __restrict__ qx, float* __restrict__ qd, u32 K) {
+    const u32 kb = blockIdx.x, tok = blockIdx.y, lane = threadIdx.x;
+    const float v = __ldg(X + (u64)tok * K + (u64)kb * 32u + lane);
+    quantize_q8_0_warp1(v, tok, kb, K >> 5, K, lane, qx, qd);
+}
+
+// Forward normalized 1024-point Walsh-Hadamard transform (with optional GDN V permutation + explicit signs)
+// fused with Q8_0 quantization (and optional float output for tests). K % 1024 == 0.
+// Grid: (K >> 10, M), block = 512 (16 warps).
+extern "C" __global__ void __launch_bounds__(512)
+fwht1024_q8_0(const float* __restrict__ in, const float* __restrict__ signs,
+              float* __restrict__ opt_out_f32, signed char* __restrict__ qx, float* __restrict__ qd,
+              u32 K, u32 perm_hd, u32 perm_nk, u32 perm_rep) {
+    __shared__ float sm[1024];
+    const u32 chunk = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x;
+    const u32 wid = tid >> 5, lane = tid & 31u;
+    const u32 base = chunk * 1024u;
+    const float* row = in + (u64)tok * K;
+
+    auto load_elem = [&](u32 idx) -> float {
+        float val;
+        if (perm_rep > 1u) {
+            const u32 d = idx % perm_hd;
+            const u32 t = idx / perm_hd;
+            const u32 r = t % perm_rep;
+            const u32 k = t / perm_rep;
+            val = __ldg(row + (u64)(r * perm_nk + k) * perm_hd + d);
+        } else {
+            val = __ldg(row + idx);
+        }
+        if (signs) val *= __ldg(signs + idx);
+        return val;
+    };
+
+    sm[tid]        = load_elem(base + tid);
+    sm[tid + 512u] = load_elem(base + tid + 512u);
+    __syncthreads();
+
+#pragma unroll
+    for (int st = 9; st >= 5; --st) {
+        const u32 half = 1u << st;
+        const u32 p0 = ((tid & ~(half - 1u)) << 1) | (tid & (half - 1u));
+        const float a = sm[p0];
+        const float b = sm[p0 + half];
+        sm[p0]        = a + b;
+        sm[p0 + half] = a - b;
+        __syncthreads();
+    }
+
+    const u32 s0 = wid, s1 = wid + 16u;
+    float v0 = sm[s0 * 32u + lane];
+    float v1 = sm[s1 * 32u + lane];
+#pragma unroll
+    for (u32 o = 16u; o >= 1u; o >>= 1) {
+        const float o0 = __shfl_xor_sync(0xffffffffu, v0, o);
+        const float o1 = __shfl_xor_sync(0xffffffffu, v1, o);
+        v0 = (lane & o) ? (o0 - v0) : (v0 + o0);
+        v1 = (lane & o) ? (o1 - v1) : (v1 + o1);
+    }
+    v0 *= 0.03125f;
+    v1 *= 0.03125f;
+
+    if (opt_out_f32) {
+        opt_out_f32[(u64)tok * K + base + s0 * 32u + lane] = v0;
+        opt_out_f32[(u64)tok * K + base + s1 * 32u + lane] = v1;
+    }
+    const u32 n_kb4 = K >> 5;
+    quantize_q8_0_warp1(v0, tok, (chunk << 5) + s0, n_kb4, K, lane, qx, qd);
+    quantize_q8_0_warp1(v1, tok, (chunk << 5) + s1, n_kb4, K, lane, qx, qd);
+}
+
+// PQ2_0 / PTQ1_0 bit-plane panel GEMV for M=1: 4 warps cooperate on one 8-row panel across K/128 blocks.
+// Within each warp (lane = s*8 + row_r), 4 groups of 8 lanes decode all 4 sub-blocks x 8 rows via dp4a.
+// Grid: ((N + 7) / 8, 1), block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+pq2_gemv_coop1_m1(const signed char* __restrict__ qx, const float* __restrict__ qd,
+                  const u8* __restrict__ W, float* __restrict__ Y, u32 N, u32 K) {
+    __shared__ float sh[4][8];
+    const u32 panel = blockIdx.x;
+    const u32 full = N >> 3;
+    const u32 lanes = (panel < full) ? 8u : (N & 7u);
+    const u32 tid = threadIdx.x, wid = tid >> 5, lane = tid & 31u;
+    const u32 s = lane >> 3, row_r = lane & 7u;
+    const u32 n_kb = K >> 7;
+    const u64 pbase = (u64)panel * n_kb * 8ull * 34ull;
+
+    float acc = 0.0f;
+    for (u32 kb = wid; kb < n_kb; kb += 4u) {
+        const u32 sb = (kb << 2) + s;
+        const uint4 x_lo = __ldg(reinterpret_cast<const uint4*>(qx + (u64)sb * 32u));
+        const uint4 x_hi = __ldg(reinterpret_cast<const uint4*>(qx + (u64)sb * 32u + 16u));
+        const float dx = __ldg(qd + sb);
+
+        int xsum = dp4a_us(0x01010101u, x_lo.x, 0);
+        xsum = dp4a_us(0x01010101u, x_lo.y, xsum);
+        xsum = dp4a_us(0x01010101u, x_lo.z, xsum);
+        xsum = dp4a_us(0x01010101u, x_lo.w, xsum);
+        xsum = dp4a_us(0x01010101u, x_hi.x, xsum);
+        xsum = dp4a_us(0x01010101u, x_hi.y, xsum);
+        xsum = dp4a_us(0x01010101u, x_hi.z, xsum);
+        xsum = dp4a_us(0x01010101u, x_hi.w, xsum);
+
+        const u8* blk = W + pbase + (u64)kb * lanes * 34u;
+        int idot = 0;
+        float dw = 0.0f;
+        if (lanes == 8u) {
+            const u16 dh = *reinterpret_cast<const u16*>(blk + row_r * 2u);
+            dw = h2f_q35(dh);
+            const u32* q_u32 = reinterpret_cast<const u32*>(blk + 16u);
+            const u32 w0 = q_u32[(s * 2u) * 8u + row_r];
+            const u32 w1 = q_u32[(s * 2u + 1u) * 8u + row_r];
+            idot = dp4a_us(w0 & 0x03030303u, x_lo.x, idot);
+            idot = dp4a_us((w0 >> 2) & 0x03030303u, x_lo.y, idot);
+            idot = dp4a_us((w0 >> 4) & 0x03030303u, x_lo.z, idot);
+            idot = dp4a_us((w0 >> 6) & 0x03030303u, x_lo.w, idot);
+            idot = dp4a_us(w1 & 0x03030303u, x_hi.x, idot);
+            idot = dp4a_us((w1 >> 2) & 0x03030303u, x_hi.y, idot);
+            idot = dp4a_us((w1 >> 4) & 0x03030303u, x_hi.z, idot);
+            idot = dp4a_us((w1 >> 6) & 0x03030303u, x_hi.w, idot);
+        } else if (row_r < lanes) {
+            const u16 dh = (u16)blk[row_r * 2u] | ((u16)blk[row_r * 2u + 1u] << 8);
+            dw = h2f_q35(dh);
+            const u8* qs = blk + lanes * 2u + s * (lanes * 8u) + row_r * 8u;
+            auto unpack4 = [](u8 b) -> u32 {
+                return (u32)(b & 3u) | ((u32)(b & 12u) << 6) | ((u32)(b & 48u) << 12) | ((u32)(b & 192u) << 18);
+            };
+            idot = dp4a_us(unpack4(qs[0]), x_lo.x, idot);
+            idot = dp4a_us(unpack4(qs[1]), x_lo.y, idot);
+            idot = dp4a_us(unpack4(qs[2]), x_lo.z, idot);
+            idot = dp4a_us(unpack4(qs[3]), x_lo.w, idot);
+            idot = dp4a_us(unpack4(qs[4]), x_hi.x, idot);
+            idot = dp4a_us(unpack4(qs[5]), x_hi.y, idot);
+            idot = dp4a_us(unpack4(qs[6]), x_hi.z, idot);
+            idot = dp4a_us(unpack4(qs[7]), x_hi.w, idot);
+        }
+        acc = fmaf((float)(idot - xsum) * dx, dw, acc);
+    }
+
+    acc += __shfl_xor_sync(0xffffffffu, acc, 8u);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 16u);
+    if (lane < lanes) sh[wid][lane] = acc;
+    __syncthreads();
+    if (wid == 0u && lane < lanes) {
+        Y[panel * 8u + lane] = (sh[0][lane] + sh[1][lane]) + (sh[2][lane] + sh[3][lane]);
+    }
+}
+
+// PQ2_0 / PTQ1_0 multi-token GEMV (4 tokens per Y-block; general batch fallback).
+// Grid: ((N + 7) / 8, (M + 3) / 4), block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+pq2_gemv_coop1_mb(const signed char* __restrict__ qx, const float* __restrict__ qd,
+                  const u8* __restrict__ W, float* __restrict__ Y, u32 M, u32 N, u32 K) {
+    __shared__ float sh[4][4][8];
+    const u32 panel = blockIdx.x;
+    const u32 m0 = blockIdx.y * 4u;
+    if (m0 >= M) return;
+    const u32 mc = ((M - m0) < 4u) ? (M - m0) : 4u;
+    const u32 full = N >> 3;
+    const u32 lanes = (panel < full) ? 8u : (N & 7u);
+    const u32 tid = threadIdx.x, wid = tid >> 5, lane = tid & 31u;
+    const u32 s = lane >> 3, row_r = lane & 7u;
+    const u32 n_kb = K >> 7, n_kb4 = K >> 5;
+    const u64 pbase = (u64)panel * n_kb * 8ull * 34ull;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (u32 kb = wid; kb < n_kb; kb += 4u) {
+        const u8* blk = W + pbase + (u64)kb * lanes * 34u;
+        float dw = 0.0f;
+        u32 ws[8];
+        if (lanes == 8u) {
+            dw = h2f_q35(*reinterpret_cast<const u16*>(blk + row_r * 2u));
+            const u32* q_u32 = reinterpret_cast<const u32*>(blk + 16u);
+            const u32 w0 = q_u32[(s * 2u) * 8u + row_r];
+            const u32 w1 = q_u32[(s * 2u + 1u) * 8u + row_r];
+            ws[0] = w0 & 0x03030303u;        ws[1] = (w0 >> 2) & 0x03030303u;
+            ws[2] = (w0 >> 4) & 0x03030303u; ws[3] = (w0 >> 6) & 0x03030303u;
+            ws[4] = w1 & 0x03030303u;        ws[5] = (w1 >> 2) & 0x03030303u;
+            ws[6] = (w1 >> 4) & 0x03030303u; ws[7] = (w1 >> 6) & 0x03030303u;
+        } else if (row_r < lanes) {
+            const u16 dh = (u16)blk[row_r * 2u] | ((u16)blk[row_r * 2u + 1u] << 8);
+            dw = h2f_q35(dh);
+            const u8* qs = blk + lanes * 2u + s * (lanes * 8u) + row_r * 8u;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const u8 b = qs[j];
+                ws[j] = (u32)(b & 3u) | ((u32)(b & 12u) << 6) | ((u32)(b & 48u) << 12) | ((u32)(b & 192u) << 18);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) ws[j] = 0u;
+        }
+
+        const u32 sb = (kb << 2) + s;
+#pragma unroll
+        for (u32 mi = 0; mi < 4u; ++mi) {
+            if (mi >= mc) break;
+            const u32 gm = m0 + mi;
+            const u64 xoff = (u64)gm * K + (u64)sb * 32u;
+            const uint4 x_lo = __ldg(reinterpret_cast<const uint4*>(qx + xoff));
+            const uint4 x_hi = __ldg(reinterpret_cast<const uint4*>(qx + xoff + 16u));
+            const float dx = __ldg(qd + (u64)gm * n_kb4 + sb);
+
+            int xsum = dp4a_us(0x01010101u, x_lo.x, 0);
+            xsum = dp4a_us(0x01010101u, x_lo.y, xsum);
+            xsum = dp4a_us(0x01010101u, x_lo.z, xsum);
+            xsum = dp4a_us(0x01010101u, x_lo.w, xsum);
+            xsum = dp4a_us(0x01010101u, x_hi.x, xsum);
+            xsum = dp4a_us(0x01010101u, x_hi.y, xsum);
+            xsum = dp4a_us(0x01010101u, x_hi.z, xsum);
+            xsum = dp4a_us(0x01010101u, x_hi.w, xsum);
+
+            int idot = dp4a_us(ws[0], x_lo.x, 0);
+            idot = dp4a_us(ws[1], x_lo.y, idot);
+            idot = dp4a_us(ws[2], x_lo.z, idot);
+            idot = dp4a_us(ws[3], x_lo.w, idot);
+            idot = dp4a_us(ws[4], x_hi.x, idot);
+            idot = dp4a_us(ws[5], x_hi.y, idot);
+            idot = dp4a_us(ws[6], x_hi.z, idot);
+            idot = dp4a_us(ws[7], x_hi.w, idot);
+            acc[mi] = fmaf((float)(idot - xsum) * dx, dw, acc[mi]);
+        }
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        float v = acc[mi];
+        v += __shfl_xor_sync(0xffffffffu, v, 8u);
+        v += __shfl_xor_sync(0xffffffffu, v, 16u);
+        if (lane < lanes) sh[wid][mi][lane] = v;
+    }
+    __syncthreads();
+    if (wid == 0u && lane < lanes) {
+        const u32 n = panel * 8u + lane;
+#pragma unroll
+        for (u32 mi = 0; mi < 4u; ++mi) {
+            if (mi < mc) {
+                Y[(u64)(m0 + mi) * N + n] = (sh[0][mi][lane] + sh[1][mi][lane]) +
+                                            (sh[2][mi][lane] + sh[3][mi][lane]);
+            }
+        }
+    }
+}
+
+// F32 weight GEMV/GEMM (supports P_ROWPANEL8 and row-major P_IDENTITY; 8 tokens/Y-block).
+// Grid: ((N + 7) / 8, (M + 7) / 8), block = 128 (8 rows x 16 K-groups).
+extern "C" __global__ void __launch_bounds__(128)
+f32_p8_gemv(const float* __restrict__ X, const float* __restrict__ W, float* __restrict__ Y,
+            u32 M, u32 N, u32 K, u32 panel8) {
+    __shared__ float sh[8][16][8];
+    const u32 panel = blockIdx.x;
+    const u32 m0 = blockIdx.y * 8u;
+    if (m0 >= M) return;
+    const u32 mc = ((M - m0) < 8u) ? (M - m0) : 8u;
+    const u32 full = N >> 3;
+    const u32 lanes = (panel < full) ? 8u : (N & 7u);
+    const u32 tid = threadIdx.x, r = tid & 7u, kg = tid >> 3;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (r < lanes) {
+        const float* wp = panel8 ? (W + (u64)panel * K * 8ull) : (W + (u64)(panel * 8u + r) * K);
+        for (u32 k = kg; k < K; k += 16u) {
+            const float w = panel8 ? __ldg(wp + (u64)k * lanes + r) : __ldg(wp + k);
+#pragma unroll
+            for (u32 mi = 0; mi < 8u; ++mi) {
+                if (mi < mc) acc[mi] = fmaf(w, __ldg(X + (u64)(m0 + mi) * K + k), acc[mi]);
+            }
+        }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 8; ++mi) sh[mi][kg][r] = acc[mi];
+    __syncthreads();
+
+    if (tid < 64u) {
+        const u32 mi = tid >> 3, rr = tid & 7u;
+        if (mi < mc && rr < lanes) {
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) s += sh[mi][i][rr];
+            Y[(u64)(m0 + mi) * N + panel * 8u + rr] = s;
+        }
+    }
+}
