@@ -753,3 +753,67 @@ f32_p8_gemv(const float* __restrict__ X, const float* __restrict__ W, float* __r
         }
     }
 }
+
+// hidden[tok, i] += (w ? sigmoid(dot(xn[tok], w)) : 1.0f) * y[tok, i]. Grid: (1, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+moe_shexp_gate_add_f32(const float* __restrict__ xn, const float* __restrict__ w,
+                       const float* __restrict__ y, float* __restrict__ hidden, u32 n) {
+    __shared__ float sh[32];
+    const u32 tok = blockIdx.y, tid = threadIdx.x;
+    const float* xp = xn + (u64)tok * n;
+    const float* yp = y + (u64)tok * n;
+    float* hp = hidden + (u64)tok * n;
+    float g = 1.0f;
+    if (w) {
+        float dot = 0.0f;
+        if ((n & 3u) == 0u) {
+            const u32 n4 = n >> 2;
+            const float4* x4 = reinterpret_cast<const float4*>(xp);
+            const float4* w4 = reinterpret_cast<const float4*>(w);
+            for (u32 j = tid; j < n4; j += blockDim.x) {
+                const float4 a = x4[j], b = w4[j];
+                dot = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, dot))));
+            }
+        } else {
+            for (u32 i = tid; i < n; i += blockDim.x) dot = fmaf(xp[i], w[i], dot);
+        }
+        dot = block_sum_loop(dot, sh);
+        g = 1.0f / (1.0f + expf(-dot));
+    }
+    if ((n & 3u) == 0u) {
+        const u32 n4 = n >> 2;
+        float4* h4 = reinterpret_cast<float4*>(hp);
+        const float4* y4 = reinterpret_cast<const float4*>(yp);
+        for (u32 j = tid; j < n4; j += blockDim.x) {
+            const float4 hv = h4[j], yv = y4[j];
+            h4[j] = make_float4(fmaf(g, yv.x, hv.x), fmaf(g, yv.y, hv.y),
+                                fmaf(g, yv.z, hv.z), fmaf(g, yv.w, hv.w));
+        }
+    } else {
+        for (u32 i = tid; i < n; i += blockDim.x) hp[i] = fmaf(g, yp[i], hp[i]);
+    }
+}
+
+// dst[slot, c] = src[tok_idx[slot], c]. Grid: ((E + 255) / 256, R), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+moe_gather_f32(const float* __restrict__ src, const int* __restrict__ tok_idx, float* __restrict__ dst, u32 E) {
+    const u32 c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= E) return;
+    const int tok = tok_idx[blockIdx.y];
+    dst[(u64)blockIdx.y * E + c] = src[(u64)tok * E + c];
+}
+
+// out[tok, c] = sum_{s=0..K-1, r=tok_slots[tok*K+s]>=0} wts[r] * moe_y[r, c]. Grid: ((E + 255) / 256, M), block = 256.
+extern "C" __global__ void __launch_bounds__(256)
+moe_accum_slots_f32(const float* __restrict__ moe_y, const float* __restrict__ wts,
+                    const int* __restrict__ tok_slots, float* __restrict__ out, u32 E, u32 K) {
+    const u32 c = blockIdx.x * blockDim.x + threadIdx.x, tok = blockIdx.y;
+    if (c >= E) return;
+    const int* sl = tok_slots + (u64)tok * K;
+    float acc = 0.0f;
+    for (u32 s = 0u; s < K; ++s) {
+        const int r = sl[s];
+        if (r >= 0) acc = fmaf(wts[r], moe_y[(u64)r * E + c], acc);
+    }
+    out[(u64)tok * E + c] = acc;
+}

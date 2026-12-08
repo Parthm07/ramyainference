@@ -809,7 +809,10 @@ add_rmsnorm_q8k_f32(float* __restrict__ hidden, const float* __restrict__ r, con
 extern "C" __global__ void __launch_bounds__(256)
 swiglu_q8k_f32(const float* __restrict__ gu, signed char* __restrict__ qx, float* __restrict__ qd, u32 ff) {
     __shared__ float sa[8], sm[8];
-    const u32 sb = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
+    const u32 sb = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
+    gu += (u64)tok * 2u * ff;
+    qx += (u64)tok * ff;
+    qd += (u64)tok * (ff >> 8);
     const u32 idx = sb * 256u + tid;
     const float g = gu[idx];
     const float v = (g / (1.0f + expf(-g))) * gu[ff + idx];

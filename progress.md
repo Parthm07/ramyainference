@@ -559,3 +559,36 @@ Summary: `d=0` beats `llama-bench` by `+8.2%` (warm peak runs `237.93 ± 6.17 t/
 | `llama-bench b12926 -ngl 34` | `1653.72 ± 26.20` | `26.12 ± 0.20` |
 
 Note: `P_ROWPANEL8_KQ` stores `1184 B` vs GGML `1152 B` per 8-row Q4_K superblock (`+2.78%` = `~104 MB` / `~0.56 ms/tok` extra reads on `Qwen3-8B-Q4_K_M`, so `4.764 GB / 27.69 ms ≈ 172 GB/s` sustained end-to-end vs `~183–188.5 GB/s` achievable DRAM read BW).
+
+---
+
+### 2026-12-08 — Items 4B, 6, 4C & 5a (Session Wrap-Up State on `nvidia-6gb-peak`)
+
+Hardware under test: **NVIDIA GeForce RTX 4050 Laptop GPU** (`sm_89`, 20 SMs, `6141 MiB` VRAM, ~`192 GB/s` theoretical DRAM BW, PCIe Gen4 x8, driver CUDA `13.3`) + **13th Gen Intel Core i5-13450HX** (`6P+4E`, 16 logical, `AVX-VNNI`, `15.71 GiB` RAM, `28.13 GB/s` host read BW / `26.16 GB/s` 4P GEMV in `bench-hw`). Reference engine: `llama-bench` `b12926` (`a14280f11`).
+
+#### What Was Implemented & Verified
+- **Item 4B (`4dbf5ed`, `CudaQwen35Decoder` for Hybrid Gated DeltaNet + FullAttn):**
+  - Implemented `src/gpu_cuda/{kernels/qwen35.cu,qwen35_decoder.hpp,qwen35_decoder.cpp}` and wired whole-model/prefix offload in `src/models/qwen35.{hpp,cpp}` (`ssm_conv_silu_l2norm_f32`, `gdn_head_step_f32`, `gdn_gated_rmsnorm_f32`/`q8k`, `qk_norm_rope_kv_partial`, `mul_sigmoid_gate_f32`/`q8k`, CUDA graphs).
+  - Verified in `test_cuda.exe`: `[0j] Qwen3.5 index emulation: PASS`, `[2c] Qwen3.5 CUDA kernels: PASS`, `Qwen3.5-0.8B-Q8_0.packed` (`817 MiB` VRAM, 17 steps `100.0%` greedy agree, `M=5` bit-identical to `M=1`; `test_slice3` Test 1b: 64 tokens byte-identical vs `llama.cpp -ngl 99`), `Qwen3.5-0.8B-Q4_K_M.packed` (`562 MiB`, `94.1%` greedy agree), `Qwen3.5-4B-Q4_K_M.packed` (`2776 MiB`, `100.0%` greedy agree).
+- **Item 6 (`d216f67`, Int8 Tensor Core `q8p8_gemm_tc`):**
+  - Implemented `q8p8_gemm_tc` in `src/gpu_cuda/kernels/matmul_sm80.cu` (`11.08 TOPS` at `M=64`, `12.32 TOPS` at `M=256` on `14336x4096` in `test_cuda [3c]`); `[1b] q8p8_gemm_tc vs reference: PASS`; `Qwen3-0.6B-Q8_0` (`683 MiB` VRAM) 43 steps `100.0%` greedy agree, `206.5 tok/s` (`4.843 ms/tok`), `M=4/5` + `SuffixDecoding` bit-exact PASS.
+- **Item 4C (`cc99090`, Ternary `PQ2_0`, `FWHT-1024`, `pq2_gemm_tc` & Bonsai 27B Prefix Offload):**
+  - Implemented CUDA `PQ2_0` decode/batch/TC GEMM (`pq2_gemv_coop1_m1`, `pq2_gemv_coop1_mb`, `pq2_gemm_tc`), `fwht1024_q8_0`, `quantize_q8_0_f32`, `f32_p8_gemv`.
+  - Verified in `test_cuda.exe`: `[1c] PQ2_0 / F32-Panel8 / FWHT-1024 (incl. Tensor Core) vs reference: PASS`; `[3d] PQ2_0 17408x5120`: `494 GB/s | 3.72 TOPS` (`M=1`), `16.17 TOPS` (`M=256`); `[5] Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.packed` (`prefix 44/64 layers + head in VRAM`, `4781 MiB`): 17 steps `88.2%` greedy agree, mean logit rel err `0.0056`, `M=5 vs 5x M=1 max_logit_diff=0`.
+- **Item 5a (`Qwen3-30B-A3B-Q4_K_M`, MoE Trunk + VRAM SLRU Expert Cache + Batched K-quant MoE Kernels):**
+  - **CPU `M < 16` P-core routing (`src/kernels/kquant.cpp`):** switched `use_e_cores` to `M >= 16` (`max_M >= 16`). `Qwen3-30B-A3B` `--gpu off --profile` improved `tg32` `2.26 ± 0.40 -> 3.13 t/s` (`pp64`: `20.78 ± 7.15 -> 24.36 t/s`).
+  - **Baseline (`cc99090`, 3 alternating runs, `-p 64 -n 32 -r 1 x3`):** `llama-bench b12926 -ngl 99 -ot exps=CPU`: `pp64 = 3.13 ± 0.57 t/s` (`[2.77, 2.84, 3.79]`), `tg32 = 3.85 ± 0.17 t/s` (`[3.86, 4.02, 3.68]`). `ramyainfer --gpu off`: `pp64 = 20.78 ± 7.15 t/s` (`[19.84, 14.14, 28.35]`), `tg32 = 2.26 ± 0.40 t/s` (`[2.03, 2.04, 2.72]`).
+  - **Step 5.1 (negative/diagnostic finding — trunk-only VRAM offload):** offloading dense trunk (`48/48` layers, `1187 MiB` VRAM, `+220` CPU cache slots) left GPU idle >95% of decode on CPU MoE; `nvidia-smi dmon` showed WDDM downclocking `mclk/pclk` to `405 / 210 MHz` (`~9.7 GB/s`), slowing `attn+lm` to `137.8 ms/tok` (`tg32 = 2.57 t/s`, `pp64 = 29.56..32.99 t/s`).
+  - **Step 5.2 (VRAM SLRU MoE Expert Cache + Pinned Staging + Batched `M=1` K-quant MoE Kernels):**
+    - Added MoE helper kernels (`moe_shexp_gate_add_f32`, `moe_gather_f32`, `moe_accum_slots_f32` in `qwen35.cu`), `kq_moe_gu_m1` / `kq_moe_dn_m1` (`matmul.cu`, `48` regs on `sm_80/86`, `0` spills across `sm_75..120`), and `blockIdx.y` batching in `swiglu_q8k_f32` (`decode.cu`, `19` regs, `0` spills); regenerated `src/gpu_cuda/kernels_ptx.inc`.
+    - Added VRAM SLRU expert arena (`1025` slots / `3038 MiB`, `4282 MiB` total VRAM), 2-slot pinned staging (`host_moe_stage_` + `ev_moe_stage_[2]`), single-copy packed `M=1` metadata (`moe_m1_meta_d_`), fixed `moe_touch_slot` erasing `s.freq = 1` on `tier 1 -> 2` promotion, and added `[2c]` CPU emulation + GPU parity tests in `tests/test_cuda.cpp`.
+    - `test_cuda.exe` passed `[2c]` + all checks prior to the final `f >= 8` tweak (`task-3544`). Earlier Step 5.2 `test_slice3.exe` (`Test 1d` Q8_0/Q4_K MoE + `Test 1f` qwen35moe) passed (`task-3387`).
+    - On `Qwen3-30B-A3B-Q4_K_M.packed` with batched `M=1` kernels + `f >= 6` (`task-3565`, single `--profile` + `run` check before final tweak): `pp64 = 52.69 t/s` (`16.8x` vs `llama-bench` baseline), `tg32 = 4.03 t/s` (`248.11 ms/tok`), greedy `tg48 = 4.26 t/s` token-identical to `--gpu off` (`Rayleigh scattering...`).
+
+#### What Is Not Done / Not Tested
+- **Last uncommitted edit (`f >= 8 && f > vict.freq + 2` SLRU admit bar + removal of temporary `RI_MOE_DIAG`):** built cleanly (`task-3573`), but **`test_slice3`, `test_cuda`, and `Qwen3-30B-A3B` benchmarks were not re-run** afterward because host RAM dropped to `avail 1.45 GiB` (`Commit 27.13 / 34.71 GiB`, `budget B_ram 0.00 GiB`), triggering `Insufficient RAM/commit budget` on load.
+- **Incomplete benchmarks / suites on `nvidia-6gb-peak`:**
+  - Alternating `>= 3`-run `Qwen3-30B-A3B-Q4_K_M` benchmark (`ramyainfer --gpu auto` vs `llama-bench`) after Step 5.2 not completed.
+  - Alternating 3-run speed tables for `Qwen3.5-0.8B`, `Qwen3.5-4B`, and `Ternary-Bonsai-2.5-27B` vs `llama.cpp` / PrismML not logged in this session.
+  - **Item 5b (`Inkling-2-Mini-UD-Q4_K_M`)** and **Item 5c (`Qwen3.6-35B-A3B-UD-Q4_K_M`)** CUDA paths, `Test T` (`test_slice3_kernels`), and benchmarks not started.
+  - Final 8-suite verification (`test_slice1`, `test_slice2_kernels`, `test_slice2`, `test_slice3_kernels`, `test_slice3 --real`, `test_inkling2`, `test_slice4`, `test_cuda`) not re-run after the final edit.

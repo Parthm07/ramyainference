@@ -1854,6 +1854,193 @@ int main(int argc, char** argv) {
 
     test_qwen35_kernels(cb);
 
+    // 2c) MoE CUDA helper kernels (moe_shexp_gate_add_f32, moe_gather_f32, moe_accum_slots_f32): CPU index emulation + GPU parity
+    {
+        const auto* api = cb.api();
+        const cuda::CUstream st = cb.stream();
+        auto f_shexp = cb.function("moe_shexp_gate_add_f32"); CHECK(static_cast<bool>(f_shexp), "moe_shexp_gate_add_f32");
+        auto f_gather = cb.function("moe_gather_f32"); CHECK(static_cast<bool>(f_gather), "moe_gather_f32");
+        auto f_accum = cb.function("moe_accum_slots_f32"); CHECK(static_cast<bool>(f_accum), "moe_accum_slots_f32");
+        const int fb = g_fail;
+        for (uint32_t M : {1u, 7u}) {
+            for (uint32_t E : {300u, 259u}) {
+                for (bool use_w : {false, true}) {
+                    std::vector<float> xn(size_t(M) * E), w(E), y(size_t(M) * E), h(size_t(M) * E), href(size_t(M) * E);
+                    for (float& v : xn) v = xd(rng);
+                    for (float& v : w) v = xd(rng) * 0.2f;
+                    for (float& v : y) v = xd(rng);
+                    for (float& v : h) v = xd(rng);
+                    href = h;
+                    for (uint32_t t = 0; t < M; ++t) {
+                        float g = 1.0f;
+                        if (use_w) {
+                            float dot = 0.0f;
+                            for (uint32_t i = 0; i < E; ++i) dot = std::fmaf(xn[size_t(t) * E + i], w[i], dot);
+                            g = 1.0f / (1.0f + std::exp(-dot));
+                        }
+                        for (uint32_t i = 0; i < E; ++i) href[size_t(t) * E + i] = std::fmaf(g, y[size_t(t) * E + i], href[size_t(t) * E + i]);
+                    }
+                    cuda::CUdeviceptr dx = 0, dw = 0, dy = 0, dh = 0;
+                    api->cuMemAlloc(&dx, xn.size() * 4); api->cuMemAlloc(&dy, y.size() * 4); api->cuMemAlloc(&dh, h.size() * 4);
+                    api->cuMemcpyHtoDAsync(dx, xn.data(), xn.size() * 4, st);
+                    api->cuMemcpyHtoDAsync(dy, y.data(), y.size() * 4, st);
+                    api->cuMemcpyHtoDAsync(dh, h.data(), h.size() * 4, st);
+                    if (use_w) { api->cuMemAlloc(&dw, w.size() * 4); api->cuMemcpyHtoDAsync(dw, w.data(), w.size() * 4, st); }
+                    uint32_t n_arg = E;
+                    void* args[] = {&dx, &dw, &dy, &dh, &n_arg};
+                    CHECK(api->cuLaunchKernel(*f_shexp, 1, M, 1, 256, 1, 1, 0, st, args, nullptr) == cuda::CUDA_SUCCESS, "shexp_add");
+                    api->cuMemcpyDtoHAsync(h.data(), dh, h.size() * 4, st);
+                    api->cuStreamSynchronize(st);
+                    CHECK(rel_err(h, href) < 1e-5f, "moe_shexp_gate_add_f32 mismatch");
+                    api->cuMemFree(dx); api->cuMemFree(dy); api->cuMemFree(dh);
+                    if (dw) api->cuMemFree(dw);
+                }
+            }
+        }
+        {
+            const uint32_t M = 7u, R = 13u, E = 277u, K = 5u;
+            std::vector<float> src(size_t(M) * E), gather_ref(size_t(R) * E), gather_gpu(size_t(R) * E);
+            std::vector<float> moe_y(size_t(R) * E), wts(R), acc_ref(size_t(M) * E, 0.0f), acc_gpu(size_t(M) * E, -1.0f);
+            std::vector<int32_t> tok_idx(R), tok_slots(size_t(M) * K, -1);
+            for (float& v : src) v = xd(rng);
+            for (float& v : moe_y) v = xd(rng);
+            for (float& v : wts) v = std::fabs(xd(rng));
+            for (uint32_t r = 0; r < R; ++r) {
+                tok_idx[r] = static_cast<int32_t>((r * 3u + 1u) % M);
+                uint32_t s = (r / M) % K;
+                tok_slots[size_t(tok_idx[r]) * K + s] = static_cast<int32_t>(r);
+            }
+            for (uint32_t r = 0; r < R; ++r) {
+                for (uint32_t c = 0; c < E; ++c) gather_ref[size_t(r) * E + c] = src[size_t(tok_idx[r]) * E + c];
+            }
+            for (uint32_t t = 0; t < M; ++t) {
+                for (uint32_t c = 0; c < E; ++c) {
+                    float a = 0.0f;
+                    for (uint32_t s = 0; s < K; ++s) {
+                        int32_t r = tok_slots[size_t(t) * K + s];
+                        if (r >= 0) a = std::fmaf(wts[r], moe_y[size_t(r) * E + c], a);
+                    }
+                    acc_ref[size_t(t) * E + c] = a;
+                }
+            }
+            cuda::CUdeviceptr dsrc = 0, ddst = 0, dtidx = 0, dmy = 0, dwts = 0, dts = 0, dout = 0;
+            api->cuMemAlloc(&dsrc, src.size() * 4); api->cuMemAlloc(&ddst, gather_gpu.size() * 4); api->cuMemAlloc(&dtidx, tok_idx.size() * 4);
+            api->cuMemAlloc(&dmy, moe_y.size() * 4); api->cuMemAlloc(&dwts, wts.size() * 4); api->cuMemAlloc(&dts, tok_slots.size() * 4);
+            api->cuMemAlloc(&dout, acc_gpu.size() * 4);
+            api->cuMemcpyHtoDAsync(dsrc, src.data(), src.size() * 4, st);
+            api->cuMemcpyHtoDAsync(dtidx, tok_idx.data(), tok_idx.size() * 4, st);
+            api->cuMemcpyHtoDAsync(dmy, moe_y.data(), moe_y.size() * 4, st);
+            api->cuMemcpyHtoDAsync(dwts, wts.data(), wts.size() * 4, st);
+            api->cuMemcpyHtoDAsync(dts, tok_slots.data(), tok_slots.size() * 4, st);
+            uint32_t e_arg = E, k_arg = K;
+            void* ga[] = {&dsrc, &dtidx, &ddst, &e_arg};
+            CHECK(api->cuLaunchKernel(*f_gather, (E + 255u) / 256u, R, 1, 256, 1, 1, 0, st, ga, nullptr) == cuda::CUDA_SUCCESS, "moe_gather");
+            void* aa[] = {&dmy, &dwts, &dts, &dout, &e_arg, &k_arg};
+            CHECK(api->cuLaunchKernel(*f_accum, (E + 255u) / 256u, M, 1, 256, 1, 1, 0, st, aa, nullptr) == cuda::CUDA_SUCCESS, "moe_accum");
+            api->cuMemcpyDtoHAsync(gather_gpu.data(), ddst, gather_gpu.size() * 4, st);
+            api->cuMemcpyDtoHAsync(acc_gpu.data(), dout, acc_gpu.size() * 4, st);
+            api->cuStreamSynchronize(st);
+            CHECK(std::memcmp(gather_gpu.data(), gather_ref.data(), gather_ref.size() * 4) == 0, "moe_gather_f32 mismatch");
+            CHECK(rel_err(acc_gpu, acc_ref) < 1e-6f, "moe_accum_slots_f32 mismatch");
+            api->cuMemFree(dsrc); api->cuMemFree(ddst); api->cuMemFree(dtidx);
+            api->cuMemFree(dmy); api->cuMemFree(dwts); api->cuMemFree(dts); api->cuMemFree(dout);
+        }
+        // Batched M=1 K-quant MoE kernels (kq_moe_gu_m1, multi-row swiglu_q8k_f32, kq_moe_dn_m1)
+        auto f_q8kq = cb.function("quantize_q8k_f32"); CHECK(static_cast<bool>(f_q8kq), "quantize_q8k_f32");
+        auto f_mgu = cb.function("kq_moe_gu_m1"); CHECK(static_cast<bool>(f_mgu), "kq_moe_gu_m1");
+        auto f_swq = cb.function("swiglu_q8k_f32"); CHECK(static_cast<bool>(f_swq), "swiglu_q8k_f32");
+        auto f_mdn = cb.function("kq_moe_dn_m1"); CHECK(static_cast<bool>(f_mdn), "kq_moe_dn_m1");
+        for (uint32_t R : {1u, 3u, 5u}) {
+            for (bool fused : {true, false}) {
+                const uint32_t E = 256u, Fe = 512u;
+                const GGMLType tg_t = GGMLType::Q4_K;
+                const GGMLType tu_t = fused ? GGMLType::Q4_K : GGMLType::Q5_K;
+                const GGMLType td_t = fused ? GGMLType::Q4_K : GGMLType::Q6_K;
+                const uint32_t tg_c = 4u, tu_c = fused ? 4u : 5u, td_c = fused ? 4u : 6u;
+                auto make_kq = [&](GGMLType tp, uint32_t rows, uint32_t cols) {
+                    const uint32_t qt = (tp == GGMLType::Q4_K) ? 4u : (tp == GGMLType::Q5_K) ? 5u : 6u;
+                    const size_t nsb = cols / 256u, rb = nsb * ggml_type_traits(tp).block_bytes;
+                    std::vector<uint8_t> raw(rows * rb), packed(rowpanel8_packed_bytes(tp, cols, rows));
+                    for (auto& b : raw) b = static_cast<uint8_t>(rng());
+                    for (size_t r = 0; r < rows; ++r) for (size_t sb = 0; sb < nsb; ++sb) {
+                        const size_t off = r * rb + sb * ggml_type_traits(tp).block_bytes;
+                        const uint16_t sc = fp32_to_fp16(0.002f + 0.001f * (rng() % 20));
+                        std::memcpy(raw.data() + off + (qt == 6 ? 208 : 0), &sc, 2);
+                        if (qt != 6) std::memcpy(raw.data() + off + 2, &sc, 2);
+                    }
+                    pack_rowpanel8(raw.data(), packed.data(), cols, rows, tp);
+                    return packed;
+                };
+                const size_t gb = rowpanel8_packed_bytes(tg_t, E, Fe);
+                const size_t ub = rowpanel8_packed_bytes(tu_t, E, Fe);
+                const size_t db = rowpanel8_packed_bytes(td_t, Fe, E);
+                const uint32_t off_up = static_cast<uint32_t>(fused ? gb : ((gb + 255u) & ~255u));
+                const uint32_t off_dn = static_cast<uint32_t>((off_up + ub + 255u) & ~255u);
+                const size_t slot_b = (size_t(off_dn) + db + 255ull) & ~255ull;
+                std::vector<uint8_t> host_arena(R * slot_b, 0);
+                std::vector<std::vector<uint8_t>> pg(R), pu(R), pd(R);
+                for (uint32_t r = 0; r < R; ++r) {
+                    pg[r] = make_kq(tg_t, Fe, E); pu[r] = make_kq(tu_t, Fe, E); pd[r] = make_kq(td_t, E, Fe);
+                    uint8_t* dst = host_arena.data() + size_t(r) * slot_b;
+                    std::memcpy(dst, pg[r].data(), gb);
+                    std::memcpy(dst + off_up, pu[r].data(), ub);
+                    std::memcpy(dst + off_dn, pd[r].data(), db);
+                }
+                std::vector<float> x(E), gu_ref(size_t(R) * 2u * Fe), h_ref(size_t(R) * Fe), y_ref(size_t(R) * E);
+                for (float& v : x) v = xd(rng);
+                Q8ActBatch act_in, act_h;
+                act_in.resize(1, E);
+                prepare_q8k_activations(x.data(), 1, E, act_in, nullptr);
+                act_h.resize(R, Fe);
+                for (uint32_t r = 0; r < R; ++r) {
+                    gemv_kq_rowpanel8_ref(pg[r].data(), act_in, 0, gu_ref.data() + size_t(r) * 2u * Fe, E, Fe, tg_t);
+                    gemv_kq_rowpanel8_ref(pu[r].data(), act_in, 0, gu_ref.data() + size_t(r) * 2u * Fe + Fe, E, Fe, tu_t);
+                    for (uint32_t j = 0; j < Fe; ++j) {
+                        const float gv = gu_ref[size_t(r) * 2u * Fe + j], uv = gu_ref[size_t(r) * 2u * Fe + Fe + j];
+                        h_ref[size_t(r) * Fe + j] = (gv / (1.0f + std::exp(-gv))) * uv;
+                    }
+                    // CPU index emulation of kq_moe_gu_m1 routing
+                    for (uint32_t b = 0; b < (fused ? (2u * Fe) / 8u : 2u * (Fe / 8u)); ++b) {
+                        if (!fused && b < Fe / 8u) CHECK(off_up >= gb, "kq_moe_gu_m1 off_up");
+                    }
+                }
+                prepare_q8k_activations(h_ref.data(), R, Fe, act_h, nullptr);
+                for (uint32_t r = 0; r < R; ++r) {
+                    gemv_kq_rowpanel8_ref(pd[r].data(), act_h, r, y_ref.data() + size_t(r) * E, Fe, E, td_t);
+                }
+                cuda::CUdeviceptr d_arena = 0, d_bases = 0, d_x = 0, d_qx = 0, d_qd = 0, d_gu = 0, d_y = 0;
+                api->cuMemAlloc(&d_arena, host_arena.size()); api->cuMemAlloc(&d_bases, R * 8ull);
+                api->cuMemAlloc(&d_x, E * 4ull); api->cuMemAlloc(&d_qx, size_t(R) * Fe);
+                api->cuMemAlloc(&d_qd, size_t(R) * (Fe / 256u) * 4ull);
+                api->cuMemAlloc(&d_gu, gu_ref.size() * 4ull); api->cuMemAlloc(&d_y, y_ref.size() * 4ull);
+                std::vector<uint64_t> bases(R);
+                for (uint32_t r = 0; r < R; ++r) bases[r] = static_cast<uint64_t>(d_arena + size_t(r) * slot_b);
+                api->cuMemcpyHtoDAsync(d_arena, host_arena.data(), host_arena.size(), st);
+                api->cuMemcpyHtoDAsync(d_bases, bases.data(), R * 8ull, st);
+                api->cuMemcpyHtoDAsync(d_x, x.data(), E * 4ull, st);
+                uint32_t e_a = E, fe_a = Fe, ou = off_up, od = off_dn, tg_a = tg_c, tu_a = tu_c, td_a = td_c, gf_a = fused ? 1u : 0u;
+                void* qa[] = {&d_x, &d_qx, &d_qd, &e_a};
+                CHECK(api->cuLaunchKernel(*f_q8kq, E / 256u, 1, 1, 32, 1, 1, 0, st, qa, nullptr) == cuda::CUDA_SUCCESS, "moe q8k");
+                const unsigned gx = fused ? ((2u * Fe + 7u) / 8u) : (2u * ((Fe + 7u) / 8u));
+                void* gua[] = {&d_qx, &d_qd, &d_bases, &d_gu, &fe_a, &e_a, &ou, &tg_a, &tu_a, &gf_a};
+                CHECK(api->cuLaunchKernel(*f_mgu, gx, R, 1, 128, 1, 1, 0, st, gua, nullptr) == cuda::CUDA_SUCCESS, "kq_moe_gu_m1");
+                void* swa[] = {&d_gu, &d_qx, &d_qd, &fe_a};
+                CHECK(api->cuLaunchKernel(*f_swq, Fe / 256u, R, 1, 256, 1, 1, 0, st, swa, nullptr) == cuda::CUDA_SUCCESS, "swiglu_q8k multi");
+                void* dna[] = {&d_qx, &d_qd, &d_bases, &d_y, &e_a, &fe_a, &od, &td_a};
+                CHECK(api->cuLaunchKernel(*f_mdn, (E + 7u) / 8u, R, 1, 128, 1, 1, 0, st, dna, nullptr) == cuda::CUDA_SUCCESS, "kq_moe_dn_m1");
+                std::vector<float> gu_gpu(gu_ref.size()), y_gpu(y_ref.size());
+                api->cuMemcpyDtoHAsync(gu_gpu.data(), d_gu, gu_gpu.size() * 4ull, st);
+                api->cuMemcpyDtoHAsync(y_gpu.data(), d_y, y_gpu.size() * 4ull, st);
+                api->cuStreamSynchronize(st);
+                CHECK(rel_err(gu_gpu, gu_ref) < 1e-5f, "kq_moe_gu_m1 mismatch");
+                CHECK(rel_err(y_gpu, y_ref) < 5e-4f, "kq_moe_dn_m1 mismatch");
+                api->cuMemFree(d_arena); api->cuMemFree(d_bases); api->cuMemFree(d_x);
+                api->cuMemFree(d_qx); api->cuMemFree(d_qd); api->cuMemFree(d_gu); api->cuMemFree(d_y);
+            }
+        }
+        std::printf("[2c] MoE helper & batched M=1 K-quant kernels vs reference: %s\n", g_fail > fb ? "FAIL" : "PASS");
+    }
+
     // 3) Roofline: achievable VRAM bandwidth (read-only & copy), cached-weight GEMV, and prefill GEMM.
     {
         // 3a) Measure achievable DRAM bandwidth on a 128 MiB buffer (exceeds L2).

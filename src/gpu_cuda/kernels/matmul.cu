@@ -691,6 +691,49 @@ kq_gemv_qkv_coop1(const signed char* __restrict__ X, const float* __restrict__ D
     else if (tp == 5u) kq_coop1_panel<5>(X, D, W, Yo, panel, K, sh);
     else kq_coop1_panel<6>(X, D, W, Yo, panel, K, sh);
 }
+// Batched M=1 MoE gate+up K-quant GEMV across r_gpu resident experts.
+// Grid: ((2 * Fe + 7) / 8, r_gpu) when gu_fused, else (2 * ((Fe + 7) / 8), r_gpu); block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+kq_moe_gu_m1(const signed char* __restrict__ X, const float* __restrict__ D,
+             const u64* __restrict__ exp_bases, float* __restrict__ Y_gu,
+             u32 Fe, u32 K, u32 off_up, u32 t_g, u32 t_u, u32 gu_fused) {
+    __shared__ float sh[4][8];
+    const u32 r = blockIdx.y, b = blockIdx.x;
+    const u64 ebase = exp_bases[r];
+    if (gu_fused) {
+        const u8* W = reinterpret_cast<const u8*>(ebase);
+        float* Yo = Y_gu + (u64)r * (2u * Fe);
+        if (t_g == 4u) kq_coop1_panel<4>(X, D, W, Yo, b, K, sh);
+        else if (t_g == 5u) kq_coop1_panel<5>(X, D, W, Yo, b, K, sh);
+        else kq_coop1_panel<6>(X, D, W, Yo, b, K, sh);
+    } else {
+        const u32 pf = (Fe + 7u) >> 3;
+        const bool is_up = (b >= pf);
+        const u32 panel = is_up ? (b - pf) : b;
+        const u32 tp = is_up ? t_u : t_g;
+        const u8* W = reinterpret_cast<const u8*>(ebase + (is_up ? (u64)off_up : 0ull));
+        float* Yo = Y_gu + (u64)r * (2u * Fe) + (is_up ? Fe : 0u);
+        if (tp == 4u) kq_coop1_panel<4>(X, D, W, Yo, panel, K, sh);
+        else if (tp == 5u) kq_coop1_panel<5>(X, D, W, Yo, panel, K, sh);
+        else kq_coop1_panel<6>(X, D, W, Yo, panel, K, sh);
+    }
+}
+// Batched M=1 MoE down K-quant GEMV across r_gpu resident experts.
+// Grid: ((E + 7) / 8, r_gpu); block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+kq_moe_dn_m1(const signed char* __restrict__ X, const float* __restrict__ D,
+             const u64* __restrict__ exp_bases, float* __restrict__ Y,
+             u32 E, u32 Fe, u32 off_down, u32 t_d) {
+    __shared__ float sh[4][8];
+    const u32 r = blockIdx.y, panel = blockIdx.x, nsb = Fe >> 8;
+    const signed char* Xr = X + (u64)r * Fe;
+    const float* Dr = D + (u64)r * nsb;
+    const u8* W = reinterpret_cast<const u8*>(exp_bases[r] + (u64)off_down);
+    float* Yo = Y + (u64)r * E;
+    if (t_d == 4u) kq_coop1_panel<4>(Xr, Dr, W, Yo, panel, Fe, sh);
+    else if (t_d == 5u) kq_coop1_panel<5>(Xr, Dr, W, Yo, panel, Fe, sh);
+    else kq_coop1_panel<6>(Xr, Dr, W, Yo, panel, Fe, sh);
+}
 extern "C" __global__ void __launch_bounds__(128)
 q4k_gemm(const signed char* X, const float* D, const u8* W, float* Y, u32 M, u32 N, u32 K) {
     kq_gemm_body<4, 8>(X, D, W, Y, M, N, K);

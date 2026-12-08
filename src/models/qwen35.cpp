@@ -862,12 +862,12 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                                    is_kquant(output_w_.type) && cfg.mem_mode == Qwen35MemMode::HybridMap;
     // Dense Qwen3 / hybrid Qwen3.5 whole-model / prefix-VRAM CUDA decoder (active in --gpu auto and --gpu cuda).
     const bool cuda_common_ok = (cfg.gpu_mode == vk::GpuMode::Auto || cfg.gpu_mode == vk::GpuMode::Cuda) &&
-                                !cfg_.moe && !use_mtp && !loop_ && !cuda_kq_placement &&
+                                !use_mtp && !loop_ && !cuda_kq_placement &&
                                 cfg.mem_mode != Qwen35MemMode::HybridMap &&
                                 cfg.mem_mode != Qwen35MemMode::StreamIoRing;
-    const bool cuda_dense_dec_try = cuda_common_ok && cfg_.arch == "qwen3" && !cfg_.tied_embeddings &&
+    const bool cuda_dense_dec_try = cuda_common_ok && cfg_.arch == "qwen3" && !cfg_.moe && !cfg_.tied_embeddings &&
                                     cfg_.rotary_dim == cfg_.head_dim;
-    const bool cuda_q35_dec_try = cuda_common_ok && cfg_.arch == "qwen35";
+    const bool cuda_q35_dec_try = cuda_common_ok && (cfg_.arch == "qwen35" || cfg_.moe);
     cuda::DenseDecoderDesc dec_plan{};
     cuda::Qwen35DecoderDesc q35_plan{};
     if (cuda_dense_dec_try) {
@@ -928,6 +928,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                     if (g64 > gpu_prefix_layers_) gpu_prefix_layers_ = g64;
                     else dec_plan.max_prefill_batch = cur_chunk;
                 }
+                if (cfg_.moe && gpu_prefix_layers_ < cfg_.n_layer) gpu_prefix_layers_ = 0;
                 if (gpu_prefix_layers_ > 0) {
                     for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
                         layer_kv_idx_[il] = (il < gpu_prefix_layers_) ? -1 : static_cast<int32_t>(il - gpu_prefix_layers_);
@@ -941,7 +942,12 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         if (vk::init_gpu_backend(gpu_, cfg.gpu_mode, jit_, pool_, &load_stats_.gpu_info) && gpu_ && gpu_->using_cuda()) {
             q35_plan.n_layer = cfg_.n_layer;
             q35_plan.n_embd = cfg_.n_embd;
+            q35_plan.moe = cfg_.moe;
+            q35_plan.n_expert = cfg_.n_expert;
+            q35_plan.n_expert_used = cfg_.n_expert_used;
             q35_plan.n_ff = cfg_.n_ff;
+            q35_plan.n_ff_shexp = cfg_.n_ff_shexp;
+            q35_plan.n_ff_exp = cfg_.n_ff_exp;
             q35_plan.n_head = cfg_.n_head;
             q35_plan.n_kv = cfg_.n_head_kv;
             q35_plan.head_dim = cfg_.head_dim;
@@ -980,7 +986,7 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             const uint32_t q_dim = cfg_.n_head * cfg_.head_dim;
             for (uint32_t l = 0; l < cfg_.n_layer && meta_ok; ++l) {
                 auto& ql = q35_plan.layers[l];
-                ql.is_recr = ((l + 1u) % cfg_.full_attn_interval) != 0u;
+                ql.is_recr = (cfg_.full_attn_interval > 0) && (((l + 1u) % cfg_.full_attn_interval) != 0u);
                 ql.attn_norm = ql.ffn_norm = dummy_f;
                 ql.gate = ql.up = ql.down = dummy_b;
                 const std::string pfx = "blk." + std::to_string(l) + ".";
@@ -994,9 +1000,23 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                     if (out_wt) *out_wt = wt;
                     return true;
                 };
-                meta_ok = tr("ffn_gate.weight", ql.gate_type) && tr("ffn_up.weight", ql.up_type) &&
-                          tr("ffn_down.weight", ql.down_type) &&
-                          (has_h("ffn_gate.weight") == has_h("ffn_up.weight"));
+                if (!cfg_.moe) {
+                    meta_ok = tr("ffn_gate.weight", ql.gate_type) && tr("ffn_up.weight", ql.up_type) &&
+                              tr("ffn_down.weight", ql.down_type) &&
+                              (has_h("ffn_gate.weight") == has_h("ffn_up.weight"));
+                } else {
+                    if (!tr("ffn_gate_exps.weight", ql.exp_gate_type) || !tr("ffn_up_exps.weight", ql.exp_up_type) ||
+                        !tr("ffn_down_exps.weight", ql.exp_down_type)) {
+                        meta_ok = false;
+                        break;
+                    }
+                    if (tr("ffn_gate_shexp.weight", ql.gate_type) && tr("ffn_up_shexp.weight", ql.up_type) &&
+                        tr("ffn_down_shexp.weight", ql.down_type)) {
+                        ql.has_shexp = true;
+                        if (tr("ffn_gate_inp_shexp.weight", ql.shexp_gate_inp_type)) ql.shexp_gate_inp = dummy_f;
+                    }
+                    meta_ok = true;
+                }
                 if (!meta_ok) break;
                 ql.gate_hadamard = has_h("ffn_gate.weight");
                 ql.down_hadamard = has_h("ffn_down.weight");
@@ -1047,11 +1067,12 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
                     if (g64 > gpu_prefix_layers_) gpu_prefix_layers_ = g64;
                     else q35_plan.max_prefill_batch = cur_chunk;
                 }
+                if (cfg_.moe && gpu_prefix_layers_ < cfg_.n_layer) gpu_prefix_layers_ = 0;
                 if (gpu_prefix_layers_ > 0) {
                     n_kv_layers_ = 0;
                     n_recr_layers_ = 0;
                     for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
-                        const bool recr = ((il + 1u) % cfg_.full_attn_interval) != 0u;
+                        const bool recr = (cfg_.full_attn_interval > 0) && (((il + 1u) % cfg_.full_attn_interval) != 0u);
                         if (il < gpu_prefix_layers_) {
                             layer_kv_idx_[il] = -1;
                             layer_recr_idx_[il] = -1;
@@ -1497,7 +1518,13 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
             auto& ql = q35_plan.layers[l];
             ql.attn_norm = reinterpret_cast<const float*>(L.attn_norm.ptr);
             ql.ffn_norm = reinterpret_cast<const float*>(L.post_attention_norm.ptr);
-            ql.gate = L.ffn_gate.ptr; ql.up = L.ffn_up.ptr; ql.down = L.ffn_down.ptr;
+            if (!cfg_.moe) {
+                ql.gate = L.ffn_gate.ptr; ql.up = L.ffn_up.ptr; ql.down = L.ffn_down.ptr;
+            } else if (ql.has_shexp) {
+                ql.gate = L.ffn_gate_shexp.ptr; ql.up = L.ffn_up_shexp.ptr; ql.down = L.ffn_down_shexp.ptr;
+                ql.shexp_gate_inp = L.ffn_gate_inp_shexp.ptr;
+                ql.shexp_gate_inp_type = L.ffn_gate_inp_shexp.type;
+            }
             if (ql.is_recr) {
                 ql.attn_qkv = L.attn_qkv.ptr; ql.attn_gate = L.attn_gate.ptr;
                 ql.ssm_alpha = L.ssm_alpha.ptr; ql.ssm_beta = L.ssm_beta.ptr; ql.ssm_out = L.ssm_out.ptr;
@@ -1515,11 +1542,15 @@ Result<void> Qwen35Model::load(const std::wstring& model_path, const Qwen35RunCo
         if (auto dr = dec->init(*gpu_->cuda(), q35_plan); dr) {
             cuda_q35_dec_ = std::move(dec);
             gpu_prefix_layers_ = cuda_q35_dec_->gpu_layers();
-            load_stats_.gpu_info += " | cuda q35 decode: " +
+            load_stats_.gpu_info += std::string(cfg_.moe ? " | cuda moe trunk: " : " | cuda q35 decode: ") +
                 (gpu_prefix_layers_ == cfg_.n_layer
                     ? std::string("whole model in VRAM")
                     : ("prefix " + std::to_string(gpu_prefix_layers_) + "/" + std::to_string(cfg_.n_layer) + " layers + head in VRAM")) +
                 " (" + std::to_string(cuda_q35_dec_->allocated_bytes() >> 20) + " MiB)";
+            if (cuda_q35_dec_->moe_vram_slots() > 0) {
+                load_stats_.gpu_info += " + " + std::to_string(cuda_q35_dec_->moe_vram_slots()) +
+                    " moe slots (" + std::to_string(cuda_q35_dec_->moe_vram_bytes() >> 20) + " MiB)";
+            }
         } else {
             return fail("cuda q35 decoder init failed after planning: " + dr.error().message);
         }
@@ -2009,6 +2040,7 @@ Result<void> Qwen35Model::init_moe_runtime(const Qwen35RunConfig& cfg, uint64_t 
     for (uint32_t il = 0; il < cfg_.n_layer_all; ++il) {
         if (il >= cfg_.n_layer && !load_stats_.mtp_loaded) continue;
         if (layer_groups_[il].residency == LayerResidency::PinnedHot) continue;
+        if (il < gpu_prefix_layers_) { if (layers_[il].ffn_gate_inp.bytes > 0) { dense_refs.push_back({&layers_[il].ffn_gate_inp, dense_total}); dense_total += static_cast<size_t>(align_up_u64(layers_[il].ffn_gate_inp.bytes, 64)); } continue; }
         for_each_dense_moe_tensor(layers_[il], [&](Qwen35TensorRef& r) {
             dense_refs.push_back({&r, dense_total});
             dense_total += static_cast<size_t>(align_up_u64(r.bytes, 64));
@@ -2150,7 +2182,7 @@ void Qwen35Model::moe_spec_prefetch_next(uint32_t next_il) {
     moe_cache_.issue_spec(io_, moe_fd_, next_il, top_e.data(), topk, timing_.moe_spec_issued);
 }
 
-Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
+Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M, bool norm_on_gpu) {
     const auto& L = layers_[il];
     const size_t E = cfg_.n_embd;
     const size_t NE = cfg_.n_expert;
@@ -2160,9 +2192,11 @@ Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
     LARGE_INTEGER fq{};
     uint64_t qpf = 10000000ull;
     if (prof) { QueryPerformanceFrequency(&fq); if (fq.QuadPart) qpf = static_cast<uint64_t>(fq.QuadPart); }
+    if (!norm_on_gpu) {
 
     rmsnorm_batch_f32(pool_, hidden_.data(), reinterpret_cast<const float*>(L.post_attention_norm.ptr),
                       norm_buf_.data(), M, E, cfg_.rms_eps);
+    } // !norm_on_gpu
     moe_logits_.resize(M * NE);
     matmul_f32_weight(pool_, L.ffn_gate_inp, norm_buf_.data(), moe_logits_.data(), M);
 
@@ -2196,14 +2230,46 @@ Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
         if (prof) timing_.moe_io_ms += qpc_now_ms(qpf) - tio0;
     }
 
+    moe_gpu_acc_active_ = false;
+    moe_cpu_res_active_ = false;
+    const bool use_vram_moe = norm_on_gpu && cuda_q35_dec_ && cuda_q35_dec_->moe_vram_slots() > 0;
+
     struct Grp { size_t e, off, m; };
     std::vector<Grp> grps;
+    std::vector<cuda::CudaQwen35Decoder::MoeGpuGroup> gpu_grps;
+    std::vector<int32_t> gpu_tok, gpu_tok_slots;
+    std::vector<float> gpu_wts;
     grps.reserve(M * K);
     moe_tok_.clear();
     std::vector<float> wts;
     wts.reserve(M * K);
+    std::vector<uint32_t> gpu_tok_cnt;
+    if (use_vram_moe) {
+        gpu_grps.reserve(M * K);
+        gpu_tok.reserve(M * K);
+        gpu_wts.reserve(M * K);
+        gpu_tok_slots.assign(M * K, -1);
+        gpu_tok_cnt.assign(M, 0);
+    }
     for (size_t e = 0; e < NE; ++e) {
         if (!used[e]) continue;
+        if (use_vram_moe && cuda_q35_dec_->moe_expert_resident(il, static_cast<uint32_t>(e))) {
+            const uint32_t off = static_cast<uint32_t>(gpu_tok.size());
+            for (size_t t = 0; t < M; ++t) {
+                for (size_t k = 0; k < K; ++k) {
+                    if (moe_sel_[t * K + k] == static_cast<int32_t>(e)) {
+                        const int32_t slot = static_cast<int32_t>(gpu_tok.size());
+                        gpu_tok.push_back(static_cast<int32_t>(t));
+                        gpu_wts.push_back(moe_w_[t * K + k]);
+                        gpu_tok_slots[t * K + gpu_tok_cnt[t]++] = slot;
+                    }
+                }
+            }
+            const uint32_t gm = static_cast<uint32_t>(gpu_tok.size()) - off;
+            if (gm > 0) gpu_grps.push_back({static_cast<uint32_t>(e), off, gm});
+            if (prof) timing_.moe_hits += 1;
+            continue;
+        }
         const size_t off = moe_tok_.size();
         for (size_t t = 0; t < M; ++t) {
             for (size_t k = 0; k < K; ++k) {
@@ -2215,35 +2281,50 @@ Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
         }
         if (moe_tok_.size() > off) grps.push_back({e, off, moe_tok_.size() - off});
     }
+    if (!gpu_grps.empty()) {
+        if (auto gr = cuda_q35_dec_->moe_launch_gpu_experts(
+                il, static_cast<uint32_t>(M), gpu_grps.data(), gpu_grps.size(),
+                static_cast<uint32_t>(gpu_tok.size()), gpu_tok.data(), gpu_wts.data(),
+                gpu_tok_slots.data(), static_cast<uint32_t>(K)); !gr) {
+            return gr.error();
+        }
+        moe_gpu_acc_active_ = true;
+    }
     const size_t R = moe_tok_.size();
     const size_t n_grps = grps.size();
+    const bool has_shexp = !norm_on_gpu && (L.ffn_up_shexp.bytes > 0 && L.ffn_gate_shexp.bytes > 0 && L.ffn_down_shexp.bytes > 0);
+    if (n_grps == 0 && !has_shexp) {
+        return {};
+    }
     residual_.assign(M * E, 0.0f);
-    moe_g_.resize(R * F);
-    moe_u_.resize(R * F);
-    moe_y_.resize(R * E);
+    if (n_grps > 0) {
+        moe_g_.resize(R * F);
+        moe_u_.resize(R * F);
+        moe_y_.resize(R * E);
+    }
 
     const bool all_kq = is_kquant(L.ffn_gate_exps.type) && is_kquant(L.ffn_up_exps.type) && is_kquant(L.ffn_down_exps.type);
 
     std::vector<const Q8ActBatch*> grp_in_acts(n_grps, nullptr);
-    if (all_kq) {
-        prepare_act_kq(act_mode_, pool_, norm_buf_.data(), moe_norm_q8_, M, E, false, cfg_.hdmd_block_size, nullptr);
-        if (M == 1) {
-            if (jit_.kq_nt_max > 0) ensure_kq_rl(pool_, moe_norm_q8_, jit_.kq_nt_max);
-            for (size_t gi = 0; gi < n_grps; ++gi) grp_in_acts[gi] = &moe_norm_q8_;
-        } else {
-            if (moe_acts_.size() < n_grps) moe_acts_.resize(n_grps);
-            std::vector<KqGatherGroup> gg(n_grps);
-            for (size_t gi = 0; gi < n_grps; ++gi) {
-                gg[gi] = {moe_tok_.data() + grps[gi].off, 0, grps[gi].m, &moe_acts_[gi]};
-                grp_in_acts[gi] = &moe_acts_[gi];
+    if (n_grps > 0) {
+        if (all_kq) {
+            prepare_act_kq(act_mode_, pool_, norm_buf_.data(), moe_norm_q8_, M, E, false, cfg_.hdmd_block_size, nullptr);
+            if (M == 1) {
+                if (jit_.kq_nt_max > 0) ensure_kq_rl(pool_, moe_norm_q8_, jit_.kq_nt_max);
+                for (size_t gi = 0; gi < n_grps; ++gi) grp_in_acts[gi] = &moe_norm_q8_;
+            } else {
+                if (moe_acts_.size() < n_grps) moe_acts_.resize(n_grps);
+                std::vector<KqGatherGroup> gg(n_grps);
+                for (size_t gi = 0; gi < n_grps; ++gi) {
+                    gg[gi] = {moe_tok_.data() + grps[gi].off, 0, grps[gi].m, &moe_acts_[gi]};
+                    grp_in_acts[gi] = &moe_acts_[gi];
+                }
+                gather_q8k_groups_rl(pool_, moe_norm_q8_, jit_.kq_nt_max, gg.data(), n_grps);
             }
-            gather_q8k_groups_rl(pool_, moe_norm_q8_, jit_.kq_nt_max, gg.data(), n_grps);
+        } else {
+            prepare_act_kq(act_mode_, pool_, norm_buf_.data(), moe_act_, M, E, false, cfg_.hdmd_block_size, nullptr);
         }
-    } else {
-        prepare_act_kq(act_mode_, pool_, norm_buf_.data(), moe_act_, M, E, false, cfg_.hdmd_block_size, nullptr);
     }
-
-    const bool has_shexp = (L.ffn_up_shexp.bytes > 0 && L.ffn_gate_shexp.bytes > 0 && L.ffn_down_shexp.bytes > 0);
     bool shexp_done = false;
     auto run_shared_expert = [&]() {
         if (!has_shexp || shexp_done) return;
@@ -2295,6 +2376,8 @@ Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
     };
 
     if (moe_down_acts_.size() < n_grps) moe_down_acts_.resize(n_grps);
+    uint32_t prom_cnt = 0;
+    Result<void> prom_err;
 
     auto compute_subset = [&](const size_t* sub_idx, size_t n_sub, const uint8_t* const* exp_ptrs) {
         if (n_sub == 0) return;
@@ -2376,9 +2459,22 @@ Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
             }
         }
         if (prof) timing_.moe_compute_ms += qpc_now_ms(qpf) - tc0;
+        if (use_vram_moe && prom_err) {
+            const uint32_t prom_cap = (M == 1) ? 1u : 24u;
+            for (size_t k = 0; k < n_sub && prom_cnt < prom_cap; ++k) {
+                const size_t gi = sub_idx[k];
+                const uint32_t exp_id = static_cast<uint32_t>(grps[gi].e);
+                if (cuda_q35_dec_->moe_expert_should_promote(il, exp_id)) {
+                    prom_err = cuda_q35_dec_->moe_promote_expert(il, exp_id, ep(gi, 0), ep(gi, 1), ep(gi, 2));
+                    if (!prom_err) break;
+                    ++prom_cnt;
+                }
+            }
+        }
     };
 
-    if (!moe_cache_.enabled() || layer_groups_[il].residency == LayerResidency::PinnedHot) {
+    if (n_grps == 0) {
+    } else if (!moe_cache_.enabled() || layer_groups_[il].residency == LayerResidency::PinnedHot) {
         if (layer_groups_[il].residency == LayerResidency::MappedFile) {
             for (const Grp& g : grps) {
                 for (const Qwen35TensorRef* w : {&L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps}) {
@@ -2414,16 +2510,59 @@ Result<void> Qwen35Model::run_moe_ffn(uint32_t il, size_t M) {
         }
     }
 
+    if (!prom_err) return prom_err.error();
     run_shared_expert();
-    for (size_t j = 0; j < R; ++j) {
-        vec_fmadd_scalar_avx2(residual_.data() + moe_tok_[j] * E, moe_y_.data() + j * E, wts[j], E);
+    if (n_grps > 0) {
+        for (size_t j = 0; j < R; ++j) {
+            vec_fmadd_scalar_avx2(residual_.data() + moe_tok_[j] * E, moe_y_.data() + j * E, wts[j], E);
+        }
     }
     if (has_shexp) {
         for (size_t t = 0; t < M; ++t) {
             vec_fmadd_scalar_avx2(residual_.data() + t * E, moe_shexp_y_.data() + t * E, moe_shexp_g_[t], E);
         }
     }
-    add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
+    if (n_grps > 0 || has_shexp) {
+        if (norm_on_gpu) moe_cpu_res_active_ = true;
+        else add_inplace_avx2(&pool_, hidden_.data(), residual_.data(), M * E);
+    }
+    return {};
+}
+
+Result<void> Qwen35Model::eval_moe_cuda_chunk(const float* embd, uint32_t m, uint32_t pos0,
+                                              bool compute_logits, bool all_token_logits,
+                                              float* logits_out, uint32_t* argmax_out,
+                                              bool prof, uint64_t qpf, uint32_t pf0) {
+    if (auto r = cuda_q35_dec_->moe_begin_eval(embd, m, pos0); !r) return r;
+    for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+        const double tl0 = prof ? qpc_now_ms(qpf) : 0.0;
+        const double ta0 = tl0;
+        if (auto r = cuda_q35_dec_->moe_attn_step(il, m, pos0, norm_buf_.data()); !r) return r;
+        const double tf0 = prof ? qpc_now_ms(qpf) : 0.0;
+        if (prof) {
+            if (layers_[il].is_recr) timing_.decode_gdn_ms += tf0 - ta0;
+            else timing_.decode_attn_ms += tf0 - ta0;
+        }
+        if (auto fr = run_moe_ffn(il, m, true); !fr) return fr;
+        if (auto cr = cuda_q35_dec_->moe_ffn_commit(il, m, moe_cpu_res_active_ ? residual_.data() : nullptr, moe_gpu_acc_active_, compute_logits); !cr) return cr;
+        if (prof) {
+            const double dt_now = qpc_now_ms(qpf);
+            timing_.decode_ffn_ms += dt_now - tf0;
+            if (layer_groups_[il].residency == LayerResidency::PinnedHot) timing_.pin_layers_ms += dt_now - tl0;
+            else timing_.map_layers_ms += dt_now - tl0;
+        }
+    }
+    if (compute_logits) {
+        const double tlm0 = prof ? qpc_now_ms(qpf) : 0.0;
+        if (auto r = cuda_q35_dec_->moe_finish_head(m, logits_out, all_token_logits, argmax_out); !r) return r;
+        if (prof) timing_.decode_lm_head_ms += qpc_now_ms(qpf) - tlm0;
+    }
+    if (prof) {
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            timing_.eval_page_faults += (pmc.PageFaultCount - pf0);
+        }
+    }
     return {};
 }
 
@@ -2636,6 +2775,28 @@ Result<void> Qwen35Model::eval_tokens(const int32_t* tokens, size_t n_tokens, ui
     gpu_logits_dirty_ = false;
     if (auto r = lookup_embeddings(tokens, n_tokens, hidden_.data()); !r) return r.error();
 
+    if (cuda_q35_dec_ && cuda_q35_dec_->ready() && !capture_h && cuda_q35_dec_->is_moe()) {
+        const uint32_t chunk = cuda_q35_dec_->max_prefill_batch();
+        if (n_tokens <= chunk) {
+            uint32_t* am = (compute_logits && !active_sampler_) ? &gpu_argmax_ : nullptr;
+            float* lg = (compute_logits && active_sampler_) ? logits_buf_.data() : nullptr;
+            if (auto r = eval_moe_cuda_chunk(hidden_.data(), static_cast<uint32_t>(n_tokens), pos0, compute_logits, false, lg, am, prof, qpf, pf0); !r) return r;
+            if (am) { gpu_argmax_valid_ = true; gpu_logits_row_ = 0; gpu_logits_dirty_ = true; }
+        } else {
+            std::vector<float> all_h = std::move(hidden_);
+            for (size_t off = 0; off < n_tokens; off += chunk) {
+                const uint32_t mc = static_cast<uint32_t>((std::min)(size_t(chunk), n_tokens - off));
+                const uint32_t pcur = pos0 + static_cast<uint32_t>(off);
+                const bool last = (off + mc == n_tokens && compute_logits);
+                hidden_.resize(size_t(mc) * E);
+                uint32_t* am = (last && !active_sampler_) ? &gpu_argmax_ : nullptr;
+                float* lg = (last && active_sampler_) ? logits_buf_.data() : nullptr;
+                if (auto r = eval_moe_cuda_chunk(all_h.data() + off * E, mc, pcur, last, false, lg, am, prof, qpf, pf0); !r) return r;
+                if (am) { gpu_argmax_valid_ = true; gpu_logits_row_ = 0; gpu_logits_dirty_ = true; }
+            }
+        }
+        return {};
+    }
     if (cuda_q35_dec_ && cuda_q35_dec_->ready() && !capture_h) {
         auto run_cpu_tail = [&](size_t mc, uint32_t pcur) -> Result<void> {
             for (uint32_t il = gpu_prefix_layers_; il < cfg_.n_layer; ++il) {
@@ -3020,7 +3181,7 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
         cuda::CudaQwen35Decoder::GdnSnapshot gdn_snap;
         if (auto sr = cuda_q35_dec_->download_gdn_state(gdn_snap); !sr) return sr;
         std::vector<float> emb_copy;
-        if (!cuda_q35_dec_->is_whole_model()) emb_copy = hidden_;
+        if (!cuda_q35_dec_->is_whole_model() || cuda_q35_dec_->is_moe()) emb_copy = hidden_;
         std::vector<float> cpu_conv_bak;
         std::vector<float> cpu_s_bak;
         if (n_recr_layers_ > 0 && recr_conv_ && recr_s_curr_) {
@@ -3046,7 +3207,9 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
         out_accepted = 0;
         if (!active_sampler_) {
             uint32_t argmax_arr[cuda::CudaQwen35Decoder::kMaxBatch]{};
-            if (cuda_q35_dec_->is_whole_model()) {
+            if (cuda_q35_dec_->is_moe()) {
+                if (auto r = eval_moe_cuda_chunk(hidden_.data(), m, pos0, true, true, nullptr, argmax_arr, false, 0, 0); !r) return r;
+            } else if (cuda_q35_dec_->is_whole_model()) {
                 if (auto r = cuda_q35_dec_->step_batch(hidden_.data(), m, pos0, nullptr, true, argmax_arr); !r) return r;
             } else {
                 if (auto r = cuda_q35_dec_->step_prefix(hidden_.data(), m, pos0, hidden_.data()); !r) return r;
@@ -3064,7 +3227,10 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
                 if (!cpu_conv_bak.empty()) std::memcpy(recr_conv_, cpu_conv_bak.data(), cpu_conv_bak.size() * 4);
                 if (!cpu_s_bak.empty()) std::memcpy(recr_s_curr_, cpu_s_bak.data(), cpu_s_bak.size() * 4);
                 const float* eptr = emb_copy.empty() ? hidden_.data() : emb_copy.data();
-                if (cuda_q35_dec_->is_whole_model()) {
+                if (cuda_q35_dec_->is_moe()) {
+                    hidden_.assign(eptr, eptr + out_accepted * E);
+                    if (auto r = eval_moe_cuda_chunk(hidden_.data(), static_cast<uint32_t>(out_accepted), pos0, false, false, nullptr, nullptr, false, 0, 0); !r) return r;
+                } else if (cuda_q35_dec_->is_whole_model()) {
                     if (auto r = cuda_q35_dec_->step_batch(eptr, static_cast<uint32_t>(out_accepted), pos0, nullptr, false, nullptr); !r) return r;
                 } else {
                     hidden_.assign(eptr, eptr + out_accepted * E);
@@ -3079,7 +3245,9 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
             return {};
         } else {
             std::vector<float> logits_all(n_tokens * cfg_.vocab_size);
-            if (cuda_q35_dec_->is_whole_model()) {
+            if (cuda_q35_dec_->is_moe()) {
+                if (auto r = eval_moe_cuda_chunk(hidden_.data(), m, pos0, true, true, logits_all.data(), nullptr, false, 0, 0); !r) return r;
+            } else if (cuda_q35_dec_->is_whole_model()) {
                 if (auto r = cuda_q35_dec_->step_batch(hidden_.data(), m, pos0, logits_all.data(), true, nullptr); !r) return r;
             } else {
                 if (auto r = cuda_q35_dec_->step_prefix(hidden_.data(), m, pos0, hidden_.data()); !r) return r;
@@ -3097,7 +3265,10 @@ Result<void> Qwen35Model::verify_draft_tokens(const int32_t* tokens, size_t n_to
                 if (!cpu_conv_bak.empty()) std::memcpy(recr_conv_, cpu_conv_bak.data(), cpu_conv_bak.size() * 4);
                 if (!cpu_s_bak.empty()) std::memcpy(recr_s_curr_, cpu_s_bak.data(), cpu_s_bak.size() * 4);
                 const float* eptr = emb_copy.empty() ? hidden_.data() : emb_copy.data();
-                if (cuda_q35_dec_->is_whole_model()) {
+                if (cuda_q35_dec_->is_moe()) {
+                    hidden_.assign(eptr, eptr + out_accepted * E);
+                    if (auto r = eval_moe_cuda_chunk(hidden_.data(), static_cast<uint32_t>(out_accepted), pos0, false, false, nullptr, nullptr, false, 0, 0); !r) return r;
+                } else if (cuda_q35_dec_->is_whole_model()) {
                     if (auto r = cuda_q35_dec_->step_batch(eptr, static_cast<uint32_t>(out_accepted), pos0, nullptr, false, nullptr); !r) return r;
                 } else {
                     hidden_.assign(eptr, eptr + out_accepted * E);
